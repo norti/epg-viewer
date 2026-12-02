@@ -192,6 +192,7 @@
   "tmdb_saved_success": "TMDB API key saved successfully!",
   "tmdb_copied_to_clipboard": "Title copied to clipboard!",
   "tmdb_switch_lang_title": "Click to switch description language",
+  "tmdb_restore_source_lang_title": "Click to restore the source language (overview and poster)",
   "tmdb_overview_heading": "Detailed Description",
   "badge_hu": "Hungarian:",
   "badge_en": "English:",

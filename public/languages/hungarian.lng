@@ -192,6 +192,7 @@
   "tmdb_saved_success": "TMDB API kulcs sikeresen mentve!",
   "tmdb_copied_to_clipboard": "Cím másolva a vágólapra!",
   "tmdb_switch_lang_title": "Kattintson a leírás nyelvének váltásához",
+  "tmdb_restore_source_lang_title": "Kattintson az eredeti forrás nyelvének (leírás és poszter) visszaállításához",
   "tmdb_overview_heading": "Részletes leírás",
   "badge_hu": "Magyar:",
   "badge_en": "Angol:",

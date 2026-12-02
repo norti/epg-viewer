@@ -21,6 +21,8 @@ pub const MIGRATIONS: &[MigFn] = &[
     migrate_v12,
     migrate_v13,
     migrate_v14,
+    migrate_v15,
+    migrate_v16,
 ];
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
@@ -746,6 +748,94 @@ fn migrate_v14(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// v15 clears `tmdb_cache` rows that may have inherited another language's `poster_path`
+/// from the removed cross-language sibling derivation, so subsequent language switches fetch
+/// the true localized poster and backdrop from TMDB.
+/// Always keeps the earliest row per `(tmdb_id, media_type)` and never deletes a title's sole
+/// manual match (`is_manual = 1`).
+fn migrate_v15(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM tmdb_cache
+         WHERE rowid IN (
+             SELECT t.rowid
+             FROM tmdb_cache AS t
+             WHERE t.tmdb_id IS NOT NULL
+               AND t.media_type IN ('movie', 'tv')
+               AND t.poster_path IS NOT NULL
+               AND (t.lang LIKE 'hu%' OR t.lang LIKE 'en%')
+               AND EXISTS (
+                   SELECT 1 FROM tmdb_cache AS other
+                   WHERE other.tmdb_id = t.tmdb_id
+                     AND other.media_type = t.media_type
+                     AND other.lang != t.lang
+                     AND other.poster_path = t.poster_path
+                     AND (
+                         t.is_manual = 0
+                         OR (other.query_title = t.query_title AND other.is_manual = 1)
+                     )
+                     AND (
+                         COALESCE(other.updated_at, '') < COALESCE(t.updated_at, '')
+                         OR (
+                             COALESCE(other.updated_at, '') = COALESCE(t.updated_at, '')
+                             AND other.rowid < t.rowid
+                         )
+                     )
+               )
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
+/// v16 cleans up two remaining TMDB cache edge cases:
+///  1. Automatic (`is_manual = 0`) `hu%`/`en%` rows that still share an identical `poster_path`
+///     with another language row for the same `(tmdb_id, media_type)` regardless of `updated_at`
+///     ordering (e.g. when a `hu-HU` row was refreshed more recently than a derived `en-US` row,
+///     causing v15's timestamp check to spare the derived row).
+///  2. Automatic negative (`media_type = 'none'`, `is_manual = 0`) rows whose `query_title`
+///     contains punctuation delimiters (`:`, `-`, `–`, `—`, `.`, `/`, `;`, `,`), so they are
+///     re-searched using the new punctuation-normalized fallback query.
+/// Manual rows (`is_manual = 1`, both positive matches and manual `'none'` markers) are untouched.
+fn migrate_v16(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM tmdb_cache
+         WHERE rowid IN (
+             SELECT t.rowid
+             FROM tmdb_cache AS t
+             WHERE t.is_manual = 0
+               AND t.tmdb_id IS NOT NULL
+               AND t.media_type IN ('movie', 'tv')
+               AND t.poster_path IS NOT NULL
+               AND (t.lang LIKE 'hu%' OR t.lang LIKE 'en%')
+               AND EXISTS (
+                   SELECT 1 FROM tmdb_cache AS other
+                   WHERE other.tmdb_id = t.tmdb_id
+                     AND other.media_type = t.media_type
+                     AND other.lang != t.lang
+                     AND other.poster_path = t.poster_path
+               )
+         )",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM tmdb_cache
+         WHERE media_type = 'none'
+           AND is_manual = 0
+           AND (
+               instr(query_title, ':') > 0
+               OR instr(query_title, '-') > 0
+               OR instr(query_title, '–') > 0
+               OR instr(query_title, '—') > 0
+               OR instr(query_title, '.') > 0
+               OR instr(query_title, '/') > 0
+               OR instr(query_title, ';') > 0
+               OR instr(query_title, ',') > 0
+           )",
+        [],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1313,5 +1403,136 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM trakt_watchlist_cache WHERE trakt_id = 12345", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2, "Movie and show with identical trakt_id must both coexist");
+    }
+
+    #[test]
+    fn test_v15_clears_cross_language_copied_posters_and_preserves_originals() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Run migrations up to v14
+        for (i, mig) in MIGRATIONS[..14].iter().enumerate() {
+            mig(&conn).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {};", i + 1)).unwrap();
+        }
+
+        // 1. German original row + derived HU & EN rows with identical German poster -> HU & EN deleted, DE kept
+        conn.execute(
+            "INSERT INTO tmdb_cache (query_title, lang, tmdb_id, media_type, title, poster_path, is_manual, updated_at)
+             VALUES
+             ('Beverly Hills Cop III', 'de-DE', 306, 'movie', 'Beverly Hills Cop III', '/de_poster.jpg', 0, '2026-12-01 10:00:00'),
+             ('Beverly Hills Cop III', 'hu-HU', 306, 'movie', 'Beverly Hills-i zsaru 3.', '/de_poster.jpg', 0, '2026-12-01 10:01:00'),
+             ('Beverly Hills Cop III', 'en-US', 306, 'movie', 'Beverly Hills Cop III', '/de_poster.jpg', 0, '2026-12-01 10:02:00')",
+            [],
+        )
+        .unwrap();
+
+        // 2. Two languages with genuinely different localized posters -> both kept
+        conn.execute(
+            "INSERT INTO tmdb_cache (query_title, lang, tmdb_id, media_type, title, poster_path, is_manual, updated_at)
+             VALUES
+             ('Dune', 'hu-HU', 438631, 'movie', 'Dűne', '/hu_dune.jpg', 0, '2026-12-01 10:00:00'),
+             ('Dune', 'en-US', 438631, 'movie', 'Dune', '/en_dune.jpg', 0, '2026-12-01 10:01:00')",
+            [],
+        )
+        .unwrap();
+
+        // 3. Sole manual match (even if poster happens to match another title's earlier automatic row) -> preserved
+        conn.execute(
+            "INSERT INTO tmdb_cache (query_title, lang, tmdb_id, media_type, title, poster_path, is_manual, updated_at)
+             VALUES
+             ('Other Title', 'de-DE', 999, 'movie', 'Other', '/shared.jpg', 0, '2026-12-01 09:00:00'),
+             ('My Manual Title', 'hu-HU', 999, 'movie', 'Manual', '/shared.jpg', 1, '2026-12-01 10:00:00')",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&conn, None).unwrap();
+
+        let bhc_langs: Vec<String> = conn
+            .prepare("SELECT lang FROM tmdb_cache WHERE tmdb_id = 306 ORDER BY lang")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(bhc_langs, vec!["de-DE"]);
+
+        let dune_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tmdb_cache WHERE tmdb_id = 438631", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dune_count, 2);
+
+        let manual_kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tmdb_cache WHERE query_title = 'My Manual Title' AND lang = 'hu-HU' AND is_manual = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manual_kept, 1);
+    }
+
+    #[test]
+    fn test_v16_clears_remaining_duplicate_posters_and_punctuated_auto_negatives() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (i, mig) in MIGRATIONS[..15].iter().enumerate() {
+            mig(&conn).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {};", i + 1)).unwrap();
+        }
+
+        // Older derived en-US row + newer manual hu-HU row sharing the same Hungarian poster ->
+        // en-US automatic row must be deleted while manual hu-HU row stays intact.
+        conn.execute(
+            "INSERT INTO tmdb_cache (query_title, lang, tmdb_id, media_type, title, poster_path, is_manual, updated_at)
+             VALUES
+             ('Angel Has Fallen', 'en-US', 423204, 'movie', 'Angel Has Fallen', '/hu_angel.jpg', 0, '2026-11-20 10:00:00'),
+             ('Támadás a Fehér Ház ellen 3: A védangyal bukása', 'hu-HU', 423204, 'movie', 'Támadás a Fehér Ház ellen 3. - A védangyal bukása', '/hu_angel.jpg', 1, '2026-12-02 10:00:00')",
+            [],
+        )
+        .unwrap();
+
+        // Automatic punctuated negative -> cleared; plain automatic negative & manual punctuated negative -> kept
+        conn.execute(
+            "INSERT INTO tmdb_cache (query_title, lang, media_type, is_manual, updated_at)
+             VALUES
+             ('Támadás a Fehér Ház ellen 3: A védangyal bukása', 'en-US', 'none', 0, '2026-12-02 10:00:00'),
+             ('Híradó', 'hu-HU', 'none', 0, '2026-12-02 10:00:00'),
+             ('Manual: None Show', 'hu-HU', 'none', 1, '2026-12-02 10:00:00')",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&conn, None).unwrap();
+
+        let en_angel_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tmdb_cache WHERE tmdb_id = 423204 AND lang = 'en-US'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(en_angel_count, 0, "stale automatic en-US row sharing HU poster must be removed");
+
+        let hu_angel_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tmdb_cache WHERE tmdb_id = 423204 AND lang = 'hu-HU' AND is_manual = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hu_angel_count, 1, "manual hu-HU match must be preserved");
+
+        let auto_punct_none: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tmdb_cache WHERE query_title LIKE 'Támadás%' AND media_type = 'none'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(auto_punct_none, 0, "automatic punctuated negative must be cleared");
+
+        let kept_nones: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tmdb_cache WHERE media_type = 'none'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept_nones, 2, "plain auto negative and manual punctuated negative must remain");
     }
 }

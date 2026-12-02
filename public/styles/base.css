@@ -1637,6 +1637,20 @@ input[type="text"] {
   padding: 2px 15px;
   border-left: 5px solid var(--accent-red);
 }
+.modal-title.modal-title--interactive {
+  cursor: pointer;
+  user-select: none;
+  transition:
+    opacity 0.2s,
+    transform 0.1s;
+}
+.modal-title.modal-title--interactive:hover {
+  opacity: 0.88;
+  transform: translateY(-1px);
+}
+.modal-title.modal-title--interactive:active {
+  transform: translateY(1px);
+}
 .modal-time {
   background-color: var(--accent-green);
   color: var(--text-on-accent);

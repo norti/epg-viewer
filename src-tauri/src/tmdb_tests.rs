@@ -367,17 +367,30 @@ async fn test_english_original_needs_no_translations_request() {
 }
 
 #[tokio::test]
-async fn test_language_switch_is_served_from_the_other_language_row() {
+async fn test_language_switch_fetches_localized_poster_and_caches_per_language() {
     let log: Log = Arc::new(StdMutex::new(Vec::new()));
     let l = log.clone();
     let base = spawn_mock_server(move |_method, path, _body| {
         l.lock().unwrap().push(path.clone());
-        if path.starts_with("/tv/200") {
-            // translations embedded: hu + en, both with an overview
+        if path.starts_with("/movie/306") && path.contains("language=de-DE") {
             return (
                 200,
                 vec![],
-                r#"{"id":200,"name":"Dune","original_language":"de","poster_path":"/p.jpg","first_air_date":"2021-10-22","overview":"o200","vote_average":7.0,"translations":{"translations":[{"iso_639_1":"hu","data":{"name":"Dűne","overview":"magyar"}},{"iso_639_1":"en","data":{"name":"Dune EN","overview":"english"}}]}}"#.to_string(),
+                r#"{"id":306,"title":"Beverly Hills Cop III","original_title":"Beverly Hills Cop III","original_language":"en","poster_path":"/bhc3_de.jpg","backdrop_path":"/bg_de.jpg","release_date":"1994-05-24","overview":"Deutsche Beschreibung","vote_average":5.9,"translations":{"translations":[{"iso_639_1":"hu","data":{"title":"Beverly Hills-i zsaru 3.","overview":"Magyar leírás"}},{"iso_639_1":"en","data":{"title":"Beverly Hills Cop III","overview":"English overview"}}]}}"#.to_string(),
+            );
+        }
+        if path.starts_with("/movie/306") && path.contains("language=hu-HU") {
+            return (
+                200,
+                vec![],
+                r#"{"id":306,"title":"Beverly Hills-i zsaru 3.","original_title":"Beverly Hills Cop III","original_language":"en","poster_path":"/bhc3_hu.jpg","backdrop_path":"/bg_hu.jpg","release_date":"1994-05-24","overview":"Magyar leírás","vote_average":5.9,"translations":{"translations":[{"iso_639_1":"hu","data":{"title":"Beverly Hills-i zsaru 3.","overview":"Magyar leírás"}},{"iso_639_1":"en","data":{"title":"Beverly Hills Cop III","overview":"English overview"}}]}}"#.to_string(),
+            );
+        }
+        if path.starts_with("/movie/306") && path.contains("language=en-US") {
+            return (
+                200,
+                vec![],
+                r#"{"id":306,"title":"Beverly Hills Cop III","original_title":"Beverly Hills Cop III","original_language":"en","poster_path":"/bhc3_en.jpg","backdrop_path":"/bg_en.jpg","release_date":"1994-05-24","overview":"English overview","vote_average":5.9,"translations":{"translations":[{"iso_639_1":"hu","data":{"title":"Beverly Hills-i zsaru 3.","overview":"Magyar leírás"}},{"iso_639_1":"en","data":{"title":"Beverly Hills Cop III","overview":"English overview"}}]}}"#.to_string(),
             );
         }
         (404, vec![], "{}".to_string())
@@ -385,21 +398,38 @@ async fn test_language_switch_is_served_from_the_other_language_row() {
     .await;
     let state = tmdb_state(base).await;
 
-    let hu = get_tmdb_by_id(&state, 200, "tv", "hu-HU", None, false).await.unwrap();
-    assert_eq!((hu.title.as_str(), hu.overview.as_deref()), ("Dune", Some("magyar")));
-    assert_eq!(hits(&log, "/tv/200"), 1);
+    // 1. Initial German lookup
+    let de = get_tmdb_by_id(&state, 306, "movie", "de-DE", Some("Beverly Hills Cop III"), false).await.unwrap();
+    assert_eq!(de.poster_path.as_deref(), Some("/bhc3_de.jpg"));
+    assert_eq!(de.backdrop_path.as_deref(), Some("/bg_de.jpg"));
+    assert_eq!(hits(&log, "/movie/306"), 1);
 
-    let en = get_tmdb_by_id(&state, 200, "tv", "en-US", None, false).await.unwrap();
-    assert_eq!(en.overview.as_deref(), Some("english"));
-    assert_eq!(en.title, "Dune EN");
-    assert_eq!(hits(&log, "/tv/200"), 1, "the switch must not hit the network");
-    assert_eq!(scalar(&state, "SELECT COUNT(*) FROM tmdb_cache WHERE tmdb_id = 200").await, 2, "stored for the next switch");
+    // 2. Switching to Hungarian must fetch the Hungarian poster instead of reusing the German one
+    let hu = get_tmdb_by_id(&state, 306, "movie", "hu-HU", Some("Beverly Hills Cop III"), false).await.unwrap();
+    assert_eq!(hu.poster_path.as_deref(), Some("/bhc3_hu.jpg"));
+    assert_eq!(hu.backdrop_path.as_deref(), Some("/bg_hu.jpg"));
+    assert_eq!(hu.overview.as_deref(), Some("Magyar leírás"));
+    assert_eq!(hits(&log, "/movie/306"), 2);
 
-    // a row without overviews (written before the columns existed) cannot be derived -> network
-    state.db.lock().await.execute("UPDATE tmdb_cache SET hu_overview = NULL, en_overview = NULL", []).unwrap();
-    state.db.lock().await.execute("DELETE FROM tmdb_cache WHERE lang = 'en-US'", []).unwrap();
-    get_tmdb_by_id(&state, 200, "tv", "en-US", None, false).await.unwrap();
-    assert_eq!(hits(&log, "/tv/200"), 2);
+    // 3. Switching to English must fetch the English poster instead of reusing German or Hungarian
+    let en = get_tmdb_by_id(&state, 306, "movie", "en-US", Some("Beverly Hills Cop III"), false).await.unwrap();
+    assert_eq!(en.poster_path.as_deref(), Some("/bhc3_en.jpg"));
+    assert_eq!(en.backdrop_path.as_deref(), Some("/bg_en.jpg"));
+    assert_eq!(en.overview.as_deref(), Some("English overview"));
+    assert_eq!(hits(&log, "/movie/306"), 3);
+    assert_eq!(scalar(&state, "SELECT COUNT(*) FROM tmdb_cache WHERE tmdb_id = 306").await, 3);
+
+    // 4. Subsequent switches back and forth are served from cache (0 additional HTTP calls)
+    let hu2 = get_tmdb_by_id(&state, 306, "movie", "hu-HU", Some("Beverly Hills Cop III"), false).await.unwrap();
+    let en2 = get_tmdb_by_id(&state, 306, "movie", "en-US", Some("Beverly Hills Cop III"), false).await.unwrap();
+    assert_eq!(hu2.poster_path.as_deref(), Some("/bhc3_hu.jpg"));
+    assert_eq!(en2.poster_path.as_deref(), Some("/bhc3_en.jpg"));
+    assert_eq!(hits(&log, "/movie/306"), 3, "cached per-language rows must not hit the network again");
+
+    // 5. Same-language lookup under a different query_title key reuses the cached same-language row (0 HTTP calls)
+    let hu_alias = get_tmdb_by_id(&state, 306, "movie", "hu-HU", Some("Beverly Hills-i zsaru 3."), false).await.unwrap();
+    assert_eq!(hu_alias.poster_path.as_deref(), Some("/bhc3_hu.jpg"));
+    assert_eq!(hits(&log, "/movie/306"), 3, "same-language reuse across title keys costs 0 HTTP calls");
 }
 
 #[tokio::test]
@@ -667,7 +697,7 @@ async fn test_lang_switch_ignores_stale_id_and_does_not_leak_hu_overview() {
 }
 
 #[tokio::test]
-async fn test_app_language_switch_reuses_sibling_row_in_get_tmdb_details() {
+async fn test_app_language_switch_fetches_localized_poster_by_known_id_in_get_tmdb_details() {
     let log: Log = Arc::new(StdMutex::new(Vec::new()));
     let l = log.clone();
     let base = spawn_mock_server(move |_method, path, _body| {
@@ -676,7 +706,7 @@ async fn test_app_language_switch_reuses_sibling_row_in_get_tmdb_details() {
             return (
                 200,
                 vec![],
-                r#"{"results":[{"id":301,"media_type":"tv","name":"Sötétség","original_name":"Dark","original_language":"de","poster_path":"/d.jpg","first_air_date":"2017-12-01","overview":"Magyar leírás","vote_average":8.4}]}"#.to_string(),
+                r#"{"results":[{"id":301,"media_type":"tv","name":"Sötétség","original_name":"Dark","original_language":"de","poster_path":"/d_hu.jpg","first_air_date":"2017-12-01","overview":"Magyar leírás","vote_average":8.4}]}"#.to_string(),
             );
         }
         if path.starts_with("/tv/301/translations") {
@@ -684,6 +714,13 @@ async fn test_app_language_switch_reuses_sibling_row_in_get_tmdb_details() {
                 200,
                 vec![],
                 r#"{"translations":[{"iso_639_1":"hu","data":{"name":"Sötétség","overview":"Magyar leírás"}},{"iso_639_1":"en","data":{"name":"Dark","overview":"English overview"}}]}"#.to_string(),
+            );
+        }
+        if path.starts_with("/tv/301?") && path.contains("language=en-US") {
+            return (
+                200,
+                vec![],
+                r#"{"id":301,"name":"Dark","original_name":"Dark","original_language":"de","poster_path":"/d_en.jpg","first_air_date":"2017-12-01","overview":"English overview","vote_average":8.4,"translations":{"translations":[{"iso_639_1":"hu","data":{"name":"Sötétség","overview":"Magyar leírás"}},{"iso_639_1":"en","data":{"name":"Dark","overview":"English overview"}}]}}"#.to_string(),
             );
         }
         (404, vec![], "{}".to_string())
@@ -696,21 +733,34 @@ async fn test_app_language_switch_reuses_sibling_row_in_get_tmdb_details() {
         .unwrap()
         .unwrap();
     assert_eq!(hu.title, "Sötétség");
+    assert_eq!(hu.poster_path.as_deref(), Some("/d_hu.jpg"));
     assert_eq!(hu.overview.as_deref(), Some("Magyar leírás"));
-    let reqs_after_hu = log.lock().unwrap().len();
-    assert_eq!(reqs_after_hu, 2);
+    assert_eq!(hits(&log, "/search/multi"), 1);
+    assert_eq!(log.lock().unwrap().len(), 2);
 
-    // Switching app language to English for the same title costs 0 network requests
+    // Switching app language to English skips /search/multi and fetches /tv/301 directly for en-US
+    // so it gets the English localized poster without re-searching.
     let en = get_tmdb_details_inner(&state, "Sötétség".to_string(), Some("en-US".to_string()))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(en.tmdb_id, 301);
     assert_eq!(en.title, "Dark");
+    assert_eq!(en.poster_path.as_deref(), Some("/d_en.jpg"));
     assert_eq!(en.overview.as_deref(), Some("English overview"));
-    assert_eq!(log.lock().unwrap().len(), reqs_after_hu, "app language switch must use 0 HTTP calls");
+    assert_eq!(hits(&log, "/search/multi"), 1, "app language switch must reuse known tmdb_id instead of re-searching");
+    assert_eq!(hits(&log, "/tv/301?"), 1, "exactly one localized details call for the new language");
 
-    // A manual 'none' marker in Hungarian also stays respected after switching to English
+    // Repeated English lookup is served from cache (0 additional HTTP calls)
+    let reqs_after_en = log.lock().unwrap().len();
+    let en2 = get_tmdb_details_inner(&state, "Sötétség".to_string(), Some("en-US".to_string()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(en2.poster_path.as_deref(), Some("/d_en.jpg"));
+    assert_eq!(log.lock().unwrap().len(), reqs_after_en);
+
+    // A manual 'none' marker in Hungarian also stays respected after switching to English (0 HTTP calls)
     {
         let conn = state.db.lock().await;
         store_manual_none(&conn, "NoMatchShow", "hu-HU").unwrap();
@@ -719,5 +769,85 @@ async fn test_app_language_switch_reuses_sibling_row_in_get_tmdb_details() {
         .await
         .unwrap();
     assert!(none_en.is_none());
-    assert_eq!(log.lock().unwrap().len(), reqs_after_hu, "manual none must not trigger a search after language switch");
+    assert_eq!(log.lock().unwrap().len(), reqs_after_en, "manual none must not trigger a search after language switch");
+}
+
+#[tokio::test]
+async fn test_search_falls_back_when_colon_punctuation_fails() {
+    let log: Log = Arc::new(StdMutex::new(Vec::new()));
+    let l = log.clone();
+    let base = spawn_mock_server(move |_method, path, _body| {
+        l.lock().unwrap().push(path.clone());
+        if path.starts_with("/search/multi") {
+            // Simulate TMDB failing when ':' (%3A) is in the query, and succeeding on the normalized fallback
+            if path.contains("%3A") || path.contains(':') {
+                return (200, vec![], search_body(&[]));
+            }
+            return (
+                200,
+                vec![],
+                r#"{"results":[{"id":423204,"media_type":"movie","title":"Támadás a Fehér Ház ellen 3. - A védangyal bukása","original_title":"Angel Has Fallen","original_language":"en","poster_path":"/hu_angel.jpg","release_date":"2019-08-21","overview":"Magyar leírás","vote_average":6.6}]}"#.to_string(),
+            );
+        }
+        (404, vec![], "{}".to_string())
+    })
+    .await;
+    let state = tmdb_state(base).await;
+
+    // 1. Automatic modal lookup finds the movie via punctuation-normalized fallback
+    let found = get_tmdb_details_inner(
+        &state,
+        "Támadás a Fehér Ház ellen 3: A védangyal bukása".to_string(),
+        Some("hu-HU".to_string()),
+    )
+    .await
+    .unwrap()
+    .expect("punctuation fallback must match Angel Has Fallen");
+    assert_eq!(found.tmdb_id, 423204);
+    assert_eq!(found.poster_path.as_deref(), Some("/hu_angel.jpg"));
+    assert_eq!(hits(&log, "/search/multi"), 2, "literal search (0 hits) + punctuation-normalized fallback");
+
+    // 2. Fix overlay search_tmdb_inner also uses the punctuation fallback
+    let items = search_tmdb_inner(
+        &state,
+        "Támadás a Fehér Ház ellen 3: A védangyal bukása".to_string(),
+        Some("hu-HU".to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, 423204);
+}
+
+#[tokio::test]
+async fn test_localized_poster_prefers_images_matching_target_lang() {
+    let log: Log = Arc::new(StdMutex::new(Vec::new()));
+    let l = log.clone();
+    let base = spawn_mock_server(move |_method, path, _body| {
+        l.lock().unwrap().push(path.clone());
+        if path.starts_with("/movie/423204?") && path.contains("language=en-US") {
+            // Simulate root poster_path still pointing to a non-English poster while images.posters has English ones
+            return (
+                200,
+                vec![],
+                r#"{"id":423204,"title":"Angel Has Fallen","original_title":"Angel Has Fallen","original_language":"en","poster_path":"/hu_fallback.jpg","release_date":"2019-08-21","overview":"English overview","vote_average":6.6,"translations":{"translations":[{"iso_639_1":"hu","data":{"title":"Támadás a Fehér Ház ellen 3. - A védangyal bukása","overview":"Magyar leírás"}},{"iso_639_1":"en","data":{"title":"Angel Has Fallen","overview":"English overview"}}]},"images":{"posters":[{"file_path":"/en_low.jpg","iso_639_1":"en","vote_average":9.0,"vote_count":1},{"file_path":"/en_top.jpg","iso_639_1":"en","vote_average":6.8,"vote_count":42},{"file_path":"/textless.jpg","iso_639_1":null,"vote_average":8.0,"vote_count":50}]}}"#.to_string(),
+            );
+        }
+        (404, vec![], "{}".to_string())
+    })
+    .await;
+    let state = tmdb_state(base).await;
+
+    let en = get_tmdb_by_id(&state, 423204, "movie", "en-US", None, false).await.unwrap();
+    assert_eq!(
+        en.poster_path.as_deref(),
+        Some("/en_top.jpg"),
+        "must pick the highest-voted poster tagged with the requested language"
+    );
+    let captured = log.lock().unwrap();
+    assert!(
+        captured.iter().any(|p| p.contains("include_image_language=en%2Cnull") || p.contains("include_image_language=en,null")),
+        "request must ask TMDB for target-language images: {:?}",
+        *captured
+    );
 }

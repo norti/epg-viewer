@@ -243,6 +243,7 @@ export function resetModalTmdbUi(preserveTrakt = false) {
   const tmdbLoading = document.getElementById("modalTmdbLoading");
   const tmdbOverview = document.getElementById("modalTmdbOverview");
   const tmdbOverviewText = document.getElementById("modalTmdbOverviewText");
+  const modalTitleEl = document.getElementById("modalTitle");
 
   posterCol.classList.add("u-hidden");
   posterImg.src = "";
@@ -261,6 +262,14 @@ export function resetModalTmdbUi(preserveTrakt = false) {
   tmdbOverview.classList.add("u-hidden");
   tmdbOverviewText.textContent = "";
   tmdbLoading.classList.add("u-hidden");
+  if (modalTitleEl) {
+    modalTitleEl.classList.remove("modal-title--interactive");
+    modalTitleEl.onclick = null;
+    modalTitleEl.onkeydown = null;
+    modalTitleEl.title = "";
+    modalTitleEl.removeAttribute?.("role");
+    modalTitleEl.removeAttribute?.("tabindex");
+  }
   if (!preserveTrakt) {
     detachFromModal();
   }
@@ -405,9 +414,12 @@ export function renderTmdbDetailsInModal(tmdbData, options = {}) {
     en: enBadge,
     orig: origBadge,
   };
-  const activeLang = (options.activeLang || getCurrentModalLang() || "").toLowerCase();
+  const sourceDefaultLang = getCurrentModalLang();
+  const sourceDefaultPrefix = (sourceDefaultLang || "").toLowerCase().split("-")[0];
+  const activeLang = (options.activeLang || sourceDefaultLang || "").toLowerCase();
   const activeLangPrefix = activeLang.split("-")[0];
   let initialActiveBadge = null;
+  let sourceMatchingBadge = null;
 
   variants.forEach((variant) => {
     const badgeEl = badgeMap[variant.slot];
@@ -425,17 +437,36 @@ export function renderTmdbDetailsInModal(tmdbData, options = {}) {
     badgeEl.onclick = () => switchTmdbLang(tmdbData, variant.tmdbLang, badgeEl);
     variantsRow.appendChild(badgeEl);
 
-    if (!initialActiveBadge) {
-      const variantPrefix = variant.tmdbLang.toLowerCase().split("-")[0];
-      if (variantPrefix === activeLangPrefix) {
-        initialActiveBadge = badgeEl;
-      }
+    const variantPrefix = variant.tmdbLang.toLowerCase().split("-")[0];
+    if (!initialActiveBadge && variantPrefix === activeLangPrefix) {
+      initialActiveBadge = badgeEl;
+    }
+    if (!sourceMatchingBadge && variantPrefix === sourceDefaultPrefix) {
+      sourceMatchingBadge = badgeEl;
     }
   });
 
   if (variants.length > 0) {
     variantsRow.classList.remove("u-hidden");
     setActiveTitleVariantBadge(initialActiveBadge);
+  }
+
+  // Make the programme's original EPG title clickable to restore the source's default language (overview + poster)
+  const modalTitleEl = document.getElementById("modalTitle");
+  if (modalTitleEl && tmdbData.tmdbId && tmdbData.mediaType && sourceDefaultLang) {
+    const restoreSourceLang = () =>
+      switchTmdbLang(tmdbData, sourceDefaultLang, sourceMatchingBadge);
+    modalTitleEl.classList.add("modal-title--interactive");
+    modalTitleEl.title = t("tmdb_restore_source_lang_title");
+    modalTitleEl.setAttribute?.("role", "button");
+    modalTitleEl.setAttribute?.("tabindex", "0");
+    modalTitleEl.onclick = restoreSourceLang;
+    modalTitleEl.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault?.();
+        restoreSourceLang();
+      }
+    };
   }
 
   // TMDB Overview
@@ -514,9 +545,7 @@ async function switchTmdbLang(tmdbData, targetLang, clickedBadgeEl) {
 
     tmdbLoading.classList.add("u-hidden");
 
-    if (clickedBadgeEl) {
-      setActiveTitleVariantBadge(clickedBadgeEl);
-    }
+    setActiveTitleVariantBadge(clickedBadgeEl || null);
 
     const isCurrentSwitch = () =>
       fetchIndex === state.currentModalFetchIndex &&

@@ -1,4 +1,4 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod google;
 mod migrations;
@@ -4055,6 +4055,23 @@ struct TmdbRawItem {
     first_air_date: Option<String>,
     #[serde(default)]
     translations: Option<TmdbTranslationsResponse>,
+    #[serde(default)]
+    images: Option<TmdbImagesResponse>,
+}
+
+#[derive(Deserialize, Debug)]
+struct TmdbImagesResponse {
+    posters: Option<Vec<TmdbImageItem>>,
+}
+
+#[derive(Deserialize, Debug)]
+struct TmdbImageItem {
+    file_path: String,
+    iso_639_1: Option<String>,
+    #[serde(default)]
+    vote_average: Option<f64>,
+    #[serde(default)]
+    vote_count: Option<i64>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -4154,6 +4171,76 @@ pub(crate) fn extract_year_hint(raw_title: &str) -> Option<u32> {
         .as_str()
         .parse()
         .ok()
+}
+
+/// Normalizes punctuation delimiters (`:`, `-`, `–`, `—`, `.`, `/`, `;`, `,`) into spaces for
+/// a fallback TMDB search when the literal query returns no hits (e.g. EPG uses `3: ` while
+/// TMDB indexes `3. - `, or `:` interferes with TMDB's search tokenizer).
+/// Returns `None` if the normalized string is empty or identical to the trimmed input.
+pub(crate) fn tmdb_punctuation_fallback_query(query: &str) -> Option<String> {
+    let replaced: String = query
+        .chars()
+        .map(|c| match c {
+            ':' | '-' | '–' | '—' | '.' | '/' | ';' | ',' => ' ',
+            _ => c,
+        })
+        .collect();
+    let collapsed = RE_SPACES.replace_all(replaced.trim(), " ").to_string();
+    if collapsed.is_empty() || collapsed == query.trim() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+/// Picks the best localized poster for `target_lang` when `images.posters` is present on `raw_item`.
+/// If TMDB's root `poster_path` is already tagged with the requested primary language, it is kept;
+/// otherwise, if posters explicitly tagged for `target_lang` exist, the highest-voted one is chosen.
+/// Falls back to `raw_item.poster_path` when no matching localized poster exists.
+fn pick_localized_poster(raw_item: &TmdbRawItem, target_lang: &str) -> Option<String> {
+    let target_iso = target_lang
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if !target_iso.is_empty() {
+        if let Some(posters) = raw_item.images.as_ref().and_then(|imgs| imgs.posters.as_ref()) {
+            let matching: Vec<&TmdbImageItem> = posters
+                .iter()
+                .filter(|p| {
+                    p.iso_639_1
+                        .as_deref()
+                        .is_some_and(|code| code.eq_ignore_ascii_case(&target_iso))
+                        && !p.file_path.trim().is_empty()
+                })
+                .collect();
+
+            if !matching.is_empty() {
+                if let Some(ref root_poster) = raw_item.poster_path {
+                    if matching.iter().any(|p| &p.file_path == root_poster) {
+                        return Some(root_poster.clone());
+                    }
+                }
+                if let Some(best) = matching.into_iter().max_by(|a, b| {
+                    a.vote_count
+                        .unwrap_or(0)
+                        .cmp(&b.vote_count.unwrap_or(0))
+                        .then_with(|| {
+                            a.vote_average
+                                .unwrap_or(0.0)
+                                .partial_cmp(&b.vote_average.unwrap_or(0.0))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                }) {
+                    return Some(best.file_path.clone());
+                }
+            }
+        }
+    }
+
+    raw_item.poster_path.clone()
 }
 
 fn fold_diacritic(c: char) -> &'static str {
@@ -4742,9 +4829,13 @@ pub(crate) async fn get_tmdb_details_inner(
             }
         }
 
-        // 1b. Sibling-language lookup for full app language switches (0 HTTP calls when the other
-        //     language row already carries both title and overview, or a manual negative marker).
-        {
+        // 1b. Sibling-language lookup:
+        //     - A manual negative ('none') marker stays respected across languages with 0 HTTP calls.
+        //     - For a known positive match in another language, fetch that exact (tmdb_id, media_type)
+        //       for `target_lang` via get_tmdb_by_id_inner (0 HTTP calls if `target_lang` is already
+        //       cached under another key, otherwise 1 localized details request) so the target
+        //       language gets its own localized poster_path/backdrop_path without re-searching.
+        let positive_sibling: Option<(i64, String, bool)> = {
             let conn = state.db.lock().await;
             let sibling: Option<(Option<i64>, Option<String>, i64)> = conn
                 .query_row(
@@ -4759,28 +4850,21 @@ pub(crate) async fn get_tmdb_details_inner(
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .ok();
-            if let Some((sib_id, sib_mt, sib_manual)) = sibling {
-                if sib_mt.as_deref() == Some("none") && sib_manual != 0 {
+            match sibling {
+                Some((_, Some(ref mt), sib_manual)) if mt == "none" && sib_manual != 0 => {
                     state.stats.tmdb_cache_hit.fetch_add(1, Ordering::Relaxed);
                     return Ok(None);
                 }
-                if let (Some(tid), Some(mt)) = (sib_id, sib_mt.as_deref()) {
-                    if let Some((details, hu_over, en_over)) =
-                        derive_details_from_sibling_lang(&conn, tid, mt, &target_lang)
-                    {
-                        let _ = write_tmdb_row(
-                            &conn,
-                            &clean,
-                            &target_lang,
-                            &details,
-                            &hu_over,
-                            &en_over,
-                            sib_manual != 0,
-                        );
-                        state.stats.tmdb_cache_hit.fetch_add(1, Ordering::Relaxed);
-                        return Ok(Some(details));
-                    }
-                }
+                Some((Some(tid), Some(mt), sib_manual)) => Some((tid, mt, sib_manual != 0)),
+                _ => None,
+            }
+        };
+
+        if let Some((tid, mt, is_manual)) = positive_sibling {
+            match get_tmdb_by_id_inner(state, tid, &mt, &target_lang, Some(&clean), false, is_manual).await {
+                Ok(details) => return Ok(Some(details)),
+                Err(_) if get_tmdb_api_key_from_state(state).await.is_none() => return Ok(None),
+                Err(err) => return Err(err),
             }
         }
 
@@ -4797,9 +4881,24 @@ pub(crate) async fn get_tmdb_details_inner(
         // Pick best-matching movie/tv candidate instead of blindly taking the first result
         let mut matched_item = best_tmdb_match(search_res, &clean, year_hint);
 
+        // Retry with punctuation delimiters (':', '-', '.', etc.) replaced by spaces when literal search fails
+        let punct_fallback = tmdb_punctuation_fallback_query(&clean);
+        if matched_item.is_none() {
+            if let Some(ref norm_q) = punct_fallback {
+                let norm_res = tmdb_search_items(state, &api_key, norm_q, &target_lang).await?;
+                matched_item = best_tmdb_match(norm_res, &clean, year_hint);
+            }
+        }
+
         if matched_item.is_none() && target_lang != "en-US" {
             let fallback = tmdb_search_items(state, &api_key, &clean, "en-US").await?;
             matched_item = best_tmdb_match(fallback, &clean, year_hint);
+            if matched_item.is_none() {
+                if let Some(ref norm_q) = punct_fallback {
+                    let norm_fallback = tmdb_search_items(state, &api_key, norm_q, "en-US").await?;
+                    matched_item = best_tmdb_match(norm_fallback, &clean, year_hint);
+                }
+            }
         }
 
         let item = match matched_item {
@@ -5016,64 +5115,6 @@ fn write_tmdb_row(
     )
 }
 
-/// Builds the details of `lang` from the row of the *other* UI language (same TMDB item) when that row holds
-/// both title and overview of `lang`, so a language switch costs no request. Rows written before the overview
-/// columns existed lack them and fall through to the network. Poster, backdrop and rating are language
-/// independent and reused. Returns the details plus the overviews to store next to them.
-fn derive_details_from_sibling_lang(
-    conn: &Connection,
-    tmdb_id: i64,
-    media_type: &str,
-    lang: &str,
-) -> Option<(TmdbDetails, Option<String>, Option<String>)> {
-    let want_hu = lang.starts_with("hu");
-    if !want_hu && !lang.starts_with("en") {
-        return None;
-    }
-    let row: (TmdbDetails, Option<String>, Option<String>) = conn
-        .query_row(
-            "SELECT hu_title, en_title, original_title, original_language, poster_path, backdrop_path,
-                    vote_average, release_date, hu_overview, en_overview
-             FROM tmdb_cache
-             WHERE tmdb_id = ?1 AND media_type = ?2 AND lang != ?3
-               AND (hu_overview IS NOT NULL OR en_overview IS NOT NULL)
-             ORDER BY updated_at DESC
-             LIMIT 1",
-            params![tmdb_id, media_type, lang],
-            |r| {
-                let hu_title: Option<String> = r.get(0)?;
-                let en_title: Option<String> = r.get(1)?;
-                let hu_over: Option<String> = r.get(8)?;
-                let en_over: Option<String> = r.get(9)?;
-                let details = TmdbDetails {
-                    tmdb_id,
-                    title: String::new(),
-                    hu_title,
-                    en_title,
-                    original_title: r.get(2)?,
-                    original_language: r.get(3)?,
-                    media_type: Some(media_type.to_string()),
-                    poster_path: r.get(4)?,
-                    backdrop_path: r.get(5)?,
-                    overview: None,
-                    vote_average: r.get(6)?,
-                    release_date: r.get(7)?,
-                };
-                Ok((details, hu_over, en_over))
-            },
-        )
-        .ok()?;
-    let (mut details, hu_over, en_over) = row;
-    let (title, overview) = if want_hu {
-        (details.hu_title.clone(), hu_over.clone())
-    } else {
-        (details.en_title.clone(), en_over.clone())
-    };
-    details.title = title.filter(|t| !t.trim().is_empty())?;
-    details.overview = Some(overview.filter(|o| !o.trim().is_empty())?);
-    Some((details, hu_over, en_over))
-}
-
 /// Lazy refresh of old automatic id rows (rating, poster, overview change over time). Runs after a sync,
 /// outside the read path, and touches at most `limit` rows per call. Manual rows and title mappings
 /// (`query_title` without the `~id:` prefix) are never refreshed automatically.
@@ -5165,27 +5206,7 @@ async fn get_tmdb_by_id_inner(
                     },
                 ).ok()
             } else {
-                conn.query_row(
-                    "SELECT tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date
-                     FROM tmdb_cache WHERE tmdb_id = ?1 AND media_type = ?2 AND lang = ?3 LIMIT 1",
-                    params![tmdb_id, media_type, lang],
-                    |row| {
-                        Ok((
-                            row.get::<_, Option<i64>>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                            row.get::<_, Option<String>>(4)?,
-                            row.get::<_, Option<String>>(5)?,
-                            row.get::<_, Option<String>>(6)?,
-                            row.get::<_, Option<String>>(7)?,
-                            row.get::<_, Option<String>>(8)?,
-                            row.get::<_, Option<String>>(9)?,
-                            row.get::<_, Option<f64>>(10)?,
-                            row.get::<_, Option<String>>(11)?,
-                        ))
-                    },
-                ).ok()
+                None
             };
 
             if let Some((Some(cached_id), media, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date)) = cached {
@@ -5208,15 +5229,58 @@ async fn get_tmdb_by_id_inner(
                 }
             }
 
-            // No row for this language: the other language's row may already hold everything (no request).
-            if let Some((details, hu_over, en_over)) = derive_details_from_sibling_lang(&conn, tmdb_id, media_type, lang) {
-                let key = match cache_key_override {
-                    Some(k) => k.to_string(),
-                    None => format!("~id:{}:{}", media_type, tmdb_id),
-                };
-                let _ = write_tmdb_row(&conn, &key, lang, &details, &hu_over, &en_over, mark_manual);
-                state.stats.tmdb_cache_hit.fetch_add(1, Ordering::Relaxed);
-                return Ok(details);
+            // Same-language fallback by (tmdb_id, media_type, lang): safe to reuse because
+            // it belongs to the exact requested language (including localized poster/backdrop).
+            // Never derive across different languages, because TMDB posters are language-specific.
+            let same_lang_row = conn.query_row(
+                "SELECT tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date, hu_overview, en_overview
+                 FROM tmdb_cache
+                 WHERE tmdb_id = ?1 AND media_type = ?2 AND lang = ?3
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                params![tmdb_id, media_type, lang],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Option<f64>>(10)?,
+                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                        row.get::<_, Option<String>>(13)?,
+                    ))
+                },
+            ).ok();
+
+            if let Some((Some(cached_id), media, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date, hu_over, en_over)) = same_lang_row {
+                if media.as_deref() == Some(media_type) && cached_id == tmdb_id {
+                    let details = TmdbDetails {
+                        tmdb_id: cached_id,
+                        title: title.unwrap_or_default(),
+                        hu_title,
+                        en_title,
+                        original_title,
+                        original_language,
+                        media_type: media,
+                        poster_path,
+                        backdrop_path,
+                        overview,
+                        vote_average,
+                        release_date,
+                    };
+                    if let Some(key) = cache_key_override {
+                        let _ = write_tmdb_row(&conn, key, lang, &details, &hu_over, &en_over, mark_manual);
+                    }
+                    state.stats.tmdb_cache_hit.fetch_add(1, Ordering::Relaxed);
+                    return Ok(details);
+                }
             }
         }
 
@@ -5227,13 +5291,25 @@ async fn get_tmdb_by_id_inner(
 
         let details_url = format!("{}/{}/{}", state.tmdb.base, media_type, tmdb_id);
         let http_key = format!("id:{}:{}:{}", media_type, tmdb_id, lang);
+        let lang_iso = lang
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let include_image_lang = if lang_iso.is_empty() {
+            "null".to_string()
+        } else {
+            format!("{},null", lang_iso)
+        };
         let text = tmdb_get_text(state, &http_key, || {
             apply_tmdb_auth(
                 state.http.get(&details_url)
                     .header("Accept", "application/json")
                     .query(&[
                         ("language", lang),
-                        ("append_to_response", "translations,external_ids"),
+                        ("append_to_response", "translations,external_ids,images"),
+                        ("include_image_language", include_image_lang.as_str()),
                     ]),
                 &api_key,
             )
@@ -5243,6 +5319,7 @@ async fn get_tmdb_by_id_inner(
 
         let mut raw_item: TmdbRawItem = serde_json::from_str(&text).map_err(|e| format!("JSON hiba: {}", e))?;
         raw_item.media_type = Some(media_type.to_string());
+        raw_item.poster_path = pick_localized_poster(&raw_item, lang);
 
         let fallback_title = raw_item
             .title
@@ -5309,10 +5386,23 @@ pub(crate) async fn search_tmdb_inner(
         results = tmdb_search_items(state, &api_key, &cleaned, &target_lang).await?;
     }
 
+    // Retry with punctuation delimiters (':', '-', '.', etc.) replaced by spaces when literal search fails
+    let query_term = if !cleaned.is_empty() { &cleaned } else { &q };
+    let punct_fallback = tmdb_punctuation_fallback_query(query_term);
+    if results.is_empty() {
+        if let Some(ref norm_q) = punct_fallback {
+            results = tmdb_search_items(state, &api_key, norm_q, &target_lang).await?;
+        }
+    }
+
     // Fallback to en-US if still empty and language was not en-US
     if results.is_empty() && target_lang != "en-US" {
-        let query_term = if !cleaned.is_empty() { &cleaned } else { &q };
         results = tmdb_search_items(state, &api_key, query_term, "en-US").await?;
+        if results.is_empty() {
+            if let Some(ref norm_q) = punct_fallback {
+                results = tmdb_search_items(state, &api_key, norm_q, "en-US").await?;
+            }
+        }
     }
 
     let mut items = Vec::new();
@@ -5364,6 +5454,24 @@ async fn set_tmdb_match(state: tauri::State<'_, AppState>,
 
     let target_lang = lang.unwrap_or_else(|| "hu-HU".to_string());
     let details = get_tmdb_by_id_inner(state.inner(), tmdb_id, &media_type, &target_lang, Some(&cache_key), true, true).await?;
+    {
+        let conn = state.db.lock().await;
+        // Drop any old automatic rows for other languages on this title, and any other-language
+        // automatic rows for the same TMDB item that still carry an identical (potentially copied)
+        // poster_path, so switching language immediately after Fix fetches the true localized poster.
+        conn.execute(
+            "DELETE FROM tmdb_cache WHERE query_title = ?1 AND lang != ?2 AND is_manual = 0",
+            params![cache_key, target_lang],
+        ).ok();
+        if let Some(ref poster) = details.poster_path {
+            conn.execute(
+                "DELETE FROM tmdb_cache
+                 WHERE tmdb_id = ?1 AND media_type = ?2 AND lang != ?3
+                   AND is_manual = 0 AND poster_path = ?4",
+                params![tmdb_id, media_type, target_lang, poster],
+            ).ok();
+        }
+    }
     trakt::matcher::invalidate_match_cache(state.inner()).await;
     {
         use tauri::Emitter;
