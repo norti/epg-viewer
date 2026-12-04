@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.2.1 (2026-12-04)
+
+### Magyar
+- TMDB keresési fallback írásjeleket tartalmazó címekhez: ha a szó szerinti keresés nem ad találatot (pl. kettőspont, kötőjel vagy pont eltérése miatt), az automatikus lekérés és a TMDB Fix kereső is újrapróbálja a keresést normalizált címmel
+- Nyelvhez igazított TMDB poszterválasztás: a címváltozat-nyelvválasztó használatakor a rendszer a kiválasztott nyelvhez tartozó legjobb TMDB posztert és háttérképet tölti be a más nyelvből örökölt poszter helyett
+- Kattintható műsorcím a részletező modálban: a program eredeti EPG címére kattintva (vagy Enter/Szóköz gombbal) bármikor visszaállítható a forrás alapértelmezett nyelvű leírása és posztere
+- Automatikus TMDB gyorsítótár-tisztítás (v15–v16 migrációk): a korábbi örökölt poszterű és írásjel miatt sikertelen automatikus TMDB cache-sorok megújítása a kézi javítások megőrzésével
+- Tauri v2.13.0 függőségfrissítés, valamint Adatvédelmi irányelvek és Felhasználási feltételek dokumentumok hozzáadása
+
+### English
+- Punctuation-normalized TMDB search fallback: when a literal query returns no hits (e.g. colon, dash, or dot mismatches), both automatic lookups and the TMDB Fix search retry with punctuation normalized to spaces
+- Language-aware TMDB poster selection: switching title languages in the programme modal now fetches the highest-voted localized poster and backdrop for the target language instead of reusing another language's poster
+- Clickable programme title in the detail modal: click the original EPG title (or press Enter/Space) to restore the source's default language overview and poster at any time
+- Automatic TMDB cache cleanup (v15–v16 migrations): refreshes previously derived cross-language poster entries and punctuation-affected automatic negative cache entries while preserving all manual fixes
+- Updated Tauri runtime dependencies to v2.13.0 and added Privacy Policy and Terms of Service documents
+
 ## v1.2.0 (2026-11-27)
 
 ### Magyar
