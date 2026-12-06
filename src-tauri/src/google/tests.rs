@@ -1,5 +1,6 @@
 use crate::google::auth::{
-    generate_pkce, generate_state_nonce, load_google_tokens_from_db, parse_callback_target,
+    android_redirect_scheme_from_client_id, generate_pkce, generate_state_nonce,
+    load_google_tokens_from_db, parse_android_callback_url, parse_callback_target,
     save_google_tokens_in_conn, GoogleTokenResponse,
 };
 use crate::google::calendar::{
@@ -287,4 +288,32 @@ fn test_calendar_event_tracking_sync_parsing_and_cleanup_filter() {
     // Cleanup all (None) selects both tracked EPG Viewer events
     let all = select_cleanup_candidates_in_conn(&conn, None, 2_000_000);
     assert_eq!(all.len(), 2);
+}
+
+#[test]
+fn test_android_oauth_scheme_and_callback_parsing() {
+    assert_eq!(
+        android_redirect_scheme_from_client_id("123456-abc.apps.googleusercontent.com").as_deref(),
+        Some("com.googleusercontent.apps.123456-abc")
+    );
+    assert_eq!(android_redirect_scheme_from_client_id("invalid-id"), None);
+
+    let ok = parse_android_callback_url(
+        "com.googleusercontent.apps.123456-abc:/oauth2redirect?state=st99&code=4%2F0A_code%2B1",
+        "st99",
+    )
+    .unwrap();
+    assert_eq!(ok, "4/0A_code+1");
+
+    assert!(parse_android_callback_url(
+        "com.googleusercontent.apps.123456-abc:/oauth2redirect?state=wrong&code=abc",
+        "st99",
+    )
+    .is_err());
+
+    assert!(parse_android_callback_url(
+        "com.googleusercontent.apps.123456-abc:/oauth2redirect?state=st99&error=access_denied",
+        "st99",
+    )
+    .is_err());
 }

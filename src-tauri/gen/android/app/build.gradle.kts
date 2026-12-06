@@ -14,11 +14,42 @@ val tauriProperties = Properties().apply {
     }
 }
 
+fun resolveGoogleAndroidClientId(): String {
+    val envVal = System.getenv("GOOGLE_ANDROID_CLIENT_ID")?.trim()
+    if (!envVal.isNullOrEmpty()) return envVal
+
+    val envLocalFile = rootProject.file("../../../.env.local")
+    if (envLocalFile.exists()) {
+        for (rawLine in envLocalFile.readLines()) {
+            val line = rawLine.trim()
+            if (line.isNotEmpty() && !line.startsWith("#")) {
+                val eqIdx = line.indexOf('=')
+                if (eqIdx > 0 && line.substring(0, eqIdx).trim() == "GOOGLE_ANDROID_CLIENT_ID") {
+                    val value = line.substring(eqIdx + 1).trim().trim('"', '\'')
+                    if (value.isNotEmpty()) return value
+                }
+            }
+        }
+    }
+    return ""
+}
+
+val googleOAuthRedirectScheme: String = run {
+    val cid = resolveGoogleAndroidClientId()
+    val suffix = ".apps.googleusercontent.com"
+    if (cid.endsWith(suffix) && cid.length > suffix.length) {
+        "com.googleusercontent.apps." + cid.removeSuffix(suffix)
+    } else {
+        "hu.nrt.epgviewer.oauth"
+    }
+}
+
 android {
     compileSdk = 37
     namespace = "hu.nrt.epgviewer"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
+        manifestPlaceholders["googleOAuthRedirectScheme"] = googleOAuthRedirectScheme
         applicationId = "hu.nrt.epgviewer"
         minSdk = 26
         targetSdk = 37

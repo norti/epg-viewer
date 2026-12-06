@@ -191,6 +191,35 @@ struct EpgResponse {
     programmes: Vec<Programme>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ChannelWithNow {
+    #[serde(flatten)]
+    channel: Channel,
+    now_title: Option<String>,
+    now_start: Option<String>,
+    now_stop: Option<String>,
+    now_start_ts: Option<i64>,
+    now_stop_ts: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct EpgSearchHit {
+    channel_id: String,
+    channel_name: String,
+    channel_icon: Option<String>,
+    source_id: String,
+    source_name: String,
+    time_offset: i32,
+    start: String,
+    stop: String,
+    start_ts: i64,
+    stop_ts: i64,
+    title: String,
+    desc: String,
+}
+
 use crate::migrations::{EMBEDDED_ENGLISH_LNG, EMBEDDED_HUNGARIAN_LNG};
 
 fn get_embedded_language(lang: &str) -> Option<&'static str> {
@@ -608,6 +637,413 @@ async fn get_epg_data(state: tauri::State<'_, AppState>, source_id: String) -> R
     for p in prog_iter.flatten() { programmes.push(p); }
 
     Ok(EpgResponse { channels, programmes })
+}
+
+fn civil_days_from_ymd(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn ymd_from_civil_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+pub(crate) fn date_str_ymd_window(date_str: &str) -> Option<(String, String)> {
+    let digits: String = date_str.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 8 {
+        return None;
+    }
+    let year: i64 = digits[0..4].parse().ok()?;
+    let month: i64 = digits[4..6].parse().ok()?;
+    let day: i64 = digits[6..8].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = civil_days_from_ymd(year, month, day);
+    let (py, pm, pd) = ymd_from_civil_days(days - 1);
+    let (ny, nm, nd) = ymd_from_civil_days(days + 1);
+    Some((
+        format!("{py:04}{pm:02}{pd:02}"),
+        format!("{ny:04}{nm:02}{nd:02}"),
+    ))
+}
+
+fn query_channel_programmes_inner(
+    conn: &Connection,
+    source_id: &str,
+    channel_id: &str,
+    date_str: Option<&str>,
+) -> Result<Vec<Programme>, String> {
+    if source_id.trim().is_empty() || channel_id.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let (real_src, real_ch, out_ch, include_offset) = if source_id == "__ALL_FAVORITES__" {
+        if let Some((s, c)) = channel_id.split_once("::") {
+            (s.to_string(), c.to_string(), channel_id.to_string(), true)
+        } else {
+            return Ok(Vec::new());
+        }
+    } else {
+        (
+            source_id.to_string(),
+            channel_id.to_string(),
+            channel_id.to_string(),
+            false,
+        )
+    };
+
+    let window = date_str.and_then(date_str_ymd_window);
+    let mut sql = String::from(
+        "SELECT p.start, p.stop, p.title, p.desc, COALESCE(s.time_offset, 0)
+         FROM programmes p
+         LEFT JOIN sources s ON s.id = p.source_id
+         WHERE p.source_id = ?1 AND p.channel_id = ?2",
+    );
+    if window.is_some() {
+        sql.push_str(" AND substr(p.start, 1, 8) BETWEEN ?3 AND ?4");
+    }
+    sql.push_str(" ORDER BY COALESCE(p.start_ts, 0) ASC, p.start ASC");
+
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut rows_vec = Vec::new();
+    if let Some((prev_ymd, next_ymd)) = window {
+        let iter = stmt
+            .query_map(params![real_src, real_ch, prev_ymd, next_ymd], |row| {
+                let offset: i32 = row.get(4)?;
+                Ok(Programme {
+                    channel: out_ch.clone(),
+                    start: row.get(0)?,
+                    stop: row.get(1)?,
+                    title: row.get(2)?,
+                    desc: row.get(3)?,
+                    source_id: Some(real_src.clone()),
+                    time_offset: if include_offset { Some(offset) } else { None },
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for item in iter.flatten() {
+            rows_vec.push(item);
+        }
+    } else {
+        let iter = stmt
+            .query_map(params![real_src, real_ch], |row| {
+                let offset: i32 = row.get(4)?;
+                Ok(Programme {
+                    channel: out_ch.clone(),
+                    start: row.get(0)?,
+                    stop: row.get(1)?,
+                    title: row.get(2)?,
+                    desc: row.get(3)?,
+                    source_id: Some(real_src.clone()),
+                    time_offset: if include_offset { Some(offset) } else { None },
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for item in iter.flatten() {
+            rows_vec.push(item);
+        }
+    }
+
+    Ok(rows_vec)
+}
+
+#[tauri::command]
+async fn get_channel_programmes(
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+    channel_id: String,
+    date_str: Option<String>,
+) -> Result<Vec<Programme>, String> {
+    let conn = state.db.lock().await;
+    query_channel_programmes_inner(&conn, &source_id, &channel_id, date_str.as_deref())
+}
+
+fn query_source_channels_with_now_inner(
+    conn: &Connection,
+    source_id: &str,
+    now_ts: i64,
+) -> Result<Vec<ChannelWithNow>, String> {
+    if source_id.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let is_all_fav = source_id == "__ALL_FAVORITES__";
+    let channels = if is_all_fav {
+        query_all_favorites_channels(conn)?
+    } else {
+        query_source_channels(conn, source_id)?
+    };
+
+    struct NowInfo {
+        title: String,
+        start: String,
+        stop: String,
+        start_ts: i64,
+        stop_ts: i64,
+    }
+
+    let mut now_map: HashMap<String, NowInfo> = HashMap::new();
+    if is_all_fav {
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.source_id || '::' || p.channel_id AS key_id,
+                        p.title, p.start, p.stop, p.start_ts, p.stop_ts
+                 FROM channel_user_settings cus
+                 JOIN programmes p ON p.source_id = cus.source_id AND p.channel_id = cus.channel_id
+                 WHERE cus.is_favorite = 1 AND COALESCE(cus.is_hidden, 0) = 0
+                   AND p.start_ts IS NOT NULL AND p.stop_ts IS NOT NULL
+                   AND p.start_ts <= ?1 AND p.stop_ts > ?1
+                 ORDER BY p.start_ts DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map(params![now_ts], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    NowInfo {
+                        title: row.get(1)?,
+                        start: row.get(2)?,
+                        stop: row.get(3)?,
+                        start_ts: row.get(4)?,
+                        stop_ts: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for (k, info) in iter.flatten() {
+            now_map.entry(k).or_insert(info);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.channel_id, p.title, p.start, p.stop, p.start_ts, p.stop_ts
+                 FROM programmes p
+                 WHERE p.source_id = ?1
+                   AND p.start_ts IS NOT NULL AND p.stop_ts IS NOT NULL
+                   AND p.start_ts <= ?2 AND p.stop_ts > ?2
+                 ORDER BY p.start_ts DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map(params![source_id, now_ts], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    NowInfo {
+                        title: row.get(1)?,
+                        start: row.get(2)?,
+                        stop: row.get(3)?,
+                        start_ts: row.get(4)?,
+                        stop_ts: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for (k, info) in iter.flatten() {
+            now_map.entry(k).or_insert(info);
+        }
+    }
+
+    Ok(channels
+        .into_iter()
+        .map(|channel| {
+            let now = now_map.remove(&channel.id);
+            ChannelWithNow {
+                channel,
+                now_title: now.as_ref().map(|n| n.title.clone()),
+                now_start: now.as_ref().map(|n| n.start.clone()),
+                now_stop: now.as_ref().map(|n| n.stop.clone()),
+                now_start_ts: now.as_ref().map(|n| n.start_ts),
+                now_stop_ts: now.as_ref().map(|n| n.stop_ts),
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn get_source_channels_with_now(
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+    now_ts: Option<i64>,
+) -> Result<Vec<ChannelWithNow>, String> {
+    let ts = now_ts.unwrap_or_else(trakt::now_epoch_secs);
+    let conn = state.db.lock().await;
+    query_source_channels_with_now_inner(&conn, &source_id, ts)
+}
+
+fn search_epg_programmes_inner(
+    conn: &Connection,
+    source_id: &str,
+    query: &str,
+    date_str: Option<&str>,
+    limit: usize,
+) -> Result<Vec<EpgSearchHit>, String> {
+    if source_id.trim().is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let norm_query = normalise_for_match(query);
+    let tokens: Vec<&str> = norm_query.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let is_all_fav = source_id == "__ALL_FAVORITES__";
+    let window = date_str.and_then(date_str_ymd_window);
+
+    let mut sql = String::from(
+        "SELECT p.channel_id,
+                p.source_id,
+                COALESCE(s.name, '') AS source_name,
+                COALESCE(NULLIF(cus.custom_name, ''), c.name) AS channel_name,
+                COALESCE(NULLIF(cus.custom_icon, ''), c.icon) AS raw_icon,
+                img.sha256 AS cached_sha,
+                COALESCE(s.time_offset, 0) AS time_offset,
+                p.start,
+                p.stop,
+                COALESCE(p.start_ts, 0) AS start_ts,
+                COALESCE(p.stop_ts, 0) AS stop_ts,
+                p.title,
+                p.desc,
+                p.title_norm
+         FROM programmes p
+         JOIN channels c ON c.source_id = p.source_id AND c.id = p.channel_id
+         JOIN sources s ON s.id = p.source_id
+         LEFT JOIN channel_user_settings cus ON cus.source_id = p.source_id AND cus.channel_id = p.channel_id
+         LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
+         LEFT JOIN images_db.images img ON img.id = iu.image_id
+         WHERE COALESCE(cus.is_hidden, 0) = 0",
+    );
+
+    if is_all_fav {
+        sql.push_str(" AND COALESCE(cus.is_favorite, 0) = 1");
+        if window.is_some() {
+            sql.push_str(" AND substr(p.start, 1, 8) BETWEEN ?1 AND ?2");
+        }
+    } else {
+        sql.push_str(" AND p.source_id = ?1");
+        if window.is_some() {
+            sql.push_str(" AND substr(p.start, 1, 8) BETWEEN ?2 AND ?3");
+        }
+    }
+    sql.push_str(" ORDER BY COALESCE(p.start_ts, 0) ASC, p.start ASC");
+
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut matches: Vec<(u8, EpgSearchHit)> = Vec::new();
+
+    let mut process_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+        let title: String = row.get(11)?;
+        let desc: String = row.get(12)?;
+        let stored_title_norm: Option<String> = row.get(13)?;
+        let title_norm = stored_title_norm.unwrap_or_else(|| normalise_for_match(&title));
+
+        let title_matched = tokens.iter().all(|t| title_norm.contains(t));
+        let desc_matched = if title_matched {
+            false
+        } else {
+            let desc_norm = normalise_for_match(&desc);
+            tokens.iter().all(|t| desc_norm.contains(t))
+        };
+        if !title_matched && !desc_matched {
+            return Ok(());
+        }
+
+        let raw_ch_id: String = row.get(0)?;
+        let src_id: String = row.get(1)?;
+        let raw_icon: String = row.get(4)?;
+        let cached_sha: Option<String> = row.get(5)?;
+        let channel_icon = cached_sha
+            .filter(|s| !s.trim().is_empty())
+            .map(|sha| image_protocol_url(&sha))
+            .or_else(|| {
+                let t = raw_icon.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            });
+
+        let out_ch_id = if is_all_fav {
+            format!("{}::{}", src_id, raw_ch_id)
+        } else {
+            raw_ch_id
+        };
+
+        let hit = EpgSearchHit {
+            channel_id: out_ch_id,
+            channel_name: row.get(3)?,
+            channel_icon,
+            source_id: src_id,
+            source_name: row.get(2)?,
+            time_offset: row.get(6)?,
+            start: row.get(7)?,
+            stop: row.get(8)?,
+            start_ts: row.get(9)?,
+            stop_ts: row.get(10)?,
+            title,
+            desc,
+        };
+        matches.push((if title_matched { 0 } else { 1 }, hit));
+        Ok(())
+    };
+
+    if is_all_fav {
+        if let Some((prev_ymd, next_ymd)) = window {
+            let mut rows = stmt
+                .query(params![prev_ymd, next_ymd])
+                .map_err(|e| e.to_string())?;
+            while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                let _ = process_row(r);
+            }
+        } else {
+            let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+            while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                let _ = process_row(r);
+            }
+        }
+    } else if let Some((prev_ymd, next_ymd)) = window {
+        let mut rows = stmt
+            .query(params![source_id, prev_ymd, next_ymd])
+            .map_err(|e| e.to_string())?;
+        while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+            let _ = process_row(r);
+        }
+    } else {
+        let mut rows = stmt.query(params![source_id]).map_err(|e| e.to_string())?;
+        while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+            let _ = process_row(r);
+        }
+    }
+
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.start_ts.cmp(&b.1.start_ts)));
+    matches.truncate(limit);
+    Ok(matches.into_iter().map(|(_, h)| h).collect())
+}
+
+#[tauri::command]
+async fn search_epg_programmes(
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+    query: String,
+    date_str: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<EpgSearchHit>, String> {
+    let capped_limit = limit.unwrap_or(150).clamp(1, 500);
+    let conn = state.db.lock().await;
+    search_epg_programmes_inner(&conn, &source_id, &query, date_str.as_deref(), capped_limit)
 }
 
 #[tauri::command]
@@ -3821,6 +4257,10 @@ pub(crate) fn import_settings_into_conn(conn: &mut Connection, backup: BackupDat
         if is_internal_or_protected_setting_key(&k) {
             continue;
         }
+        #[cfg(target_os = "android")]
+        if k == "view_layout" {
+            continue;
+        }
         tx.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -6286,6 +6726,45 @@ fn base_http_builder() -> reqwest::ClientBuilder {
         .pool_max_idle_per_host(10)
 }
 
+#[cfg(target_os = "android")]
+struct AndroidKeystoreStore {
+    app: tauri::AppHandle,
+}
+
+#[cfg(target_os = "android")]
+impl trakt::secret::SecretStore for AndroidKeystoreStore {
+    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+        use base64::Engine;
+        use tauri_plugin_epg_android_bridge::{
+            models::KeystoreEncryptRequest, EpgAndroidBridgeExt,
+        };
+        let plain_b64 = base64::engine::general_purpose::STANDARD.encode(plain);
+        let resp = self
+            .app
+            .epg_android_bridge()
+            .keystore_encrypt(KeystoreEncryptRequest { plain_b64 })?;
+        base64::engine::general_purpose::STANDARD
+            .decode(resp.blob_b64.trim())
+            .map_err(|e| format!("Keystore Base64 dekódolási hiba: {e}"))
+    }
+
+    fn unprotect(&self, blob: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        use base64::Engine;
+        use tauri_plugin_epg_android_bridge::{
+            models::KeystoreDecryptRequest, EpgAndroidBridgeExt,
+        };
+        let blob_b64 = base64::engine::general_purpose::STANDARD.encode(blob);
+        let resp = self
+            .app
+            .epg_android_bridge()
+            .keystore_decrypt(KeystoreDecryptRequest { blob_b64 })?;
+        let plain = base64::engine::general_purpose::STANDARD
+            .decode(resp.plain_b64.trim())
+            .map_err(|e| format!("Keystore Base64 dekódolási hiba: {e}"))?;
+        Ok(zeroize::Zeroizing::new(plain))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let http_client = base_http_builder()
@@ -6355,6 +6834,11 @@ pub fn run() {
         })
         .setup(move |app| {
             use tauri::Manager;
+
+            #[cfg(target_os = "android")]
+            trakt::secret::init_android_secret_store(std::sync::Arc::new(AndroidKeystoreStore {
+                app: app.handle().clone(),
+            }));
 
             let data_dir = resolve_app_data_dir(app)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -6512,6 +6996,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_epg_data,
             get_source_channels,
+            get_channel_programmes,
+            get_source_channels_with_now,
+            search_epg_programmes,
             get_sources,
             save_source,
             delete_source,
@@ -8205,6 +8692,70 @@ mod tests {
         let fav_ch_only = query_favorite_programmes_airings(&conn, Some("__ALL_FAVORITES__"), false, now_ts).unwrap();
         assert_eq!(fav_ch_only.len(), 1);
         assert_eq!(fav_ch_only[0].channel_id, "c1");
+    }
+
+    #[test]
+    fn test_mobile_epg_ipc_queries_channel_now_and_search() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrations::run_migrations(&conn, None).unwrap();
+        conn.execute("ATTACH DATABASE ':memory:' AS images_db", []).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE images_db.images (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE, mime_type TEXT NOT NULL, byte_size INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.image_urls (url TEXT PRIMARY KEY, image_id INTEGER NOT NULL, image_type TEXT NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.failed_logo_cache (url TEXT PRIMARY KEY, status_code INTEGER, error TEXT NOT NULL, failed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, url, country_code, time_offset, sort_position) VALUES
+                ('s1', 'Forrás 1', 'https://a', 'HU', 1, 0);
+             INSERT INTO channels (id, source_id, name, icon) VALUES
+                ('c1', 's1', 'M1', 'https://img/m1.png'),
+                ('c2', 's1', 'Rejtett', '');
+             INSERT INTO channel_user_settings (source_id, channel_id, is_favorite, is_hidden, custom_name) VALUES
+                ('s1', 'c1', 1, 0, 'M1 HD'),
+                ('s1', 'c2', 0, 1, NULL);
+             INSERT INTO programmes (channel_id, source_id, start, stop, title, desc, title_norm, start_ts, stop_ts) VALUES
+                ('c1', 's1', '20261205230000 +0100', '20261206010000 +0100', 'Éjféli Film', 'Izgalmas thriller', 'ejfeli film', 1000, 1200),
+                ('c1', 's1', '20261206193000 +0100', '20261206200000 +0100', 'Híradó', 'Esti hírek és időjárás', 'hirado', 1500, 1800),
+                ('c1', 's1', '20261210200000 +0100', '20261210210000 +0100', 'Későbbi Műsor', 'Jövő heti adás', 'kesobbi musor', 5000, 5200),
+                ('c2', 's1', '20261206193000 +0100', '20261206200000 +0100', 'Híradó', 'Rejtett csatornán', 'hirado', 1500, 1800);",
+        )
+        .unwrap();
+
+        // 1. Single-day query returns nearby programmes and excludes distant days (2026-12-10)
+        let day_progs = query_channel_programmes_inner(&conn, "s1", "c1", Some("2026-12-06")).unwrap();
+        assert_eq!(day_progs.len(), 2);
+        assert_eq!(day_progs[0].title, "Éjféli Film");
+        assert_eq!(day_progs[1].title, "Híradó");
+
+        // 2. Multi-day query (None) returns all days for that channel
+        let all_progs = query_channel_programmes_inner(&conn, "s1", "c1", None).unwrap();
+        assert_eq!(all_progs.len(), 3);
+
+        // 3. __ALL_FAVORITES__ composite channel ID support
+        let fav_progs = query_channel_programmes_inner(&conn, "__ALL_FAVORITES__", "s1::c1", Some("2026-12-06")).unwrap();
+        assert_eq!(fav_progs.len(), 2);
+        assert_eq!(fav_progs[0].channel, "s1::c1");
+        assert_eq!(fav_progs[0].time_offset, Some(1));
+
+        // 4. get_source_channels_with_now merges currently airing programme
+        let with_now = query_source_channels_with_now_inner(&conn, "s1", 1600).unwrap();
+        assert_eq!(with_now.len(), 2);
+        let c1_now = with_now.iter().find(|c| c.channel.id == "c1").unwrap();
+        assert_eq!(c1_now.now_title.as_deref(), Some("Híradó"));
+        assert_eq!(c1_now.now_start_ts, Some(1500));
+
+        // 5. search_epg_programmes is accent-insensitive, excludes hidden channels, and respects limit
+        let hits = search_epg_programmes_inner(&conn, "s1", "hirado", Some("2026-12-06"), 50).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].channel_id, "c1");
+        assert_eq!(hits[0].channel_name, "M1 HD");
+
+        // Description fallback match + __ALL_FAVORITES__ composite channel_id
+        let desc_hits = search_epg_programmes_inner(&conn, "__ALL_FAVORITES__", "thriller", None, 1).unwrap();
+        assert_eq!(desc_hits.len(), 1);
+        assert_eq!(desc_hits[0].channel_id, "s1::c1");
     }
 }
 
