@@ -122,3 +122,21 @@ pub struct WakeLockRequest {
 pub struct WakeLockResponse {
     pub active: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanInstallPackagesResponse {
+    pub can_install: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallApkRequest {
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallApkResponse {
+    pub launched: bool,
+}

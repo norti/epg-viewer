@@ -403,6 +403,8 @@
   "update_installer_size": "Méret:",
   "update_downloading": "Frissítés letöltése...",
   "update_installing": "Telepítő indítása, az alkalmazás hamarosan újraindul...",
+  "update_android_installer_opened": "Megnyílt az Android telepítő. Kövesd a képernyőn megjelenő lépéseket a frissítés befejezéséhez.",
+  "update_android_permission_required": "Engedélyezd az ismeretlen alkalmazások telepítését az EPG Viewer számára a megnyíló Android beállításokban, majd koppints újra a Letöltés és telepítés gombra.",
   "btn_download_install": "Letöltés és telepítés",
   "btn_later": "Később",
   "favorites_source_all": "Összes forrás",

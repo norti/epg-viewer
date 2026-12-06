@@ -403,6 +403,8 @@
   "update_installer_size": "Size:",
   "update_downloading": "Downloading update...",
   "update_installing": "Starting installer, the application will restart shortly...",
+  "update_android_installer_opened": "The Android installer has opened. Follow the on-screen prompts to finish updating.",
+  "update_android_permission_required": "Allow installing unknown apps for EPG Viewer in the Android Settings screen that opened, then tap Download & Install again.",
   "btn_download_install": "Download & Install",
   "btn_later": "Later",
   "favorites_source_all": "All Sources",

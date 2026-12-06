@@ -86,4 +86,16 @@ impl<R: Runtime> EpgAndroidBridge<R> {
     pub fn set_sync_wake_lock(&self, _payload: WakeLockRequest) -> Result<WakeLockResponse, String> {
         Ok(WakeLockResponse { active: false })
     }
+
+    pub fn can_request_package_installs(&self) -> Result<CanInstallPackagesResponse, String> {
+        Ok(CanInstallPackagesResponse { can_install: false })
+    }
+
+    pub fn open_unknown_sources_settings(&self) -> Result<OkResponse, String> {
+        Ok(OkResponse { ok: false })
+    }
+
+    pub fn install_apk(&self, _payload: InstallApkRequest) -> Result<InstallApkResponse, String> {
+        Err("APK telepítés csak Androidon érhető el".to_string())
+    }
 }

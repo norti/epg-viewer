@@ -63,12 +63,18 @@ class WakeLockArgs {
     var enabled: Boolean = false
 }
 
+@InvokeArg
+class InstallApkArgs {
+    var filePath: String = ""
+}
+
 @TauriPlugin
 class EpgAndroidBridgePlugin(private val activity: Activity) : Plugin(activity) {
     private val keystore = KeystoreCipher()
     private val oauth = OAuthCustomTabs()
     private val saf = SafFileHandler()
     private val systemUi = SystemUiHelper()
+    private val apkInstaller = ApkInstaller()
 
     @Volatile
     private var webView: WebView? = null
@@ -260,5 +266,36 @@ class EpgAndroidBridgePlugin(private val activity: Activity) : Plugin(activity) 
         val args = invoke.parseArgs(WakeLockArgs::class.java)
         val active = systemUi.setSyncWakeLock(activity, args.enabled)
         invoke.resolve(JSObject().apply { put("active", active) })
+    }
+
+    @Command
+    fun canRequestPackageInstalls(invoke: Invoke) {
+        try {
+            val canInstall = apkInstaller.canRequestPackageInstalls(activity)
+            invoke.resolve(JSObject().apply { put("canInstall", canInstall) })
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: "Install permission check failed")
+        }
+    }
+
+    @Command
+    fun openUnknownSourcesSettings(invoke: Invoke) {
+        try {
+            apkInstaller.openUnknownSourcesSettings(activity)
+            invoke.resolve(JSObject().apply { put("ok", true) })
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: "Failed to open install settings")
+        }
+    }
+
+    @Command
+    fun installApk(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(InstallApkArgs::class.java)
+            apkInstaller.installApk(activity, args.filePath)
+            invoke.resolve(JSObject().apply { put("launched", true) })
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: "APK install launch failed")
+        }
     }
 }

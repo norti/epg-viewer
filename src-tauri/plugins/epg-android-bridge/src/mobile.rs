@@ -112,4 +112,22 @@ impl<R: Runtime> EpgAndroidBridge<R> {
             .run_mobile_plugin("setSyncWakeLock", payload)
             .map_err(|e| e.to_string())
     }
+
+    pub fn can_request_package_installs(&self) -> Result<CanInstallPackagesResponse, String> {
+        self.0
+            .run_mobile_plugin("canRequestPackageInstalls", ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn open_unknown_sources_settings(&self) -> Result<OkResponse, String> {
+        self.0
+            .run_mobile_plugin("openUnknownSourcesSettings", ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn install_apk(&self, payload: InstallApkRequest) -> Result<InstallApkResponse, String> {
+        self.0
+            .run_mobile_plugin("installApk", payload)
+            .map_err(|e| e.to_string())
+    }
 }

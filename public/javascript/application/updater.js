@@ -1,5 +1,6 @@
 import { invoke, listen, hasTauri } from "./state.js";
 import { t, getCurrentLang, addLanguageChangeListener } from "./i18n.js";
+import { isAndroid, setSyncWakeLock } from "./platform.js";
 import { formatByteSize, setExportImportStatus } from "./ui.js";
 
 let aboutRepoUrl = "https://github.com/norti/epg-viewer";
@@ -211,6 +212,10 @@ async function startUpdateInstall() {
   let unlistenFinished = () => {};
 
   try {
+    if (isAndroid()) {
+      await setSyncWakeLock(true);
+    }
+
     unlistenProgress = await listen("update-download-progress", (event) => {
       const payload = event?.payload || {};
       const downloaded = Number(payload.downloaded || 0);
@@ -232,9 +237,21 @@ async function startUpdateInstall() {
     });
 
     await invoke("install_available_update");
+
+    if (isAndroid()) {
+      if (progressFill) progressFill.style.width = "100%";
+      if (progressText) progressText.textContent = t("update_android_installer_opened");
+      if (installBtn) installBtn.disabled = false;
+      if (laterBtn) laterBtn.disabled = false;
+      if (closeBtn) closeBtn.disabled = false;
+      isInstallingUpdate = false;
+    }
   } catch (err) {
+    const rawMsg = String(err || "");
     if (errorBox) {
-      errorBox.textContent = String(err);
+      errorBox.textContent = rawMsg.includes("ANDROID_INSTALL_PERMISSION_REQUIRED")
+        ? t("update_android_permission_required")
+        : rawMsg;
       errorBox.classList.remove("u-hidden");
     }
     if (progressBox) progressBox.classList.add("u-hidden");
@@ -243,6 +260,9 @@ async function startUpdateInstall() {
     if (closeBtn) closeBtn.disabled = false;
     isInstallingUpdate = false;
   } finally {
+    if (isAndroid()) {
+      setSyncWakeLock(false);
+    }
     try {
       unlistenProgress();
     } catch (_) {

@@ -1,8 +1,8 @@
 # Terms of Service — EPG Viewer
 
 **Effective Date:** November 27, 2026  
-**Last Updated:** November 27, 2026  
-**Application:** EPG Viewer (Windows Desktop Application)  
+**Last Updated:** December 6, 2026  
+**Application:** EPG Viewer (Windows Desktop & Android Application)  
 **Developer:** norti  
 **Repository:** https://github.com/norti/epg-viewer
 
@@ -16,7 +16,7 @@ By downloading, installing, or using **EPG Viewer** ("the Software"), you agree 
 
 ## 2. Description of the Software
 
-EPG Viewer is a free, open-source desktop application for viewing Electronic Program Guide (EPG) TV schedules from user-provided XML/GZ sources.
+EPG Viewer is a free, open-source application for Windows and Android for viewing Electronic Program Guide (EPG) TV schedules from user-provided XML/GZ sources.
 
 - EPG Viewer is **not** an IPTV provider, media player, or video streaming service. It does not host, bundle, distribute, or provide television streams, channels, or copyrighted broadcast content.
 - Optional integrations allow you to enrich programme metadata via TMDB, connect your Trakt.tv account, back up/restore your settings using your own Google Drive `appDataFolder`, and add TV programme reminders to your own Google Calendar.
@@ -34,7 +34,7 @@ The source code of EPG Viewer is licensed under the **MIT License**. See the [LI
 When using EPG Viewer, you agree that:
 - You are solely responsible for any EPG source URLs, API keys, and account credentials you configure in the Software, as well as ensuring that your use of third-party EPG feeds complies with applicable laws and the terms of those providers.
 - You will use optional integrations (Google Drive, Google Calendar, Trakt.tv, TMDB) in accordance with each respective provider's Terms of Service and API usage policies.
-- You are responsible for maintaining backups of your important data and securing access to your computer and Windows user account.
+- You are responsible for maintaining backups of your important data and securing access to your computer or mobile device and user account.
 
 ---
 

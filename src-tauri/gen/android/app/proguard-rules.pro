@@ -19,3 +19,13 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+-keepattributes Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-keep @app.tauri.annotation.TauriPlugin class * { *; }
+-keep @app.tauri.annotation.InvokeArg class * { *; }
+-keepclassmembers class * {
+    @app.tauri.annotation.Command *;
+    @app.tauri.annotation.ActivityCallback *;
+}
+-keep class hu.nrt.epgviewer.** { *; }
+-keep class app.tauri.** { *; }

@@ -2684,3 +2684,34 @@ body.platform-android #checkUpdatesBtn {
   min-height: 42px;
   justify-content: center;
 }
+
+body.platform-android #updateAvailableOverlay .update-modal-card {
+  width: calc(100vw - 24px);
+  max-width: 480px;
+  max-height: calc(100dvh - 32px);
+}
+
+body.platform-android #updateAvailableOverlay .update-modal-body {
+  padding: 14px;
+  overflow-y: auto;
+  gap: 10px;
+}
+
+body.platform-android #updateAvailableOverlay .update-changelog-scroll {
+  max-height: 40dvh;
+  padding: 10px 12px;
+}
+
+body.platform-android #updateAvailableOverlay .custom-dialog-actions {
+  padding: 12px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+body.platform-android #updateLaterBtn,
+body.platform-android #updateInstallBtn {
+  width: 100%;
+  min-height: 44px;
+  justify-content: center;
+}
