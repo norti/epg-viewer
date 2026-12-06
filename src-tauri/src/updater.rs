@@ -1,9 +1,14 @@
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tauri::Emitter;
+use tauri::AppHandle;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
 
@@ -18,6 +23,7 @@ pub const SETTING_LAST_CHECKED_AT: &str = "update_last_checked_at";
 
 #[derive(Default)]
 pub struct UpdaterState {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub pending_update: Mutex<Option<Update>>,
     pub check_lock: Mutex<()>,
 }
@@ -261,6 +267,7 @@ pub async fn get_app_about_info(lang: Option<String>) -> Result<AppAboutInfo, St
     })
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 pub async fn check_for_updates(
     state: tauri::State<'_, AppState>,
@@ -401,6 +408,7 @@ pub async fn check_for_updates(
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 pub async fn install_available_update(
     state: tauri::State<'_, AppState>,
@@ -457,6 +465,83 @@ pub async fn install_available_update(
     }
 
     Ok(())
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+pub async fn check_for_updates(
+    state: tauri::State<'_, AppState>,
+    _app: AppHandle,
+    force: Option<bool>,
+    lang: Option<String>,
+) -> Result<UpdateCheckResult, String> {
+    let _guard = state.updater.check_lock.lock().await;
+    let force_check = force.unwrap_or(true);
+    let lang_str = lang.unwrap_or_else(|| "hungarian".to_string());
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let now = now_epoch_secs();
+
+    if !force_check {
+        let last_checked: Option<i64> = {
+            let conn = state.db.lock().await;
+            conn.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![SETTING_LAST_CHECKED_AT],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        };
+
+        if !should_run_startup_check(last_checked, now, STARTUP_CHECK_INTERVAL_SECS) {
+            return Ok(UpdateCheckResult {
+                checked: false,
+                update_available: false,
+                current_version,
+                latest_version: None,
+                pub_date: None,
+                size_bytes: None,
+                releases: Vec::new(),
+                latest_release: embedded_latest_release(&lang_str),
+            });
+        }
+    }
+
+    let remote_doc = fetch_remote_changelog(&state.http).await;
+
+    {
+        let conn = state.db.lock().await;
+        let _ = conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SETTING_LAST_CHECKED_AT, now.to_string()],
+        );
+    }
+
+    let latest_release = remote_doc
+        .as_ref()
+        .and_then(|doc| latest_release_from_doc(doc, &lang_str))
+        .or_else(|| embedded_latest_release(&lang_str));
+
+    Ok(UpdateCheckResult {
+        checked: true,
+        update_available: false,
+        current_version: current_version.clone(),
+        latest_version: Some(current_version),
+        pub_date: latest_release.as_ref().map(|r| r.pub_date.clone()),
+        size_bytes: None,
+        releases: Vec::new(),
+        latest_release,
+    })
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+pub async fn install_available_update(
+    _state: tauri::State<'_, AppState>,
+    _app: AppHandle,
+) -> Result<(), String> {
+    Err("Android APK frissítés még nincs aktiválva (5. fázis).".to_string())
 }
 
 #[cfg(test)]

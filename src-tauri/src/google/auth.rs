@@ -307,14 +307,10 @@ pub async fn start_google_auth(
         *guard = Some(cancel_tx);
     }
 
-    // Launch browser immediately in a detached blocking task (saves a second IPC roundtrip
-    // and avoids blocking the Tauri command thread on Windows ShellExecuteW).
-    let url_to_open = auth_url.clone();
-    let open_res = tokio::task::spawn_blocking(move || open::that_detached(&url_to_open))
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .is_some();
+    // Launch browser immediately via tauri-plugin-opener.
+    let open_res = tauri_plugin_opener::OpenerExt::opener(&app)
+        .open_url(&auth_url, None::<&str>)
+        .is_ok();
 
     let verifier = pkce.code_verifier;
     let app_handle = app.clone();

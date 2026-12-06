@@ -1,0 +1,3 @@
+[default]
+description = "Default permissions for the epg-android-bridge plugin"
+permissions = ["allow-ping"]

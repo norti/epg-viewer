@@ -1,0 +1,13 @@
+[package]
+name = "tauri-plugin-epg-android-bridge"
+version = "0.1.0"
+edition = "2021"
+links = "tauri-plugin-epg-android-bridge"
+
+[dependencies]
+tauri = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

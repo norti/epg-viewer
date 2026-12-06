@@ -1,0 +1,6 @@
+{
+  "identifier": "hu.nrt.epgviewer",
+  "bundle": {
+    "createUpdaterArtifacts": false
+  }
+}

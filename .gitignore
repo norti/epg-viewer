@@ -3,7 +3,7 @@ node_modules/
 
 # Tauri / Rust build kimenetek
 src-tauri/target/
-src-tauri/gen/
+src-tauri/gen/schemas/
 
 # Helyi adatok és adatbázisok
 *.db

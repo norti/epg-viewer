@@ -22,6 +22,7 @@ pub(crate) fn make_test_state(api_base: String, auth_base: String) -> AppState {
     let http = reqwest::Client::new();
     let http_epg = reqwest::Client::new();
     AppState {
+        data_dir: std::path::PathBuf::new(),
         db: Mutex::new(conn),
         http,
         http_epg,

@@ -36,6 +36,10 @@ fn load_env_local_vars(keys: &[&str]) {
 }
 
 fn main() {
-    load_env_local_vars(&["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"]);
+    load_env_local_vars(&[
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "GOOGLE_ANDROID_CLIENT_ID",
+    ]);
     tauri_build::build();
 }
