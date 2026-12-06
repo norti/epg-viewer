@@ -18,7 +18,6 @@ src-tauri/gen/schemas/
 *.bak
 *.tmp
 *.log
-TODO/
 .addons/
 cloudflare-worker/
 scripts/
