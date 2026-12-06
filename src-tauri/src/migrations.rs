@@ -797,6 +797,7 @@ fn migrate_v15(conn: &Connection) -> rusqlite::Result<()> {
 ///  2. Automatic negative (`media_type = 'none'`, `is_manual = 0`) rows whose `query_title`
 ///     contains punctuation delimiters (`:`, `-`, `–`, `—`, `.`, `/`, `;`, `,`), so they are
 ///     re-searched using the new punctuation-normalized fallback query.
+///
 /// Manual rows (`is_manual = 1`, both positive matches and manual `'none'` markers) are untouched.
 fn migrate_v16(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(

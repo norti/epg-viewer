@@ -405,6 +405,7 @@ pub fn select_cleanup_candidates_in_conn(
     out
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum ParsedSyncedEvent {
     Upsert(TrackedCalendarEvent),
     Cancelled { event_id: String },

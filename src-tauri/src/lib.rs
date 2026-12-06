@@ -5575,7 +5575,6 @@ fn write_language_files_to_disk(files: &[(&str, &str)]) {
     #[cfg(target_os = "android")]
     {
         let _ = files;
-        return;
     }
 
     #[cfg(not(target_os = "android"))]
@@ -8135,7 +8134,7 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
                                 }
                             },
                         }
-                        if programmes.len() % 10000 == 0 {
+                        if programmes.len().is_multiple_of(10000) {
                             if let Some(ref mut cb) = progress_cb {
                                 if last_progress_report.elapsed()
                                     >= std::time::Duration::from_millis(150)
@@ -8474,10 +8473,8 @@ pub fn run() {
                 app: app.handle().clone(),
             }));
 
-            let data_dir = resolve_app_data_dir(app)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            let db_conn = open_and_init_db(&data_dir)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            let data_dir = resolve_app_data_dir(app).map_err(std::io::Error::other)?;
+            let db_conn = open_and_init_db(&data_dir).map_err(std::io::Error::other)?;
             let initial_window_title = resolve_initial_window_title(&db_conn);
 
             // Drop expired Trakt & Google HTTP cache rows on startup.

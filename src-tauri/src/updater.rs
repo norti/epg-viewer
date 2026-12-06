@@ -373,6 +373,7 @@ async fn fetch_remote_changelog_result(client: &reqwest::Client) -> Result<Chang
     parse_changelog_doc(&text)
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 async fn fetch_remote_changelog(client: &reqwest::Client) -> Option<ChangelogDocument> {
     fetch_remote_changelog_result(client).await.ok()
 }

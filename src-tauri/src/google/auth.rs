@@ -58,6 +58,7 @@ pub enum CallbackOutcome {
     Cancelled,
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn get_google_client_credentials(
     conn: &Connection,
     store: &dyn SecretStore,
@@ -202,6 +203,7 @@ pub fn generate_state_nonce() -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn parse_callback_target(
     request_target: &str,
     expected_state: &str,
