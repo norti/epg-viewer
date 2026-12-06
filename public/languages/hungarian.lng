@@ -507,5 +507,11 @@
   "mobile_next_channel": "Következő csatorna",
   "mobile_poster_tap_zoom": "Nagyítás",
   "mobile_lightbox_close": "Bezárás",
-  "mobile_lightbox_hint": "Dupla koppintás a nagyításhoz • Lehúzás a bezáráshoz"
+  "mobile_lightbox_hint": "Dupla koppintás a nagyításhoz • Lehúzás a bezáráshoz",
+  "mobile_trakt_dashboard": "Áttekintés",
+  "mobile_trakt_watchlist": "Watchlist",
+  "mobile_trakt_watchlist_epg": "EPG",
+  "mobile_trakt_calendar_my": "Naptár",
+  "mobile_trakt_calendar_global": "Globális",
+  "mobile_trakt_copy_failed": "A kód másolása sikertelen, jelöld ki manuálisan."
 }

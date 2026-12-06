@@ -27,7 +27,7 @@ import {
 } from "./mobile-epg.js";
 import { refreshChannelSheetLabels } from "./mobile-channel-sheet.js";
 import { refreshMobileLightboxLabels } from "./mobile-lightbox.js";
-import { isTraktMode, exitTraktMode } from "../trakt/trakt-ui.js";
+import { isTraktMode, exitTraktMode, switchTraktSubView } from "../trakt/trakt-ui.js";
 
 let shellMounted = false;
 let searchInputCtrl = null;
@@ -110,6 +110,7 @@ function buildMobileShellDom() {
       <button type="button" class="btn mobile-trakt-tab" data-trakt-target="calendar_global" id="mobileTraktGlobCalBtn">Globális</button>
       <button type="button" class="btn mobile-trakt-tab" id="mobileTraktSyncBtn">${iconHtml("trakt-sync", 14)}</button>
     </div>
+    <div class="mobile-trakt-status-bar u-hidden" id="mobileTraktStatusBar"></div>
   `;
 
   const stage = document.createElement("main");
@@ -207,6 +208,11 @@ export function syncMobileNavState() {
   document
     .getElementById("mobileTraktSubbar")
     ?.classList.toggle("u-hidden", !traktActive);
+  if (!traktActive) {
+    document
+      .getElementById("mobileTraktStatusBar")
+      ?.classList.add("u-hidden");
+  }
 
   // Sync Trakt enabled visibility + badge
   const desktopTraktBtn = document.getElementById("traktBtn");
@@ -239,10 +245,17 @@ export function refreshMobileShellLabels() {
   setText("mobileNavTraktLabel", "mobile_nav_trakt");
   setText("mobileNavSettingsLabel", "mobile_nav_settings");
   setText("mobileNowBtn", "now_btn");
-  setText("mobileTraktWlBtn", "trakt_watchlist_title");
-  setText("mobileTraktWlEpgBtn", "trakt_watchlist_epg_title");
-  setText("mobileTraktMyCalBtn", "trakt_calendar_my_title");
-  setText("mobileTraktGlobCalBtn", "trakt_calendar_global_title");
+  setText("mobileTraktDashBtn", "mobile_trakt_dashboard");
+  setText("mobileTraktWlBtn", "mobile_trakt_watchlist");
+  setText("mobileTraktWlEpgBtn", "mobile_trakt_watchlist_epg");
+  setText("mobileTraktMyCalBtn", "mobile_trakt_calendar_my");
+  setText("mobileTraktGlobCalBtn", "mobile_trakt_calendar_global");
+
+  const mobileSyncBtn = document.getElementById("mobileTraktSyncBtn");
+  if (mobileSyncBtn) {
+    mobileSyncBtn.setAttribute("aria-label", t("trakt_btn_sync"));
+    mobileSyncBtn.title = t("trakt_btn_sync_hint");
+  }
 
   const searchInput = document.getElementById("mobileSearchInput");
   if (searchInput) searchInput.placeholder = t("search_placeholder");
@@ -413,9 +426,7 @@ export function initMobileShell() {
     document.getElementById("favoritesModalOverlay")?.classList.remove("active");
     document.getElementById("settingsOverlay")?.classList.remove("active");
     if (!isTraktMode()) {
-      document.getElementById("traktBtn")?.click();
-    } else {
-      document.getElementById("traktBackBtn")?.click();
+      switchTraktSubView("dashboard");
     }
     syncMobileNavState();
   };
@@ -425,23 +436,17 @@ export function initMobileShell() {
     syncMobileNavState();
   };
 
-  // Trakt sub-bar buttons forward to desktop Trakt controls
-  document.getElementById("mobileTraktDashBtn").onclick = () => {
-    document.getElementById("traktBtn")?.click();
-    document
-      .querySelectorAll(".trakt-nav-btn.active")
-      .forEach((b) => b.classList.remove("active"));
-    exitTraktMode({ skipRender: true });
-    document.getElementById("traktBtn")?.click();
-  };
+  // Trakt sub-bar buttons switch sub-views directly
+  document.getElementById("mobileTraktDashBtn").onclick = () =>
+    switchTraktSubView("dashboard");
   document.getElementById("mobileTraktWlBtn").onclick = () =>
-    document.getElementById("traktWatchlistViewBtn")?.click();
+    switchTraktSubView("watchlist");
   document.getElementById("mobileTraktWlEpgBtn").onclick = () =>
-    document.getElementById("traktWatchlistEpgBtn")?.click();
+    switchTraktSubView("watchlist_epg");
   document.getElementById("mobileTraktMyCalBtn").onclick = () =>
-    document.getElementById("traktMyCalendarBtn")?.click();
+    switchTraktSubView("calendar_my");
   document.getElementById("mobileTraktGlobCalBtn").onclick = () =>
-    document.getElementById("traktGlobalCalendarBtn")?.click();
+    switchTraktSubView("calendar_global");
   document.getElementById("mobileTraktSyncBtn").onclick = () =>
     document.getElementById("traktSyncBtn")?.click();
 

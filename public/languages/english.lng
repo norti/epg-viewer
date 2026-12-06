@@ -507,5 +507,11 @@
   "mobile_next_channel": "Next channel",
   "mobile_poster_tap_zoom": "Zoom",
   "mobile_lightbox_close": "Close",
-  "mobile_lightbox_hint": "Double-tap to zoom • Swipe down to close"
+  "mobile_lightbox_hint": "Double-tap to zoom • Swipe down to close",
+  "mobile_trakt_dashboard": "Dashboard",
+  "mobile_trakt_watchlist": "Watchlist",
+  "mobile_trakt_watchlist_epg": "On EPG",
+  "mobile_trakt_calendar_my": "My Cal",
+  "mobile_trakt_calendar_global": "Global",
+  "mobile_trakt_copy_failed": "Could not copy code automatically, please select it manually."
 }

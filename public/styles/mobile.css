@@ -233,21 +233,62 @@ body.platform-android #mobileChannelMultiDayBtn.active {
   color: var(--accent-blue-text-soft);
 }
 
-/* Trakt sub-bar when Trakt mode is active */
 body.platform-android .mobile-trakt-subbar {
   display: flex;
   align-items: center;
   gap: 6px;
   overflow-x: auto;
+  scrollbar-width: none;
   padding: 2px 0;
   -webkit-overflow-scrolling: touch;
 }
 
+body.platform-android .mobile-trakt-subbar::-webkit-scrollbar {
+  display: none;
+}
+
 body.platform-android .mobile-trakt-tab {
   min-height: 36px !important;
-  padding: 0 10px !important;
+  padding: 0 11px !important;
   font-size: 12px !important;
   white-space: nowrap;
+}
+
+body.platform-android .mobile-trakt-tab.active {
+  background-color: var(--trakt-red-tint) !important;
+  border-color: var(--trakt-red) !important;
+  color: var(--text-primary) !important;
+}
+
+body.platform-android #mobileTraktSyncBtn {
+  margin-left: auto;
+  min-width: 38px;
+  padding: 0 10px !important;
+}
+
+body.platform-android #mobileTraktSyncBtn.trakt-sync-spinning .tabler-icon {
+  animation: spin 0.9s linear infinite;
+}
+
+body.platform-android .mobile-trakt-status-bar {
+  font-size: 11px;
+  color: var(--text-subtle);
+  padding: 2px 4px 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.platform-android .mobile-trakt-status-bar.is-syncing {
+  color: var(--accent-blue-text-soft);
+}
+
+body.platform-android .mobile-trakt-status-bar.is-overdue {
+  color: var(--accent-yellow);
+}
+
+body.platform-android .mobile-trakt-status-bar.is-offline {
+  color: var(--accent-red-light);
 }
 
 /* ==========================================================================
@@ -1003,8 +1044,9 @@ body.platform-android #modalContent .modal-fav-star {
 body.platform-android #modalContent .modal-title {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 18px;
-  line-height: 1.25;
+  font-size: 16px;
+  line-height: 1.3;
+  padding: 5px 12px;
   white-space: normal;
   word-break: break-word;
 }
@@ -1176,6 +1218,8 @@ body.platform-android #modalContent .trakt-seasons-sidebar {
 
 body.platform-android #modalContent .trakt-season-btn {
   min-height: 34px;
+  gap: 8px;
+  padding: 6px 10px;
   white-space: nowrap;
 }
 
@@ -1555,4 +1599,332 @@ body.platform-android .fav-item-row .fav-remove-btn {
   width: 38px;
   height: 38px;
   flex: 0 0 38px;
+}
+
+/* ==========================================================================
+   M5: Trakt.tv 1-Column Mobile Views (Option A — Compact Mini-Poster Rows)
+   ========================================================================== */
+body.platform-android #traktViewport {
+  padding: 0;
+}
+
+body.platform-android .trakt-subview {
+  height: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px 0;
+  gap: 8px;
+  overflow: hidden;
+}
+
+body.platform-android .trakt-subview-toolbar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
+body.platform-android .trakt-subview-title {
+  font-size: 15px;
+}
+
+body.platform-android .trakt-wl-search-mount {
+  margin-left: 0;
+  width: 100%;
+}
+
+body.platform-android .trakt-wl-search-mount .search-input-wrap,
+body.platform-android .trakt-wl-search-mount input,
+body.platform-android #traktWlSortSelect,
+body.platform-android #traktGlobalCalFilterSelect {
+  width: 100%;
+  height: 38px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+body.platform-android .trakt-login-wrapper {
+  padding: 18px 12px;
+}
+
+body.platform-android .trakt-login-card {
+  padding: 20px 16px;
+  border-radius: 12px;
+  box-sizing: border-box;
+}
+
+body.platform-android .trakt-user-code {
+  font-size: 24px;
+  letter-spacing: 3px;
+  padding: 10px 14px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+body.platform-android .trakt-device-actions {
+  width: 100%;
+  flex-direction: column;
+  gap: 8px;
+}
+
+body.platform-android .trakt-device-actions .btn,
+body.platform-android .trakt-start-login-btn {
+  width: 100%;
+  min-height: 44px;
+  justify-content: center;
+  font-size: 14px;
+}
+
+body.platform-android .trakt-profile-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+body.platform-android .trakt-profile-actions {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body.platform-android .trakt-profile-actions .btn {
+  flex: 1 1 140px;
+  min-height: 40px;
+  justify-content: center;
+}
+
+/* Dashboard */
+body.platform-android .trakt-dashboard {
+  padding: 10px 10px 20px;
+  gap: 10px;
+}
+
+body.platform-android .trakt-dash-top {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+body.platform-android .trakt-panel-header {
+  padding: 10px 12px;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+body.platform-android .trakt-pager-btn {
+  width: 34px;
+  height: 32px;
+  border-radius: 6px;
+}
+
+body.platform-android .trakt-panel-list,
+body.platform-android .trakt-hscroll-list {
+  display: flex;
+  flex-direction: column;
+  height: auto;
+  max-height: none;
+  overflow: visible;
+  padding: 8px;
+  gap: 8px;
+}
+
+body.platform-android .trakt-panel-list .trakt-poster-card,
+body.platform-android .trakt-hscroll-list .trakt-poster-card,
+body.platform-android .trakt-poster-card {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  padding: 8px 10px;
+  gap: 10px;
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+
+body.platform-android .trakt-panel-list .trakt-poster-card-thumb,
+body.platform-android .trakt-hscroll-list .trakt-poster-card-thumb,
+body.platform-android .trakt-poster-card-thumb {
+  width: 54px;
+  height: 80px;
+  flex: 0 0 54px;
+  border-radius: 6px;
+  border: 1px solid var(--border-card);
+}
+
+body.platform-android .trakt-watched-thumb-badge {
+  width: 20px;
+  height: 20px;
+  bottom: 4px;
+  right: 4px;
+}
+
+body.platform-android .trakt-poster-card-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+body.platform-android .trakt-pcard-show {
+  font-size: 14px;
+  line-height: 1.3;
+  height: auto;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+body.platform-android .trakt-pcard-code {
+  font-size: 12px;
+  height: auto;
+  line-height: 1.3;
+}
+
+body.platform-android .trakt-pcard-ep {
+  font-size: 12px;
+  height: auto;
+  line-height: 1.3;
+}
+
+body.platform-android .trakt-pcard-actions {
+  margin-top: 4px;
+  justify-content: flex-end;
+}
+
+body.platform-android .trakt-pcard-actions .trakt-watched-btn {
+  width: auto;
+  min-height: 36px;
+  height: auto;
+  padding: 6px 12px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+/* Watchlist */
+body.platform-android .trakt-watchlist-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 0 16px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+body.platform-android .trakt-wl-card {
+  flex-direction: row;
+  align-items: stretch;
+  padding: 8px 10px;
+  gap: 10px;
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
+body.platform-android .trakt-wl-poster {
+  width: 56px;
+  height: 84px;
+  padding-top: 0;
+  flex: 0 0 56px;
+  border-radius: 6px;
+  border: 1px solid var(--border-card);
+}
+
+body.platform-android .trakt-wl-body {
+  padding: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 5px;
+}
+
+body.platform-android .trakt-wl-title {
+  font-size: 14px;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.3;
+}
+
+body.platform-android .trakt-wl-remove-btn {
+  min-height: 36px;
+  align-self: flex-end;
+  padding: 6px 12px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+/* My & Global Calendars */
+body.platform-android .trakt-cal-active-day {
+  border-left: none;
+  padding-left: 0;
+  font-size: 12px;
+}
+
+body.platform-android .trakt-calendar-days {
+  padding: 0 0 16px;
+  gap: 10px;
+  -webkit-overflow-scrolling: touch;
+}
+
+body.platform-android .trakt-cal-day-group {
+  padding: 8px 10px;
+  border-radius: 10px;
+}
+
+body.platform-android .trakt-cal-day-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+body.platform-android .trakt-cal-day-list .trakt-card-thumb {
+  width: 54px;
+  height: 80px;
+  border-radius: 6px;
+}
+
+body.platform-android .trakt-card {
+  padding: 8px 10px;
+  gap: 10px;
+  border-radius: 10px;
+}
+
+body.platform-android .trakt-card-actions .trakt-watched-btn,
+body.platform-android .trakt-card-actions .trakt-wl-add-btn,
+body.platform-android .trakt-card-actions .trakt-wl-badge-btn {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+/* Modal EPG Airings Drawer */
+body.platform-android .trakt-airing-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+}
+
+body.platform-android .trakt-airing-row .trakt-airing-icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+}
+
+body.platform-android .trakt-airing-row .trakt-airing-day-pill,
+body.platform-android .trakt-airing-row .trakt-airing-time-pill,
+body.platform-android .trakt-airing-row .trakt-airing-channel,
+body.platform-android .trakt-airing-row .trakt-airing-source {
+  width: auto;
+  max-width: 100%;
 }
