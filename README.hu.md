@@ -10,9 +10,11 @@ Opcionálisan bejelentkezhetsz Google fiókoddal a beállítások Google Drive-r
 
 Ez **NEM** lejátszó/stream alkalmazás, csak egy funkciókban gazdag műsorújság-megjelenítő.
 
-## Letöltés (Windows x64)
+## Letöltés
 
 - **[Legfrissebb telepítő letöltése (Windows x64)](https://epg.norti.workers.dev/download/latest)** _(Cloudflare R2)_
+- **[Legfrissebb APK letöltése (Android arm64-v8a — ajánlott)](https://epg.norti.workers.dev/download/latest/android/arm64)** _(Cloudflare R2)_
+- **[Legfrissebb APK letöltése (Android Universal)](https://epg.norti.workers.dev/download/latest/android)** _(Cloudflare R2)_
 - **[Változásnapló](CHANGELOG.md)** · **[Kiadások](https://github.com/norti/epg-viewer/releases)** · **[Adatvédelmi irányelvek (EN)](PRIVACY_POLICY.md)** · **[Felhasználási feltételek (EN)](TERMS_OF_SERVICE.md)**
 
 ![](screenshots/epg-viewer_01.png)
@@ -40,7 +42,7 @@ A szoftver forráskódja az [MIT Licenc](LICENSE) hatálya alá tartozik.
 
 A megjelenített televíziós csatornanevek, logók és márkajelzések a megfelelő műsorszolgáltatók és védjegytulajdonosok tulajdonát képezik. A logók megjelenítése az elektronikus műsorújságban (EPG) kizárólag azonosítási és tájékoztatási célokat szolgál (_nominative fair use_).
 
-A szoftver forráskódja és telepítőcsomagja nem tartalmaz előre becsomagolt csatornalogókat. A logók futásidőben, a felhasználó kérésére kerülnek lekérésre nyilvános külső forrásokból, és kizárólag a felhasználó saját számítógépén (helyi SQLite adatbázisban) kerülnek gyorsítótárazásra.
+A szoftver forráskódja és telepítőcsomagja nem tartalmaz előre becsomagolt csatornalogókat. A logók futásidőben, a felhasználó kérésére kerülnek lekérésre nyilvános külső forrásokból, és kizárólag a felhasználó saját eszközén (helyi SQLite adatbázisban) kerülnek gyorsítótárazásra.
 
 ### Felhasznált külső források
 

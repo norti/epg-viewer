@@ -68,6 +68,8 @@ pub struct ChangelogAndroidAsset {
     pub sha256: String,
     #[serde(default)]
     pub download_url: Option<String>,
+    #[serde(default)]
+    pub arm64: Option<Box<ChangelogAndroidAsset>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -220,9 +222,28 @@ pub fn resolve_android_apk_url(asset: &ChangelogAndroidAsset) -> Result<String, 
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
-pub fn find_newer_android_release<'a>(
+pub fn select_android_asset_for_arch<'a>(
+    asset: &'a ChangelogAndroidAsset,
+    target_arch: &str,
+) -> Option<&'a ChangelogAndroidAsset> {
+    if target_arch == "aarch64" {
+        if let Some(arm64) = asset.arm64.as_deref() {
+            if is_safe_apk_filename(&arm64.apk_file) && is_valid_sha256_hex(&arm64.sha256) {
+                return Some(arm64);
+            }
+        }
+    }
+    if is_safe_apk_filename(&asset.apk_file) && is_valid_sha256_hex(&asset.sha256) {
+        return Some(asset);
+    }
+    None
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn find_newer_android_release_for_arch<'a>(
     doc: &'a ChangelogDocument,
     current_version: &str,
+    target_arch: &str,
 ) -> Option<(&'a ChangelogReleaseEntry, &'a ChangelogAndroidAsset)> {
     let cur = parse_semver(current_version)?;
     doc.releases
@@ -233,13 +254,19 @@ pub fn find_newer_android_release<'a>(
                 return None;
             }
             let asset = entry.android.as_ref()?;
-            if !is_safe_apk_filename(&asset.apk_file) || !is_valid_sha256_hex(&asset.sha256) {
-                return None;
-            }
-            Some((ver, entry, asset))
+            let selected = select_android_asset_for_arch(asset, target_arch)?;
+            Some((ver, entry, selected))
         })
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, entry, asset)| (entry, asset))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn find_newer_android_release<'a>(
+    doc: &'a ChangelogDocument,
+    current_version: &str,
+) -> Option<(&'a ChangelogReleaseEntry, &'a ChangelogAndroidAsset)> {
+    find_newer_android_release_for_arch(doc, current_version, std::env::consts::ARCH)
 }
 
 pub fn parse_changelog_doc(json_str: &str) -> Result<ChangelogDocument, String> {
@@ -1130,12 +1157,52 @@ mod tests {
     }
 
     #[test]
+    fn test_find_newer_android_release_prefers_arm64_on_aarch64_and_universal_otherwise() {
+        let sample = r#"{
+          "latestVersion": "1.3.0",
+          "releases": [
+            {
+              "version": "1.3.0",
+              "changelog": { "hu": ["Dual APK"], "en": ["Dual APK"] },
+              "android": {
+                "apkFile": "epg-viewer-1.3.0-universal-release.apk",
+                "sizeBytes": 31000000,
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "arm64": {
+                  "apkFile": "epg-viewer-1.3.0-arm64-release.apk",
+                  "sizeBytes": 15200000,
+                  "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+                }
+              }
+            }
+          ]
+        }"#;
+
+        let doc = parse_changelog_doc(sample).unwrap();
+
+        let (_, arm64_asset) =
+            find_newer_android_release_for_arch(&doc, "1.2.1", "aarch64").expect("arm64 release");
+        assert_eq!(arm64_asset.apk_file, "epg-viewer-1.3.0-arm64-release.apk");
+        assert_eq!(arm64_asset.size_bytes, 15_200_000);
+
+        let (_, armv7_asset) =
+            find_newer_android_release_for_arch(&doc, "1.2.1", "arm").expect("universal fallback");
+        assert_eq!(armv7_asset.apk_file, "epg-viewer-1.3.0-universal-release.apk");
+        assert_eq!(armv7_asset.size_bytes, 31_000_000);
+
+        let (_, x86_asset) =
+            find_newer_android_release_for_arch(&doc, "1.2.1", "x86_64").expect("universal fallback");
+        assert_eq!(x86_asset.apk_file, "epg-viewer-1.3.0-universal-release.apk");
+    }
+
+    #[test]
     fn test_resolve_android_apk_url_and_sha256_verification() {
         let asset = ChangelogAndroidAsset {
             apk_file: "epg-viewer_1.3.0_android-arm64.apk".to_string(),
             size_bytes: 1234,
             sha256: "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789".to_string(),
             download_url: None,
+            arm64: None,
         };
         assert_eq!(
             resolve_android_apk_url(&asset).unwrap(),

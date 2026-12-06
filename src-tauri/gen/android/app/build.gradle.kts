@@ -14,8 +14,33 @@ val tauriProperties = Properties().apply {
     }
 }
 
-fun resolveGoogleAndroidClientId(): String {
-    val envVal = System.getenv("GOOGLE_ANDROID_CLIENT_ID")?.trim()
+fun resolveCargoVersion(): String? {
+    val cargoToml = rootProject.file("../../Cargo.toml")
+    if (!cargoToml.exists()) return null
+    val match = Regex("""(?m)^\s*version\s*=\s*"(\d+\.\d+\.\d+)"""").find(cargoToml.readText())
+    return match?.groupValues?.get(1)
+}
+
+fun semverToVersionCode(version: String): Int {
+    val parts = version.split(".")
+    if (parts.size != 3) return 1
+    val major = parts[0].toIntOrNull() ?: return 1
+    val minor = parts[1].toIntOrNull() ?: return 1
+    val patch = parts[2].toIntOrNull() ?: return 1
+    return major * 1_000_000 + minor * 1_000 + patch
+}
+
+val resolvedVersionName: String =
+    tauriProperties.getProperty("tauri.android.versionName")
+        ?: resolveCargoVersion()
+        ?: "1.0"
+val resolvedVersionCode: Int =
+    tauriProperties.getProperty("tauri.android.versionCode")?.toIntOrNull()
+        ?: semverToVersionCode(resolvedVersionName)
+
+fun resolveEnvOrLocal(key: String, trimValue: Boolean = true): String? {
+    val rawEnv = System.getenv(key)
+    val envVal = if (trimValue) rawEnv?.trim() else rawEnv
     if (!envVal.isNullOrEmpty()) return envVal
 
     val envLocalFile = rootProject.file("../../../.env.local")
@@ -24,18 +49,25 @@ fun resolveGoogleAndroidClientId(): String {
             val line = rawLine.trim()
             if (line.isNotEmpty() && !line.startsWith("#")) {
                 val eqIdx = line.indexOf('=')
-                if (eqIdx > 0 && line.substring(0, eqIdx).trim() == "GOOGLE_ANDROID_CLIENT_ID") {
-                    val value = line.substring(eqIdx + 1).trim().trim('"', '\'')
+                if (eqIdx > 0 && line.substring(0, eqIdx).trim() == key) {
+                    val rawVal = line.substring(eqIdx + 1).trim()
+                    val unquoted =
+                        if (rawVal.length >= 2 && ((rawVal.startsWith('"') && rawVal.endsWith('"')) || (rawVal.startsWith('\'') && rawVal.endsWith('\'')))) {
+                            rawVal.substring(1, rawVal.length - 1)
+                        } else {
+                            rawVal
+                        }
+                    val value = if (trimValue) unquoted.trim() else unquoted
                     if (value.isNotEmpty()) return value
                 }
             }
         }
     }
-    return ""
+    return null
 }
 
 val googleOAuthRedirectScheme: String = run {
-    val cid = resolveGoogleAndroidClientId()
+    val cid = resolveEnvOrLocal("GOOGLE_ANDROID_CLIENT_ID") ?: ""
     val suffix = ".apps.googleusercontent.com"
     if (cid.endsWith(suffix) && cid.length > suffix.length) {
         "com.googleusercontent.apps." + cid.removeSuffix(suffix)
@@ -44,10 +76,10 @@ val googleOAuthRedirectScheme: String = run {
     }
 }
 
-val releaseKeystorePath: String? = System.getenv("ANDROID_KEYSTORE_PATH")?.trim()?.takeIf { it.isNotEmpty() }
-val releaseKeystorePassword: String? = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotEmpty() }
-val releaseKeyAlias: String? = System.getenv("ANDROID_KEY_ALIAS")?.trim()?.takeIf { it.isNotEmpty() }
-val releaseKeyPassword: String? = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
+val releaseKeystorePath: String? = resolveEnvOrLocal("ANDROID_KEYSTORE_PATH")
+val releaseKeystorePassword: String? = resolveEnvOrLocal("ANDROID_KEYSTORE_PASSWORD", trimValue = false)
+val releaseKeyAlias: String? = resolveEnvOrLocal("ANDROID_KEY_ALIAS")
+val releaseKeyPassword: String? = resolveEnvOrLocal("ANDROID_KEY_PASSWORD", trimValue = false)
 val hasReleaseSigningConfig: Boolean =
     releaseKeystorePath != null &&
         file(releaseKeystorePath).exists() &&
@@ -74,8 +106,8 @@ android {
         applicationId = "hu.nrt.epgviewer"
         minSdk = 26
         targetSdk = 37
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
     }
     buildTypes {
         getByName("debug") {

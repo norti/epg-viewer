@@ -10,9 +10,11 @@ You can optionally sign in with your Google account to back up/restore settings 
 
 This is NOT a player/stream application, only a rich guide viewer.
 
-## Download (Windows x64)
+## Download
 
 - **[Download latest installer (Windows x64)](https://epg.norti.workers.dev/download/latest)** _(Cloudflare R2)_
+- **[Download latest APK (Android arm64-v8a — recommended)](https://epg.norti.workers.dev/download/latest/android/arm64)** _(Cloudflare R2)_
+- **[Download latest APK (Android Universal)](https://epg.norti.workers.dev/download/latest/android)** _(Cloudflare R2)_
 - **[Changelog](CHANGELOG.md)** · **[Releases](https://github.com/norti/epg-viewer/releases)** · **[Privacy Policy](PRIVACY_POLICY.md)** · **[Terms of Service](TERMS_OF_SERVICE.md)**
 
 ![](screenshots/epg-viewer_01.png)
@@ -40,7 +42,7 @@ The source code of this software is licensed under the [MIT License](LICENSE).
 
 All displayed television channel names, logos, and brand marks are the property of their respective broadcasters and trademark owners. Channel logos are displayed in the electronic program guide (EPG) solely for identification and informational purposes (_nominative fair use_).
 
-Neither the source code nor the installer package bundles any channel logos. Logos are fetched at runtime on user request from public external sources and cached exclusively on the user's own computer (in a local SQLite database).
+Neither the source code nor the installer package bundles any channel logos. Logos are fetched at runtime on user request from public external sources and cached exclusively on the user's own device (in a local SQLite database).
 
 ### Data Sources
 
