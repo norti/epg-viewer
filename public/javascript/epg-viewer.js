@@ -31,13 +31,12 @@ import {
   setupDateSelector,
   renderEPG,
 } from "./application/epg.js";
-import { initTmdb } from "./tmdb/tmdb.js";
+import { initTmdb, closeFixOverlay } from "./tmdb/tmdb.js";
 import { initModal } from "./application/modal.js";
 import { initSettings } from "./application/settings.js";
 import { scheduleStartupUpdateCheck } from "./application/updater.js";
 import { initTraktUI, isTraktMode, exitTraktMode } from "./trakt/trakt-ui.js";
 import { initGoogleUI } from "./google/google-ui.js";
-import { closeFixOverlay } from "./tmdb/tmdb.js";
 import {
   initMobileShell,
   refreshMobileShellLabels,

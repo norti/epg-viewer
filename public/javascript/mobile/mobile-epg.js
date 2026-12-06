@@ -1,5 +1,5 @@
 import { state, invoke } from "../application/state.js";
-import { t, getCurrentLang } from "../application/i18n.js";
+import { t } from "../application/i18n.js";
 import {
   iconHtml,
   openChannelEditModal,
@@ -632,7 +632,6 @@ function renderMobileSearchResults() {
     const stopDate = parseEPGDate(hit.stop, hit.timeOffset || 0);
     const startStr = startDate.toTimeString().substring(0, 5);
     const stopStr = stopDate.toTimeString().substring(0, 5);
-    const hitDateStr = formatLocalDateStr(startDate);
     const dateShort = `${String(startDate.getMonth() + 1).padStart(2, "0")}.${String(startDate.getDate()).padStart(2, "0")}.`;
     const isFav = state.favoritesSet.has(hit.title);
 

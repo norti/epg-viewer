@@ -1,7 +1,7 @@
 /**
  * Trakt.tv UI Controller (Header, View Toggle, Auth, Modal, EPG Matcher, Settings)
  */
-import { state, invoke, listen, hasTauri } from '../application/state.js';
+import { invoke, listen, hasTauri } from '../application/state.js';
 import { isAndroid, setSyncWakeLock } from '../application/platform.js';
 import {
   t,
@@ -235,7 +235,6 @@ import {
   }
 
   function updateSyncStatusUi() {
-    const syncBtn = document.getElementById('traktSyncBtn');
     const statusEl = document.getElementById('traktSyncStatus');
     const isSyncing = syncStatus.status === 'syncing';
     const isStopping = syncStatus.status === 'stopping';
