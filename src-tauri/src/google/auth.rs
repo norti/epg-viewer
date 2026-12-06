@@ -10,7 +10,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
+#[cfg(not(target_os = "android"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(not(target_os = "android"))]
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use zeroize::Zeroizing;
@@ -102,6 +104,84 @@ pub fn get_google_client_credentials(
     Ok((client_id, client_secret))
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn get_google_android_client_id(conn: &Connection) -> Result<String, String> {
+    let custom_id: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'google_android_client_id_override'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    custom_id
+        .or_else(|| {
+            option_env!("GOOGLE_ANDROID_CLIENT_ID")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| "GOOGLE_NOT_CONFIGURED".to_string())
+}
+
+pub fn is_google_configured(conn: &Connection, store: &dyn SecretStore) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let _ = store;
+        get_google_android_client_id(conn).is_ok()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        get_google_client_credentials(conn, store).is_ok()
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn android_redirect_scheme_from_client_id(client_id: &str) -> Option<String> {
+    let trimmed = client_id.trim();
+    let suffix = ".apps.googleusercontent.com";
+    let prefix = trimmed.strip_suffix(suffix)?;
+    if prefix.is_empty() {
+        return None;
+    }
+    Some(format!("com.googleusercontent.apps.{prefix}"))
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn parse_android_callback_url(
+    callback_url: &str,
+    expected_state: &str,
+) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(callback_url)
+        .map_err(|_| "Érvénytelen OAuth callback URL".to_string())?;
+
+    let mut code: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut error: Option<String> = None;
+
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "code" => code = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            "error" => error = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    if let Some(err) = error {
+        return Err(format!("Google hozzáférés megtagadva: {err}"));
+    }
+    if state.as_deref() != Some(expected_state) {
+        return Err("Érvénytelen OAuth state paraméter (CSRF ellenőrzés sikertelen)".into());
+    }
+    match code.filter(|c| !c.is_empty()) {
+        Some(c) => Ok(c),
+        None => Err("Hiányzó auth kód a callback kérésben".into()),
+    }
+}
+
 pub fn generate_pkce() -> PkceData {
     let mut verifier_bytes = [0u8; 64];
     OsRng.fill_bytes(&mut verifier_bytes);
@@ -158,6 +238,7 @@ pub fn parse_callback_target(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 async fn read_request_target(stream: &mut TcpStream) -> Option<String> {
     let mut buf = vec![0u8; 8192];
     let n = stream.read(&mut buf).await.ok()?;
@@ -169,6 +250,7 @@ async fn read_request_target(stream: &mut TcpStream) -> Option<String> {
     first_line.split_whitespace().nth(1).map(str::to_string)
 }
 
+#[cfg(not(target_os = "android"))]
 async fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -178,6 +260,7 @@ async fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.shutdown().await;
 }
 
+#[cfg(not(target_os = "android"))]
 pub async fn start_loopback_server(
     expected_state: String,
     mut cancel_rx: watch::Receiver<bool>,
@@ -237,18 +320,45 @@ pub async fn start_loopback_server(
 }
 
 pub async fn cancel_google_auth(state: &AppState) {
+    cancel_google_auth_with_app(state, None).await;
+}
+
+pub async fn cancel_google_auth_with_app(state: &AppState, app: Option<&tauri::AppHandle>) {
     let mut guard = state.google.auth_cancel.lock().await;
     if let Some(tx) = guard.take() {
         let _ = tx.send(true);
     }
+    #[cfg(target_os = "android")]
+    if let Some(app_handle) = app {
+        use tauri_plugin_epg_android_bridge::EpgAndroidBridgeExt;
+        let _ = app_handle.epg_android_bridge().cancel_oauth();
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
 }
 
 pub async fn start_google_auth(
     state: &AppState,
     app: tauri::AppHandle,
 ) -> Result<GoogleAuthStartData, String> {
-    cancel_google_auth(state).await;
+    cancel_google_auth_with_app(state, Some(&app)).await;
 
+    #[cfg(target_os = "android")]
+    let client_id = {
+        if let Ok(conn) = state.db.try_lock() {
+            get_google_android_client_id(&conn)?
+        } else if let Some(id) = option_env!("GOOGLE_ANDROID_CLIENT_ID")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            id.to_string()
+        } else {
+            let conn = state.db.lock().await;
+            get_google_android_client_id(&conn)?
+        }
+    };
+
+    #[cfg(not(target_os = "android"))]
     // Fast path: avoid blocking behind background DB writes if compiled-in credentials exist.
     let (client_id, _client_secret) = if let Ok(conn) = state.db.try_lock() {
         let store = default_secret_store();
@@ -271,9 +381,27 @@ pub async fn start_google_auth(
     let pkce = generate_pkce();
     let csrf_state = generate_state_nonce();
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (port, result_rx) = start_loopback_server(csrf_state.clone(), cancel_rx).await?;
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+
+    #[cfg(target_os = "android")]
+    let (port, redirect_scheme, redirect_uri, result_rx_opt): (
+        u16,
+        String,
+        String,
+        Option<oneshot::Receiver<CallbackOutcome>>,
+    ) = {
+        let scheme = android_redirect_scheme_from_client_id(&client_id)
+            .ok_or_else(|| "Érvénytelen GOOGLE_ANDROID_CLIENT_ID formátum".to_string())?;
+        let uri = format!("{scheme}:/oauth2redirect");
+        (0, scheme, uri, None)
+    };
+
+    #[cfg(not(target_os = "android"))]
+    let (port, redirect_uri, result_rx) = {
+        let (p, rx) = start_loopback_server(csrf_state.clone(), cancel_rx.clone()).await?;
+        let uri = format!("http://127.0.0.1:{p}/callback");
+        (p, uri, rx)
+    };
 
     let scopes = [
         "openid",
@@ -307,20 +435,76 @@ pub async fn start_google_auth(
         *guard = Some(cancel_tx);
     }
 
-    // Launch browser immediately in a detached blocking task (saves a second IPC roundtrip
-    // and avoids blocking the Tauri command thread on Windows ShellExecuteW).
-    let url_to_open = auth_url.clone();
-    let open_res = tokio::task::spawn_blocking(move || open::that_detached(&url_to_open))
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .is_some();
+    #[cfg(target_os = "android")]
+    let open_res = {
+        use tauri_plugin_epg_android_bridge::{
+            models::OpenOAuthCustomTabRequest, EpgAndroidBridgeExt,
+        };
+        app.epg_android_bridge()
+            .open_oauth_custom_tab(OpenOAuthCustomTabRequest {
+                auth_url: auth_url.clone(),
+                redirect_scheme,
+            })
+            .map(|r| r.opened)
+            .unwrap_or(false)
+    };
+
+    #[cfg(not(target_os = "android"))]
+    let open_res = tauri_plugin_opener::OpenerExt::opener(&app)
+        .open_url(&auth_url, None::<&str>)
+        .is_ok();
 
     let verifier = pkce.code_verifier;
     let app_handle = app.clone();
 
+    #[cfg(target_os = "android")]
+    let _ = result_rx_opt;
+    #[cfg(not(target_os = "android"))]
+    let _ = &mut cancel_rx;
+
     tauri::async_runtime::spawn(async move {
         let st = app_handle.state::<AppState>();
+
+        #[cfg(target_os = "android")]
+        let outcome = {
+            use tauri_plugin_epg_android_bridge::EpgAndroidBridgeExt;
+            let app_for_wait = app_handle.clone();
+            let expected_state = csrf_state.clone();
+            let wait_fut = tokio::task::spawn_blocking(move || {
+                app_for_wait.epg_android_bridge().await_oauth_callback()
+            });
+            tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(300), wait_fut) => {
+                    match res {
+                        Ok(Ok(Ok(cb))) => {
+                            if cb.status == "callback" {
+                                if let Some(url) = cb.url {
+                                    match parse_android_callback_url(&url, &expected_state) {
+                                        Ok(code) => CallbackOutcome::Code(code),
+                                        Err(msg) => CallbackOutcome::OAuthError(msg),
+                                    }
+                                } else {
+                                    CallbackOutcome::Cancelled
+                                }
+                            } else {
+                                CallbackOutcome::Cancelled
+                            }
+                        }
+                        Ok(Ok(Err(e))) => CallbackOutcome::OAuthError(e),
+                        Ok(Err(e)) => CallbackOutcome::OAuthError(e.to_string()),
+                        Err(_) => {
+                            cancel_google_auth_with_app(st.inner(), Some(&app_handle)).await;
+                            CallbackOutcome::OAuthError("google_login_timeout".to_string())
+                        }
+                    }
+                }
+                _ = cancel_rx.changed() => {
+                    CallbackOutcome::Cancelled
+                }
+            }
+        };
+
+        #[cfg(not(target_os = "android"))]
         let outcome = match tokio::time::timeout(Duration::from_secs(300), result_rx).await {
             Ok(Ok(o)) => o,
             Ok(Err(_)) => CallbackOutcome::Cancelled,
@@ -385,27 +569,51 @@ async fn exchange_code_for_tokens(
     code_verifier: &str,
     redirect_uri: &str,
 ) -> Result<GoogleTokenResponse, String> {
-    let (client_id, client_secret) = {
-        let store = default_secret_store();
-        let conn = state.db.lock().await;
-        get_google_client_credentials(&conn, store.as_ref())?
+    #[cfg(target_os = "android")]
+    let resp = {
+        let client_id = {
+            let conn = state.db.lock().await;
+            get_google_android_client_id(&conn)?
+        };
+        state
+            .google
+            .client
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[
+                ("code", code),
+                ("client_id", client_id.as_str()),
+                ("redirect_uri", redirect_uri),
+                ("grant_type", "authorization_code"),
+                ("code_verifier", code_verifier),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?
     };
 
-    let resp = state
-        .google
-        .client
-        .post("https://oauth2.googleapis.com/token")
-        .form(&[
-            ("code", code),
-            ("client_id", client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
-            ("redirect_uri", redirect_uri),
-            ("grant_type", "authorization_code"),
-            ("code_verifier", code_verifier),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?;
+    #[cfg(not(target_os = "android"))]
+    let resp = {
+        let (client_id, client_secret) = {
+            let store = default_secret_store();
+            let conn = state.db.lock().await;
+            get_google_client_credentials(&conn, store.as_ref())?
+        };
+        state
+            .google
+            .client
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[
+                ("code", code),
+                ("client_id", client_id.as_str()),
+                ("client_secret", client_secret.as_str()),
+                ("redirect_uri", redirect_uri),
+                ("grant_type", "authorization_code"),
+                ("code_verifier", code_verifier),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?
+    };
 
     if !resp.status().is_success() {
         let err_body = resp.text().await.unwrap_or_default();
@@ -636,25 +844,47 @@ async fn refresh_token_locked(
         None => return Err("GOOGLE_NOT_LOGGED_IN".to_string()),
     };
 
-    let (client_id, client_secret) = {
-        let store = default_secret_store();
-        let conn = state.db.lock().await;
-        get_google_client_credentials(&conn, store.as_ref())?
+    #[cfg(target_os = "android")]
+    let resp = {
+        let client_id = {
+            let conn = state.db.lock().await;
+            get_google_android_client_id(&conn)?
+        };
+        state
+            .google
+            .client
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[
+                ("refresh_token", refresh_token.as_str()),
+                ("client_id", client_id.as_str()),
+                ("grant_type", "refresh_token"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?
     };
 
-    let resp = state
-        .google
-        .client
-        .post("https://oauth2.googleapis.com/token")
-        .form(&[
-            ("refresh_token", refresh_token.as_str()),
-            ("client_id", client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
-            ("grant_type", "refresh_token"),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?;
+    #[cfg(not(target_os = "android"))]
+    let resp = {
+        let (client_id, client_secret) = {
+            let store = default_secret_store();
+            let conn = state.db.lock().await;
+            get_google_client_credentials(&conn, store.as_ref())?
+        };
+        state
+            .google
+            .client
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[
+                ("refresh_token", refresh_token.as_str()),
+                ("client_id", client_id.as_str()),
+                ("client_secret", client_secret.as_str()),
+                ("grant_type", "refresh_token"),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?
+    };
 
     let status = resp.status().as_u16();
     if status == 200 {

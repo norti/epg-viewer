@@ -424,10 +424,11 @@ export function formatDayHeader(dateStr) {
 }
 
 export function updateAllFavBtnState() {
+  const isAllFav = state.currentSourceId === "__ALL_FAVORITES__";
   const btn = document.getElementById("allFavChannelsBtn");
   if (btn) {
     const iconEl = document.getElementById("allFavChannelsIcon");
-    if (state.currentSourceId === "__ALL_FAVORITES__") {
+    if (isAllFav) {
       btn.classList.add("active");
       if (iconEl) {
         iconEl.setAttribute("data-icon", "star-filled");
@@ -439,6 +440,14 @@ export function updateAllFavBtnState() {
         iconEl.setAttribute("data-icon", "star");
         iconEl.innerHTML = iconHtml("star", 15);
       }
+    }
+  }
+  const mobileBtn = document.getElementById("mobileAllFavBtn");
+  if (mobileBtn) {
+    mobileBtn.classList.toggle("active", isAllFav);
+    const mobileIcon = document.getElementById("mobileAllFavIcon");
+    if (mobileIcon) {
+      mobileIcon.innerHTML = iconHtml(isAllFav ? "star-filled" : "star", 16);
     }
   }
 }
@@ -476,17 +485,31 @@ export function updateLayoutButtonUi() {
 export function renderEmptySourcesState() {
   const activeBadge = document.getElementById("activeChannelBadge");
   if (activeBadge) activeBadge.classList.add("u-hidden");
-  const container = document.getElementById("channelsContainer");
-  container.innerHTML = `
+  const html = `
                 <div class="empty-grid-notice">
                     <h2>${t("empty_sources_title")}</h2>
                     <p>${t("empty_sources_desc", { btn: t("settings_btn") })}</p>
                     <button id="emptySourcesOpenSettingsBtn" class="btn btn-green">${t("empty_sources_btn")}</button>
                 </div>
             `;
-  const openBtn = document.getElementById("emptySourcesOpenSettingsBtn");
-  if (openBtn) {
-    openBtn.onclick = () => document.getElementById("settingsBtn")?.click();
+  const mobileStage = document.getElementById("mobileEpgStage");
+  if (document.body.classList.contains("platform-android") && mobileStage) {
+    mobileStage.innerHTML = html;
+    const openBtn = mobileStage.querySelector("#emptySourcesOpenSettingsBtn");
+    if (openBtn) {
+      openBtn.onclick = () => document.getElementById("settingsBtn")?.click();
+    }
+    const mobileDateSel = document.getElementById("mobileDateSelect");
+    if (mobileDateSel) mobileDateSel.innerHTML = "";
+    document.getElementById("mobileDateRow")?.classList.add("u-hidden");
+    document.getElementById("mobileChannelBar")?.classList.add("u-hidden");
+  } else {
+    const container = document.getElementById("channelsContainer");
+    container.innerHTML = html;
+    const openBtn = document.getElementById("emptySourcesOpenSettingsBtn");
+    if (openBtn) {
+      openBtn.onclick = () => document.getElementById("settingsBtn")?.click();
+    }
   }
   document.getElementById("timeColumn").innerHTML = "";
   document.getElementById("dateSelect").innerHTML = "";
@@ -495,12 +518,22 @@ export function renderEmptySourcesState() {
 export function renderEmptyFavoritesState() {
   const activeBadge = document.getElementById("activeChannelBadge");
   if (activeBadge) activeBadge.classList.add("u-hidden");
-  document.getElementById("channelsContainer").innerHTML = `
+  const html = `
                 <div class="empty-grid-notice">
                     <h2>${t("no_favorite_channels_title")}</h2>
                     <p>${t("no_favorite_channels_desc")}</p>
                 </div>
             `;
+  const mobileStage = document.getElementById("mobileEpgStage");
+  if (document.body.classList.contains("platform-android") && mobileStage) {
+    mobileStage.innerHTML = html;
+    const mobileDateSel = document.getElementById("mobileDateSelect");
+    if (mobileDateSel) mobileDateSel.innerHTML = "";
+    document.getElementById("mobileDateRow")?.classList.add("u-hidden");
+    document.getElementById("mobileChannelBar")?.classList.add("u-hidden");
+  } else {
+    document.getElementById("channelsContainer").innerHTML = html;
+  }
   document.getElementById("timeColumn").innerHTML = "";
   document.getElementById("dateSelect").innerHTML = "";
 }

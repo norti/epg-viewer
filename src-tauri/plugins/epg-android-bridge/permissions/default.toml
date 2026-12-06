@@ -1,0 +1,11 @@
+[default]
+description = "Default permissions for the epg-android-bridge plugin"
+permissions = [
+  "allow-ping",
+  "allow-saf-save-text-file",
+  "allow-saf-read-text-file",
+  "allow-share-text-file",
+  "allow-configure-system-bars",
+  "allow-move-task-to-back",
+  "allow-set-sync-wake-lock"
+]

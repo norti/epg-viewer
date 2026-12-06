@@ -1,5 +1,6 @@
 import { state, invoke, LOCALE_COMPARE_OPTIONS } from "./state.js";
 import { t, getCurrentLang } from "./i18n.js";
+import { isAndroid, setSyncWakeLock } from "./platform.js";
 import { Countries } from "../utils/countries.js";
 import {
   iconHtml,
@@ -16,6 +17,7 @@ import {
   invalidateChannelOrderCache,
 } from "./channels.js";
 import { populateFavoritesSourceFilter } from "./favorites.js";
+import { syncMobileSourceDropdown } from "../mobile/mobile-shell.js";
 
 export async function refreshSourcesFromDb() {
   invalidateChannelOrderCache();
@@ -49,6 +51,7 @@ async function saveSourceOrderFromDom() {
     sourceSelect.appendChild(opt);
   });
   sourceSelect.value = state.currentSourceId;
+  syncMobileSourceDropdown();
   // Renumber order-index badges
   items.forEach((el, i) => {
     const badge = el.querySelector(".source-order-index");
@@ -161,10 +164,10 @@ export function loadSourcesDropdown() {
       }
     };
 
-    // Drag-and-drop (reuse channel order drag pattern)
+    // Drag-and-drop (disabled on Android Option A in favor of ↑ / ↓ buttons & smooth scroll)
     const handle = item.querySelector(".source-drag-handle");
     handle.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
+      if (isAndroid() || e.button !== 0) return;
       item.classList.add("dragging");
       try {
         handle.setPointerCapture(e.pointerId);
@@ -211,6 +214,7 @@ export function loadSourcesDropdown() {
     state.currentSourceId = "__ALL_FAVORITES__";
   }
   sourceSelect.value = state.currentSourceId;
+  syncMobileSourceDropdown();
   updateAllFavBtnState();
 
   sourceSelect.onchange = async (e) => {
@@ -316,6 +320,9 @@ export async function updateAllSources() {
   }
 
   state.isUpdatingAllSources = true;
+  if (isAndroid()) {
+    setSyncWakeLock(true).catch(() => {});
+  }
   const btn = document.getElementById("updateAllSourcesBtn");
   const originalText = btn ? btn.textContent : t("btn_update_all");
 
@@ -351,6 +358,9 @@ export async function updateAllSources() {
     }
   } finally {
     state.isUpdatingAllSources = false;
+    if (isAndroid()) {
+      setSyncWakeLock(false).catch(() => {});
+    }
   }
 
   await refreshSourcesFromDb();

@@ -1,24 +1,51 @@
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+use sha2::{Digest, Sha256};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use tauri::Manager;
 use tauri::{AppHandle, Emitter};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use tauri_plugin_epg_android_bridge::{models::InstallApkRequest, EpgAndroidBridgeExt};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
 
 use crate::AppState;
 
 pub const CHANGELOG_URL: &str = "https://epg.norti.workers.dev/changelog.json";
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub const UPDATE_RELEASES_BASE_URL: &str = "https://epg.norti.workers.dev/releases";
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub const ANDROID_PERMISSION_REQUIRED_CODE: &str = "ANDROID_INSTALL_PERMISSION_REQUIRED";
 pub const REPO_URL: &str = "https://github.com/norti/epg-viewer";
 pub const APP_AUTHOR: &str = "norti";
 pub const EMBEDDED_CHANGELOG_JSON: &str = include_str!("../../CHANGELOG.json");
 pub const STARTUP_CHECK_INTERVAL_SECS: i64 = 86_400;
 pub const SETTING_LAST_CHECKED_AT: &str = "update_last_checked_at";
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[derive(Debug, Clone)]
+pub struct PendingAndroidUpdate {
+    pub version: String,
+    pub apk_file: String,
+    pub download_url: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub downloaded_apk_path: Option<std::path::PathBuf>,
+}
+
 #[derive(Default)]
 pub struct UpdaterState {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub pending_update: Mutex<Option<Update>>,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub pending_android_update: Mutex<Option<PendingAndroidUpdate>>,
     pub check_lock: Mutex<()>,
 }
 
@@ -29,6 +56,18 @@ pub struct ChangelogLangMap {
     pub hu: Vec<String>,
     #[serde(default)]
     pub en: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogAndroidAsset {
+    pub apk_file: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub download_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -45,6 +84,8 @@ pub struct ChangelogReleaseEntry {
     pub sha256: String,
     #[serde(default)]
     pub changelog: ChangelogLangMap,
+    #[serde(default)]
+    pub android: Option<ChangelogAndroidAsset>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -114,6 +155,91 @@ pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
         (Some(cur), Some(cand)) => cand > cur,
         _ => false,
     }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn is_valid_sha256_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+pub fn sha256_hex_of_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn verify_sha256_digest(expected_hex: &str, actual_hex: &str) -> Result<(), String> {
+    if !is_valid_sha256_hex(expected_hex) {
+        return Err("Érvénytelen SHA-256 ellenőrzőösszeg a kiadási jegyzékben.".to_string());
+    }
+    if !is_valid_sha256_hex(actual_hex) {
+        return Err("Érvénytelen számított SHA-256 ellenőrzőösszeg.".to_string());
+    }
+    if expected_hex.trim().eq_ignore_ascii_case(actual_hex.trim()) {
+        Ok(())
+    } else {
+        Err("A letöltött APK SHA-256 ellenőrzése sikertelen (sérült vagy eltérő fájl).".to_string())
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn is_safe_apk_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || !trimmed.ends_with(".apk")
+    {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn resolve_android_apk_url(asset: &ChangelogAndroidAsset) -> Result<String, String> {
+    if let Some(ref custom_url) = asset.download_url {
+        let trimmed = custom_url.trim();
+        if !trimmed.is_empty() {
+            if !trimmed.starts_with("https://") {
+                return Err("Csak HTTPS APK letöltési URL engedélyezett.".to_string());
+            }
+            return Ok(trimmed.to_string());
+        }
+    }
+    let file_name = asset.apk_file.trim();
+    if !is_safe_apk_filename(file_name) {
+        return Err("Érvénytelen Android APK fájlnév a kiadási jegyzékben.".to_string());
+    }
+    Ok(format!("{}/{}", UPDATE_RELEASES_BASE_URL, file_name))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn find_newer_android_release<'a>(
+    doc: &'a ChangelogDocument,
+    current_version: &str,
+) -> Option<(&'a ChangelogReleaseEntry, &'a ChangelogAndroidAsset)> {
+    let cur = parse_semver(current_version)?;
+    doc.releases
+        .iter()
+        .filter_map(|entry| {
+            let ver = parse_semver(&entry.version)?;
+            if ver <= cur {
+                return None;
+            }
+            let asset = entry.android.as_ref()?;
+            if !is_safe_apk_filename(&asset.apk_file) || !is_valid_sha256_hex(&asset.sha256) {
+                return None;
+            }
+            Some((ver, entry, asset))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, entry, asset)| (entry, asset))
 }
 
 pub fn parse_changelog_doc(json_str: &str) -> Result<ChangelogDocument, String> {
@@ -227,20 +353,31 @@ fn embedded_latest_release(lang: &str) -> Option<LocalizedReleaseInfo> {
         .and_then(|doc| latest_release_from_doc(&doc, lang))
 }
 
-async fn fetch_remote_changelog(client: &reqwest::Client) -> Option<ChangelogDocument> {
+async fn fetch_remote_changelog_result(client: &reqwest::Client) -> Result<ChangelogDocument, String> {
     let resp = client
         .get(CHANGELOG_URL)
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .ok()?;
+        .map_err(|e| format!("Hálózati hiba a frissítési jegyzék lekérésekor: {}", e))?;
     if !resp.status().is_success() {
-        return None;
+        return Err(format!(
+            "A frissítési szerver HTTP {} hibát adott.",
+            resp.status().as_u16()
+        ));
     }
-    let text = resp.text().await.ok()?;
-    parse_changelog_doc(&text).ok()
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Nem sikerült kiolvasni a frissítési jegyzéket: {}", e))?;
+    parse_changelog_doc(&text)
 }
 
+async fn fetch_remote_changelog(client: &reqwest::Client) -> Option<ChangelogDocument> {
+    fetch_remote_changelog_result(client).await.ok()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn fallback_items_from_notes(notes: Option<&str>) -> Vec<String> {
     notes
         .unwrap_or_default()
@@ -261,6 +398,7 @@ pub async fn get_app_about_info(lang: Option<String>) -> Result<AppAboutInfo, St
     })
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 pub async fn check_for_updates(
     state: tauri::State<'_, AppState>,
@@ -401,6 +539,7 @@ pub async fn check_for_updates(
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 pub async fn install_available_update(
     state: tauri::State<'_, AppState>,
@@ -457,6 +596,368 @@ pub async fn install_available_update(
     }
 
     Ok(())
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn clean_stale_apk_files(updates_dir: &std::path::Path, keep_file_name: &str) {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name != keep_file_name && (name.ends_with(".apk") || name.ends_with(".apk.part")) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn compute_file_sha256_hex(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Nem sikerült megnyitni a letöltött APK fájlt: {}", e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let read_n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Olvasási hiba az APK ellenőrzésekor: {}", e))?;
+        if read_n == 0 {
+            break;
+        }
+        hasher.update(&buf[..read_n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+pub async fn check_for_updates(
+    state: tauri::State<'_, AppState>,
+    _app: AppHandle,
+    force: Option<bool>,
+    lang: Option<String>,
+) -> Result<UpdateCheckResult, String> {
+    let _guard = state.updater.check_lock.lock().await;
+    let force_check = force.unwrap_or(true);
+    let lang_str = lang.unwrap_or_else(|| "hungarian".to_string());
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let now = now_epoch_secs();
+
+    if !force_check {
+        let last_checked: Option<i64> = {
+            let conn = state.db.lock().await;
+            conn.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![SETTING_LAST_CHECKED_AT],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        };
+
+        if !should_run_startup_check(last_checked, now, STARTUP_CHECK_INTERVAL_SECS) {
+            return Ok(UpdateCheckResult {
+                checked: false,
+                update_available: false,
+                current_version,
+                latest_version: None,
+                pub_date: None,
+                size_bytes: None,
+                releases: Vec::new(),
+                latest_release: embedded_latest_release(&lang_str),
+            });
+        }
+    }
+
+    let remote_doc = match fetch_remote_changelog_result(&state.http).await {
+        Ok(doc) => Some(doc),
+        Err(err) => {
+            if force_check {
+                return Err(err);
+            }
+            None
+        }
+    };
+
+    {
+        let conn = state.db.lock().await;
+        let _ = conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SETTING_LAST_CHECKED_AT, now.to_string()],
+        );
+    }
+
+    if let Some(doc) = remote_doc.as_ref() {
+        if let Some((entry, asset)) = find_newer_android_release(doc, &current_version) {
+            let latest_ver = entry.version.trim_start_matches(['v', 'V']).to_string();
+            let download_url = resolve_android_apk_url(asset)?;
+            let mut releases = collect_releases_between(doc, &current_version, &latest_ver, &lang_str);
+            if let Some(first) = releases.first_mut() {
+                if asset.size_bytes > 0 {
+                    first.size_bytes = asset.size_bytes;
+                }
+            }
+            let latest_release = releases.first().cloned();
+            let pub_date = if !entry.pub_date.is_empty() {
+                Some(entry.pub_date.clone())
+            } else {
+                latest_release.as_ref().map(|r| r.pub_date.clone())
+            };
+            let size_bytes = if asset.size_bytes > 0 {
+                Some(asset.size_bytes)
+            } else {
+                None
+            };
+
+            {
+                let mut pending = state.updater.pending_android_update.lock().await;
+                let existing_cached_path = pending.as_ref().and_then(|prev| {
+                    if prev.version == latest_ver
+                        && prev.sha256.eq_ignore_ascii_case(asset.sha256.trim())
+                    {
+                        prev.downloaded_apk_path.clone()
+                    } else {
+                        None
+                    }
+                });
+                *pending = Some(PendingAndroidUpdate {
+                    version: latest_ver.clone(),
+                    apk_file: asset.apk_file.trim().to_string(),
+                    download_url,
+                    size_bytes: asset.size_bytes,
+                    sha256: asset.sha256.trim().to_string(),
+                    downloaded_apk_path: existing_cached_path,
+                });
+            }
+
+            return Ok(UpdateCheckResult {
+                checked: true,
+                update_available: true,
+                current_version,
+                latest_version: Some(latest_ver),
+                pub_date,
+                size_bytes,
+                releases,
+                latest_release,
+            });
+        }
+    }
+
+    {
+        let mut pending = state.updater.pending_android_update.lock().await;
+        *pending = None;
+    }
+
+    let latest_release = remote_doc
+        .as_ref()
+        .and_then(|doc| latest_release_from_doc(doc, &lang_str))
+        .or_else(|| embedded_latest_release(&lang_str));
+
+    Ok(UpdateCheckResult {
+        checked: true,
+        update_available: false,
+        current_version: current_version.clone(),
+        latest_version: Some(current_version),
+        pub_date: latest_release.as_ref().map(|r| r.pub_date.clone()),
+        size_bytes: None,
+        releases: Vec::new(),
+        latest_release,
+    })
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+pub async fn install_available_update(
+    state: tauri::State<'_, AppState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut pending = {
+        let mut lock = state.updater.pending_android_update.lock().await;
+        lock.take()
+    };
+
+    if pending.is_none() {
+        let current_version = env!("CARGO_PKG_VERSION");
+        let doc = fetch_remote_changelog_result(&state.http).await?;
+        let (entry, asset) = find_newer_android_release(&doc, current_version)
+            .ok_or_else(|| "Nincs elérhető Android frissítés.".to_string())?;
+        let download_url = resolve_android_apk_url(asset)?;
+        pending = Some(PendingAndroidUpdate {
+            version: entry.version.trim_start_matches(['v', 'V']).to_string(),
+            apk_file: asset.apk_file.trim().to_string(),
+            download_url,
+            size_bytes: asset.size_bytes,
+            sha256: asset.sha256.trim().to_string(),
+            downloaded_apk_path: None,
+        });
+    }
+
+    let mut pending = pending.ok_or_else(|| "Nincs elérhető Android frissítés.".to_string())?;
+
+    let already_verified = pending
+        .downloaded_apk_path
+        .as_ref()
+        .filter(|p| p.is_file())
+        .and_then(|p| {
+            compute_file_sha256_hex(p)
+                .ok()
+                .filter(|digest| verify_sha256_digest(&pending.sha256, digest).is_ok())
+                .map(|_| p.clone())
+        });
+
+    let final_apk_path = if let Some(cached_path) = already_verified {
+        let total = std::fs::metadata(&cached_path)
+            .map(|m| m.len())
+            .ok()
+            .or((pending.size_bytes > 0).then_some(pending.size_bytes));
+        let _ = app.emit(
+            "update-download-progress",
+            UpdateDownloadProgress {
+                downloaded: total.unwrap_or(0),
+                total,
+            },
+        );
+        let _ = app.emit("update-download-finished", ());
+        cached_path
+    } else {
+        let cache_root = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| format!("Gyorsítótár mappa elérési hiba: {}", e))?;
+        let updates_dir = cache_root.join("updates");
+        std::fs::create_dir_all(&updates_dir)
+            .map_err(|e| format!("Nem sikerült létrehozni a frissítési mappát: {}", e))?;
+
+        clean_stale_apk_files(&updates_dir, &pending.apk_file);
+
+        let final_path = updates_dir.join(&pending.apk_file);
+        let part_path = updates_dir.join(format!("{}.part", pending.apk_file));
+        let _ = std::fs::remove_file(&part_path);
+
+        let mut resp = match state
+            .http
+            .get(&pending.download_url)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                *state.updater.pending_android_update.lock().await = Some(pending);
+                return Err(format!("APK letöltési hiba: {}", e));
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            *state.updater.pending_android_update.lock().await = Some(pending);
+            return Err(format!("Az APK letöltése HTTP {} hibát adott.", status));
+        }
+
+        let content_len = resp
+            .content_length()
+            .or((pending.size_bytes > 0).then_some(pending.size_bytes));
+
+        let mut file = match std::fs::File::create(&part_path) {
+            Ok(f) => f,
+            Err(e) => {
+                *state.updater.pending_android_update.lock().await = Some(pending);
+                return Err(format!("Nem sikerült létrehozni az APK fájlt: {}", e));
+            }
+        };
+
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut last_emitted: u64 = 0;
+
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part_path);
+                    *state.updater.pending_android_update.lock().await = Some(pending);
+                    return Err(format!("APK adatfolyam olvasási hiba: {}", e));
+                }
+            };
+
+            if let Err(e) = file.write_all(&chunk) {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                *state.updater.pending_android_update.lock().await = Some(pending);
+                return Err(format!("APK írási hiba: {}", e));
+            }
+            hasher.update(&chunk);
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+
+            if downloaded.saturating_sub(last_emitted) >= 131_072 || Some(downloaded) == content_len {
+                last_emitted = downloaded;
+                let _ = app.emit(
+                    "update-download-progress",
+                    UpdateDownloadProgress {
+                        downloaded,
+                        total: content_len,
+                    },
+                );
+            }
+        }
+
+        if let Err(e) = file.flush() {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            *state.updater.pending_android_update.lock().await = Some(pending);
+            return Err(format!("APK fájl lezárási hiba: {}", e));
+        }
+        drop(file);
+
+        let actual_sha256 = format!("{:x}", hasher.finalize());
+        if let Err(err) = verify_sha256_digest(&pending.sha256, &actual_sha256) {
+            let _ = std::fs::remove_file(&part_path);
+            *state.updater.pending_android_update.lock().await = Some(pending);
+            return Err(err);
+        }
+
+        if let Err(e) = std::fs::rename(&part_path, &final_path) {
+            let _ = std::fs::remove_file(&part_path);
+            *state.updater.pending_android_update.lock().await = Some(pending);
+            return Err(format!("Nem sikerült véglegesíteni az APK fájlt: {}", e));
+        }
+
+        let _ = app.emit("update-download-finished", ());
+        pending.downloaded_apk_path = Some(final_path.clone());
+        final_path
+    };
+
+    let can_install = match app.epg_android_bridge().can_request_package_installs() {
+        Ok(res) => res.can_install,
+        Err(e) => {
+            *state.updater.pending_android_update.lock().await = Some(pending);
+            return Err(format!("Telepítési jogosultság ellenőrzési hiba: {}", e));
+        }
+    };
+
+    if !can_install {
+        let _ = app.epg_android_bridge().open_unknown_sources_settings();
+        *state.updater.pending_android_update.lock().await = Some(pending);
+        return Err(ANDROID_PERMISSION_REQUIRED_CODE.to_string());
+    }
+
+    let install_res = app.epg_android_bridge().install_apk(InstallApkRequest {
+        file_path: final_apk_path.to_string_lossy().into_owned(),
+    });
+
+    *state.updater.pending_android_update.lock().await = Some(pending);
+
+    install_res.map(|_| ())
 }
 
 #[cfg(test)]
@@ -545,5 +1046,129 @@ mod tests {
             now,
             STARTUP_CHECK_INTERVAL_SECS
         ));
+    }
+
+    #[test]
+    fn test_changelog_parses_with_and_without_android_asset() {
+        let sample = r#"{
+          "latestVersion": "1.3.0",
+          "releases": [
+            {
+              "version": "1.3.0",
+              "pubDate": "2026-12-10T12:00:00Z",
+              "installerFile": "epg-viewer_1.3.0_x64-setup.exe",
+              "sizeBytes": 6400000,
+              "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "changelog": { "hu": ["Android frissítés"], "en": ["Android update"] },
+              "android": {
+                "apkFile": "epg-viewer_1.3.0_android-arm64.apk",
+                "sizeBytes": 14200000,
+                "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "version": "1.2.1",
+              "pubDate": "2026-12-04T19:50:58Z",
+              "installerFile": "epg-viewer_1.2.1_x64-setup.exe",
+              "sizeBytes": 6372466,
+              "sha256": "233ace59708492179a48fa9de71c94776d4069d2f582b65c8933d39b38f49610",
+              "changelog": { "hu": ["Régi"], "en": ["Legacy"] }
+            }
+          ]
+        }"#;
+
+        let doc = parse_changelog_doc(sample).unwrap();
+        assert!(doc.releases[0].android.is_some());
+        assert!(doc.releases[1].android.is_none());
+
+        let (entry, asset) = find_newer_android_release(&doc, "1.2.1").expect("newer android release");
+        assert_eq!(entry.version, "1.3.0");
+        assert_eq!(asset.apk_file, "epg-viewer_1.3.0_android-arm64.apk");
+        assert_eq!(asset.size_bytes, 14_200_000);
+        assert!(find_newer_android_release(&doc, "1.3.0").is_none());
+    }
+
+    #[test]
+    fn test_find_newer_android_release_ignores_invalid_sha_or_filename() {
+        let sample = r#"{
+          "latestVersion": "1.4.0",
+          "releases": [
+            {
+              "version": "1.4.0",
+              "changelog": { "hu": ["Bad sha"], "en": ["Bad sha"] },
+              "android": {
+                "apkFile": "epg-viewer_1.4.0_android.apk",
+                "sizeBytes": 100,
+                "sha256": "not-a-sha"
+              }
+            },
+            {
+              "version": "1.3.5",
+              "changelog": { "hu": ["Bad path"], "en": ["Bad path"] },
+              "android": {
+                "apkFile": "../evil.apk",
+                "sizeBytes": 100,
+                "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              }
+            },
+            {
+              "version": "1.3.0",
+              "changelog": { "hu": ["Good"], "en": ["Good"] },
+              "android": {
+                "apkFile": "epg-viewer_1.3.0_android.apk",
+                "sizeBytes": 200,
+                "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              }
+            }
+          ]
+        }"#;
+
+        let doc = parse_changelog_doc(sample).unwrap();
+        let (entry, _) = find_newer_android_release(&doc, "1.2.1").expect("fallback to 1.3.0");
+        assert_eq!(entry.version, "1.3.0");
+    }
+
+    #[test]
+    fn test_resolve_android_apk_url_and_sha256_verification() {
+        let asset = ChangelogAndroidAsset {
+            apk_file: "epg-viewer_1.3.0_android-arm64.apk".to_string(),
+            size_bytes: 1234,
+            sha256: "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789".to_string(),
+            download_url: None,
+        };
+        assert_eq!(
+            resolve_android_apk_url(&asset).unwrap(),
+            "https://epg.norti.workers.dev/releases/epg-viewer_1.3.0_android-arm64.apk"
+        );
+
+        let custom = ChangelogAndroidAsset {
+            download_url: Some("https://cdn.example.com/app.apk".to_string()),
+            ..asset.clone()
+        };
+        assert_eq!(
+            resolve_android_apk_url(&custom).unwrap(),
+            "https://cdn.example.com/app.apk"
+        );
+
+        let insecure = ChangelogAndroidAsset {
+            download_url: Some("http://cdn.example.com/app.apk".to_string()),
+            ..asset.clone()
+        };
+        assert!(resolve_android_apk_url(&insecure).is_err());
+
+        let unsafe_name = ChangelogAndroidAsset {
+            apk_file: "../../foo.apk".to_string(),
+            ..asset
+        };
+        assert!(resolve_android_apk_url(&unsafe_name).is_err());
+
+        let digest = sha256_hex_of_bytes(b"epg-viewer-apk");
+        assert!(verify_sha256_digest(&digest.to_ascii_uppercase(), &digest).is_ok());
+        assert!(verify_sha256_digest(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            &digest
+        )
+        .is_err());
+        assert!(verify_sha256_digest("short", &digest).is_err());
     }
 }

@@ -49,10 +49,14 @@ fn clear_cached_drive_file_id(conn: &Connection) {
 
 pub(crate) fn build_sync_payload_from_conn(conn: &Connection) -> Result<SyncPayload, String> {
     let backup = export_settings_from_conn(conn)?;
+    #[cfg(target_os = "android")]
+    let client_name = "EPG-Viewer-Android".to_string();
+    #[cfg(not(target_os = "android"))]
+    let client_name = "EPG-Viewer-Desktop".to_string();
     Ok(SyncPayload {
         sync_schema_version: CURRENT_SYNC_SCHEMA_VERSION,
         timestamp: now_iso_utc(),
-        client_name: "EPG-Viewer-Desktop".to_string(),
+        client_name,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         backup,
     })

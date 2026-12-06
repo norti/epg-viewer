@@ -2,6 +2,7 @@
  * Trakt.tv UI Controller (Header, View Toggle, Auth, Modal, EPG Matcher, Settings)
  */
 import { state, invoke, listen, hasTauri } from '../application/state.js';
+import { isAndroid, setSyncWakeLock } from '../application/platform.js';
 import {
   t,
   getCurrentLang,
@@ -9,6 +10,7 @@ import {
 } from '../application/i18n.js';
 import { Icons } from '../utils/icons.js';
 import { TraktDates } from './trakt-dates.js';
+import { createTraktResumeHandler } from './trakt-mobile-resume.js';
 import { iconHtml, showConfirm, showAlert } from '../application/ui.js';
 import { renderEPG } from '../application/epg.js';
 import {
@@ -126,10 +128,51 @@ import {
     }
   }
 
+  async function copyTextToClipboard(text) {
+    if (!text) return false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    if (typeof document === 'undefined' || !document.body) return false;
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    let copied = false;
+    try {
+      ta.focus();
+      ta.select();
+      copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+    } catch (_) {
+      copied = false;
+    } finally {
+      ta.remove();
+    }
+    return copied;
+  }
+
   function showToast(msg) {
     const statusEl = document.getElementById('traktSyncStatus');
     if (statusEl) {
       statusEl.textContent = msg;
+    }
+    const mobileStatusEl = document.getElementById('mobileTraktStatusBar');
+    if (mobileStatusEl) {
+      mobileStatusEl.classList.remove('is-syncing', 'is-overdue', 'is-offline');
+      if (traktModeActive && msg) {
+        mobileStatusEl.textContent = msg;
+        mobileStatusEl.classList.remove('u-hidden');
+      } else if (!msg) {
+        mobileStatusEl.classList.add('u-hidden');
+        mobileStatusEl.textContent = '';
+      }
     }
   }
 
@@ -213,22 +256,20 @@ import {
     const isStopping = syncStatus.status === 'stopping';
     const isBusy = isSyncing || isStopping;
 
-    if (syncBtn) {
-      const iconSpan = syncBtn.querySelector('[data-icon]');
-      if (isBusy) {
-        syncBtn.classList.add('trakt-sync-spinning');
-        syncBtn.disabled = true;
-        if (iconSpan) {
-          iconSpan.setAttribute('data-icon', 'trakt-sync-active');
-          if (Icons) Icons.replace(syncBtn);
-        }
+    const syncButtons = [
+      document.getElementById('traktSyncBtn'),
+      document.getElementById('mobileTraktSyncBtn'),
+    ].filter(Boolean);
+
+    for (const btn of syncButtons) {
+      btn.classList.toggle('trakt-sync-spinning', isBusy);
+      btn.disabled = isBusy;
+      const iconSpan = btn.querySelector('[data-icon]');
+      if (iconSpan) {
+        iconSpan.setAttribute('data-icon', isBusy ? 'trakt-sync-active' : 'trakt-sync');
+        if (Icons) Icons.replace(btn);
       } else {
-        syncBtn.classList.remove('trakt-sync-spinning');
-        syncBtn.disabled = false;
-        if (iconSpan) {
-          iconSpan.setAttribute('data-icon', 'trakt-sync');
-          if (Icons) Icons.replace(syncBtn);
-        }
+        btn.innerHTML = iconHtml(isBusy ? 'trakt-sync-active' : 'trakt-sync', 14);
       }
     }
 
@@ -301,25 +342,47 @@ import {
       }
     }
 
+    let statusText = '';
+    let statusKind = '';
+    if (isBusy) {
+      statusKind = 'syncing';
+      statusText = formatSyncProgressText();
+    } else if (syncStatus.status === 'cancelled') {
+      statusText = t('trakt_sync_stopped');
+    } else if (syncStatus.offline || syncStatus.status === 'offline') {
+      statusKind = 'offline';
+      statusText = t('trakt_status_offline');
+    } else if (!authStatus.loggedIn) {
+      statusText = '';
+    } else if (!syncStatus.lastSyncOkAt) {
+      statusKind = 'overdue';
+      statusText = t('trakt_sync_never');
+    } else if (isOverdue) {
+      statusKind = 'overdue';
+      statusText = `${t('trakt_sync_overdue')} (${formattedLastSync})`;
+    } else {
+      statusText = `${t('trakt_sync_last_ok')} ${formattedLastSync}`;
+    }
+
     if (statusEl) {
       statusEl.classList.remove('is-overdue', 'is-offline');
-      if (isBusy) {
-        statusEl.textContent = formatSyncProgressText();
-      } else if (syncStatus.status === 'cancelled') {
-        statusEl.textContent = t('trakt_sync_stopped');
-      } else if (syncStatus.offline || syncStatus.status === 'offline') {
-        statusEl.classList.add('is-offline');
-        statusEl.textContent = t('trakt_status_offline');
-      } else if (!authStatus.loggedIn) {
-        statusEl.textContent = '';
-      } else if (!syncStatus.lastSyncOkAt) {
-        statusEl.classList.add('is-overdue');
-        statusEl.textContent = t('trakt_sync_never');
-      } else if (isOverdue) {
-        statusEl.classList.add('is-overdue');
-        statusEl.textContent = `${t('trakt_sync_overdue')} (${formattedLastSync})`;
+      if (statusKind === 'offline') statusEl.classList.add('is-offline');
+      else if (statusKind === 'overdue') statusEl.classList.add('is-overdue');
+      statusEl.textContent = statusText;
+    }
+
+    const mobileStatusEl = document.getElementById('mobileTraktStatusBar');
+    if (mobileStatusEl) {
+      mobileStatusEl.classList.remove('is-syncing', 'is-overdue', 'is-offline');
+      if (traktModeActive && statusText) {
+        if (statusKind === 'syncing') mobileStatusEl.classList.add('is-syncing');
+        else if (statusKind === 'offline') mobileStatusEl.classList.add('is-offline');
+        else if (statusKind === 'overdue') mobileStatusEl.classList.add('is-overdue');
+        mobileStatusEl.textContent = statusText;
+        mobileStatusEl.classList.remove('u-hidden');
       } else {
-        statusEl.textContent = `${t('trakt_sync_last_ok')} ${formattedLastSync}`;
+        mobileStatusEl.classList.add('u-hidden');
+        mobileStatusEl.textContent = '';
       }
     }
   }
@@ -338,6 +401,11 @@ import {
         else btn.classList.remove('active');
       }
     });
+    document
+      .querySelectorAll('#mobileTraktSubbar [data-trakt-target]')
+      .forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.traktTarget === currentSubView);
+      });
   }
 
   function renderLoginCard(container) {
@@ -384,16 +452,19 @@ import {
 
       const copyBtn = flowArea.querySelector('#traktCopyCodeBtn');
       if (copyBtn) {
-        copyBtn.onclick = () => {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(data.userCode).then(() => {
-              copyBtn.querySelector('span').textContent = t('trakt_code_copied');
-              setTimeout(() => {
-                if (copyBtn.isConnected) {
-                  copyBtn.querySelector('span').textContent = t('trakt_btn_copy_code');
-                }
-              }, 1800);
-            });
+        copyBtn.onclick = async () => {
+          const ok = await copyTextToClipboard(data.userCode);
+          if (ok) {
+            errEl.classList.add('u-hidden');
+            copyBtn.querySelector('span').textContent = t('trakt_code_copied');
+            setTimeout(() => {
+              if (copyBtn.isConnected) {
+                copyBtn.querySelector('span').textContent = t('trakt_btn_copy_code');
+              }
+            }, 1800);
+          } else {
+            errEl.textContent = t('mobile_trakt_copy_failed');
+            errEl.classList.remove('u-hidden');
           }
         };
       }
@@ -547,6 +618,16 @@ import {
     }
   }
 
+  async function switchTraktSubView(subView = 'dashboard') {
+    if (!authStatus.enabled) return;
+    if (!traktModeActive) {
+      await enterTraktMode(subView);
+      return;
+    }
+    currentSubView = subView;
+    await loadActiveTraktView();
+  }
+
   // force = false: activity based sync (header button) - downloads only what changed on Trakt.
   // force = true:  full re-download of everything (Settings > Trakt.tv).
   async function triggerManualSync(force = false) {
@@ -559,6 +640,9 @@ import {
     syncStatus.isFull = !!force;
     syncStatus.offline = false;
     updateSyncStatusUi();
+    if (isAndroid()) {
+      setSyncWakeLock(true).catch(() => {});
+    }
     try {
       const res = await invoke('trakt_sync', { force: !!force });
       syncStatus.step = '';
@@ -602,6 +686,9 @@ import {
       showTraktError(err);
     } finally {
       manualSyncInFlight = false;
+      if (isAndroid()) {
+        setSyncWakeLock(false).catch(() => {});
+      }
     }
   }
 
@@ -1284,10 +1371,26 @@ import {
       }).catch((e) => console.warn('[Trakt] listen trakt-watchlist-changed failed:', e));
     }
 
-    // Window focus sync (throttled to 15 min in Rust)
+    // Window focus & mobile visibility resume sync (15 min throttle in Rust; also re-polls active Device Code Flow)
+    const handleResume = createTraktResumeHandler({
+      isVisible: () => typeof document === 'undefined' || !document.hidden,
+      hasActiveDeviceFlow: () => !!activeDeviceFlow,
+      isEnabled: () => !!authStatus.enabled,
+      isLoggedIn: () => !!authStatus.loggedIn,
+      checkAuthStatus: () => invoke('trakt_get_auth_status'),
+      onLoginSuccess: (profile) => handleLoginSuccess(profile),
+      onFocusSync: () => invoke('trakt_on_window_focus'),
+    });
+
     window.addEventListener('focus', () => {
       if (authStatus.enabled && authStatus.loggedIn) {
         invoke('trakt_on_window_focus').catch(() => {});
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        handleResume().catch(() => {});
       }
     });
 
@@ -1331,6 +1434,7 @@ export {
   init as initTraktUI,
   enterTraktMode,
   exitTraktMode,
+  switchTraktSubView,
   prepareMatchesForEpg,
   isOnWatchlist,
   attachToModal,

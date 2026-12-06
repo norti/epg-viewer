@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-set-sync-wake-lock"
+description = "Enables the set_sync_wake_lock command without any pre-configured scope."
+commands.allow = ["set_sync_wake_lock"]
+
+[[permission]]
+identifier = "deny-set-sync-wake-lock"
+description = "Denies the set_sync_wake_lock command without any pre-configured scope."
+commands.deny = ["set_sync_wake_lock"]

@@ -1,0 +1,9 @@
+{
+  "identifier": "mobile-capability",
+  "description": "Android-only capabilities",
+  "platforms": ["android"],
+  "windows": ["*"],
+  "permissions": [
+    "epg-android-bridge:default"
+  ]
+}

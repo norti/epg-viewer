@@ -4,6 +4,14 @@ import {
   VIEW_HEIGHT_MAP,
   HORIZONTAL_SCALE_MAP,
 } from "./state.js";
+import { isAndroid } from "./platform.js";
+import {
+  fetchMobileEPG,
+  renderMobileEPG,
+  scrollMobileToNow,
+  jumpMobileToEpgAiring,
+  syncMobileDateSelectFromDesktop,
+} from "../mobile/mobile-epg.js";
 import { t, getCurrentLang } from "./i18n.js";
 import { SearchUtils } from "../utils/search.js";
 import {
@@ -110,7 +118,7 @@ export function applyActiveSortToEpgChannels() {
   state.epgData.channels = [...state.epgData.rawChannels];
 }
 
-function formatLocalDateStr(d) {
+export function formatLocalDateStr(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
@@ -208,6 +216,9 @@ function setCachedEpgSource(sourceId, epgData) {
 }
 
 export async function fetchEPG(options = {}) {
+  if (isAndroid()) {
+    return fetchMobileEPG(options);
+  }
   const gen = ++epgFetchGen;
   const requestedSourceId = state.currentSourceId;
 
@@ -387,6 +398,9 @@ export function navigateDate(delta) {
     dateSelect.selectedIndex = newIdx;
     state.selectedDateStr = dateSelect.value;
     updateDateNavBtns();
+    if (isAndroid()) {
+      syncMobileDateSelectFromDesktop();
+    }
     renderEPG();
   }
 }
@@ -811,6 +825,10 @@ function renderSingleChannelMultiDay(
 }
 
 export function renderEPG() {
+  if (isAndroid()) {
+    renderMobileEPG();
+    return;
+  }
   if (!state.currentSourceId || state.sources.length === 0) {
     renderEmptySourcesState();
     return;
@@ -1244,6 +1262,9 @@ export function renderEPG() {
 }
 
 export async function jumpToEpgAiring(airing) {
+  if (isAndroid()) {
+    return jumpMobileToEpgAiring(airing);
+  }
   if (!airing || !airing.sourceId || !airing.channelId) return;
 
   const jumpOverlay = document.getElementById("epgJumpOverlay");
@@ -1473,6 +1494,10 @@ export function renderNowLine() {
 }
 
 export function scrollToNow() {
+  if (isAndroid()) {
+    scrollMobileToNow();
+    return;
+  }
   const viewport = document.getElementById("epgViewport");
   if (!viewport) return;
 
@@ -1553,6 +1578,7 @@ function getEffectiveMinuteScale() {
 }
 
 function setupViewportPan() {
+  if (isAndroid()) return;
   const viewport = document.getElementById("epgViewport");
   let isPanning = false;
   let hasDragged = false;

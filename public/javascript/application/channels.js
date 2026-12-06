@@ -1,5 +1,6 @@
 import { state, invoke, LOCALE_COMPARE_OPTIONS } from "./state.js";
 import { t, getCurrentLang } from "./i18n.js";
+import { isAndroid, setSyncWakeLock } from "./platform.js";
 import { Icons } from "../utils/icons.js";
 import { SearchUtils } from "../utils/search.js";
 import {
@@ -420,6 +421,10 @@ export async function loadChannelLogosTab() {
     }
 
     setButtonRunningState(true);
+    if (isAndroid()) {
+      setSyncWakeLock(true).catch(() => {});
+    }
+    try {
     progressContainer.classList.remove("u-hidden");
     progressFill.style.width = "0%";
     statusText.textContent =
@@ -706,6 +711,12 @@ export async function loadChannelLogosTab() {
     }
 
     await updateStats();
+    } finally {
+      setButtonRunningState(false);
+      if (isAndroid()) {
+        setSyncWakeLock(false).catch(() => {});
+      }
+    }
   };
 
   setupLogoDeduplicationHandlers();
@@ -1315,7 +1326,7 @@ if (sortSourceAzBtn) {
 
 function setupChannelOrderPointerDrag(item, handle, container, updateAndSave) {
   handle.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
+    if (isAndroid() || e.button !== 0) return;
     item.classList.add("dragging");
     try {
       handle.setPointerCapture(e.pointerId);

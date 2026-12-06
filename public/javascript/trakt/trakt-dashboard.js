@@ -2,6 +2,7 @@
  * Trakt.tv Dashboard, Watchlist, Calendars & Progress Drawer renderer
  */
 import { invoke } from '../application/state.js';
+import { isAndroid } from '../application/platform.js';
 import { t, getCurrentLang } from '../application/i18n.js';
 import { SearchUtils } from '../utils/search.js';
 import { TraktDates } from './trakt-dates.js';
@@ -283,7 +284,8 @@ import {
     const card = document.createElement('div');
     card.className = `${isPosterCard ? 'trakt-poster-card' : 'trakt-card'} ${options.compact ? 'trakt-card-compact' : ''} ${isContinue ? 'trakt-card-continue' : ''} ${ep.watched ? 'trakt-card-watched' : ''}`;
 
-    const thumb = createThumbElement(ep.posterPath, 'w342', 'device-tv', ep.showTmdbId, 'tv');
+    const thumbSize = isAndroid() ? 'w185' : 'w342';
+    const thumb = createThumbElement(ep.posterPath, thumbSize, 'device-tv', ep.showTmdbId, 'tv');
     if (isPosterCard) {
       thumb.classList.add('trakt-poster-card-thumb');
     }
@@ -515,9 +517,10 @@ import {
     const card = document.createElement('div');
     card.className = 'trakt-poster-card trakt-card-history';
 
+    const thumbSize = isAndroid() ? 'w185' : 'w342';
     const thumb = createThumbElement(
       item.posterPath,
-      'w342',
+      thumbSize,
       item.mediaType === 'movie' ? 'movie' : 'device-tv',
       item.showTmdbId,
       item.mediaType === 'movie' ? 'movie' : 'tv'
@@ -878,9 +881,10 @@ import {
         const card = document.createElement('div');
         card.className = 'trakt-wl-card';
 
+        const thumbSize = isAndroid() ? 'w185' : 'w342';
         const thumb = createThumbElement(
           item.posterPath,
-          'w342',
+          thumbSize,
           item.mediaType === 'movie' ? 'movie' : 'device-tv',
           item.tmdbId,
           item.mediaType === 'movie' ? 'movie' : 'tv'

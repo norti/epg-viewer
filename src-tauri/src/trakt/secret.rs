@@ -1,6 +1,7 @@
 use base64::Engine;
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
 const APP_ENTROPY: &[u8] = b"EPGViewer-Trakt-DPAPI-v1";
 
 pub trait SecretStore: Send + Sync {
@@ -137,12 +138,43 @@ impl SecretStore for StubStore {
     }
 }
 
+#[cfg(target_os = "android")]
+static ANDROID_SECRET_STORE: std::sync::OnceLock<std::sync::Arc<dyn SecretStore>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn init_android_secret_store(store: std::sync::Arc<dyn SecretStore>) {
+    let _ = ANDROID_SECRET_STORE.set(store);
+}
+
+#[cfg(target_os = "android")]
+struct AndroidStoreWrapper(std::sync::Arc<dyn SecretStore>);
+
+#[cfg(target_os = "android")]
+impl SecretStore for AndroidStoreWrapper {
+    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+        self.0.protect(plain)
+    }
+
+    fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        self.0.unprotect(blob)
+    }
+}
+
 pub fn default_secret_store() -> Box<dyn SecretStore> {
     #[cfg(windows)]
     {
         Box::new(DpapiStore)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        if let Some(store) = ANDROID_SECRET_STORE.get() {
+            Box::new(AndroidStoreWrapper(std::sync::Arc::clone(store)))
+        } else {
+            Box::new(StubStore)
+        }
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         Box::new(StubStore)
     }

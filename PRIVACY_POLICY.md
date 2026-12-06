@@ -1,8 +1,8 @@
 # Privacy Policy — EPG Viewer
 
 **Effective Date:** November 27, 2026  
-**Last Updated:** November 27, 2026  
-**Application:** EPG Viewer (Windows Desktop Application)  
+**Last Updated:** December 6, 2026  
+**Application:** EPG Viewer (Windows Desktop & Android Application)  
 **Developer:** norti  
 **Repository / Contact:** https://github.com/norti/epg-viewer
 
@@ -10,7 +10,7 @@
 
 ## 1. Overview
 
-EPG Viewer is a standalone, open-source desktop Electronic Program Guide (EPG) viewer application that runs locally on your computer. We respect your privacy and designed the application so that **no personal data is collected by, transmitted to, or stored on any server operated by the developer**.
+EPG Viewer is a standalone, open-source Electronic Program Guide (EPG) viewer application for Windows and Android that runs locally on your device. We respect your privacy and designed the application so that **no personal data is collected by, transmitted to, or stored on any server operated by the developer**.
 
 All application data (EPG listings, channel preferences, favorite programmes, cached images, and encrypted credentials) is stored locally on your device in local SQLite databases.
 
@@ -34,14 +34,15 @@ Signing in with a Google account is **completely optional**. If you choose to co
 | `https://www.googleapis.com/auth/calendar.calendarlist.readonly` | Lists your writable Google Calendars (`owner` / `writer`) so you can select which calendar should receive TV programme reminders. |
 | `https://www.googleapis.com/auth/calendar.events` | Creates, tracks/synchronizes, and deletes TV programme reminder events in your selected Google Calendar at your request. EPG Viewer tags every event it creates with a private application marker (`extendedProperties.private.epgViewer = "1"`) and filters synchronization and bulk cleanup strictly to events created by EPG Viewer; your other calendar events are never modified or deleted. |
 
-**Sensitive credentials excluded from cloud backups:** OAuth tokens and your TMDB API key are encrypted locally using Windows DPAPI and are **never** included in Google Drive backups or settings exports.
+**Sensitive credentials excluded from cloud backups:** OAuth tokens and your TMDB API key are encrypted locally using Windows DPAPI (on Windows) or Android Keystore AES-256-GCM (on Android) and are **never** included in Google Drive backups or settings exports. Android Auto Backup is disabled (`android:allowBackup="false"`) so encrypted local databases are not uploaded to Android device backups.
 
 ### 2.3. Optional Third-Party Services
 If you choose to configure or use them, EPG Viewer communicates directly from your device with:
 - **TMDB (The Movie Database):** Queries movie/TV metadata and posters using your own TMDB API key.
 - **Trakt.tv:** Synchronizes your Watchlist, watch history, and TV calendar via Trakt OAuth 2.0 if you choose to sign in.
 - **Public logo repositories (tv-logo/tv-logos, iptv-org/database, Wikimedia Commons):** Retrieves TV channel logos on your request.
-- **Application update service (`epg.norti.workers.dev`):** Checks a static release manifest (`latest.json` / `changelog.json`) for new application versions. No user identifiers or personal data are sent.
+- **Application update service (`epg.norti.workers.dev`):** Checks a static release manifest (`latest.json` / `changelog.json`) for new application versions and downloads signed installers or SHA-256 verified Android APK packages on your request. No user identifiers or personal data are sent.
+- **Local Android file access (SAF / Share Sheet):** When exporting or importing settings or CSV channel lists on Android, EPG Viewer uses Android's Storage Access Framework (`ACTION_CREATE_DOCUMENT` / `ACTION_OPEN_DOCUMENT`) and standard system Share Sheet (`ACTION_SEND`) solely for the files you choose to export or share.
 
 ---
 
@@ -60,9 +61,10 @@ Specifically:
 
 ## 4. Data Storage and Security
 
-- **Local-only token storage:** Google OAuth `access_token` and `refresh_token` values are encrypted on disk using Windows Data Protection API (**DPAPI**, `CryptProtectData`) tied to your Windows user account, stored in a dedicated local SQLite table (`google_auth`), and zeroed from memory when dropped.
-- **PKCE & Loopback OAuth:** Desktop sign-in uses RFC 8252 OAuth 2.0 for Native Apps with S256 PKCE, a cryptographic CSRF `state` nonce, and an ephemeral `127.0.0.1` loopback listener.
-- **Transport security:** All communication with Google APIs uses HTTPS (TLS).
+- **Local-only token storage:** On Windows, Google OAuth `access_token` and `refresh_token` values are encrypted on disk using Windows Data Protection API (**DPAPI**, `CryptProtectData`) tied to your Windows user account. On Android, sensitive secrets are encrypted using hardware-backed **Android Keystore** (`AES/GCM/NoPadding` with a non-backed-up `epg_viewer_master_key_v1`). Secrets are stored in dedicated local SQLite tables (`google_auth`, `trakt_auth`, `settings`) and zeroed from memory when dropped. Android system cloud backup is disabled (`android:allowBackup="false"`).
+- **PKCE & Native OAuth:** Desktop sign-in uses RFC 8252 OAuth 2.0 for Native Apps with S256 PKCE, a cryptographic CSRF `state` nonce, and an ephemeral `127.0.0.1` loopback listener. Android sign-in uses Chrome Custom Tabs with S256 PKCE, a CSRF `state` nonce, and a verified reversed-client-ID redirect URI callback.
+- **Android APK update verification:** When downloading an Android APK update from `epg.norti.workers.dev`, EPG Viewer verifies the SHA-256 digest against the release manifest before passing the package via `FileProvider` to Android's system Package Installer (only with explicit user confirmation and `REQUEST_INSTALL_PACKAGES` permission).
+- **Transport security:** All communication with Google APIs and third-party services uses HTTPS (TLS).
 
 ---
 
@@ -74,7 +76,7 @@ You retain full control over your data at all times:
 2. **Delete calendar events created by EPG Viewer:** Remove individual events from any programme detail modal, or use **Settings → Google Account → Google Calendar Settings → Delete** (older than X days or all) to remove EPG Viewer-created events from both your local database and Google Calendar.
 3. **Delete Google Drive backup data:** Open [Google Drive](https://drive.google.com) → **Settings → Manage Apps → EPG Viewer → Options → Delete hidden app data**.
 4. **Revoke Google permissions externally:** You can revoke EPG Viewer's access at any time from your Google Account permissions page: https://myaccount.google.com/permissions.
-5. **Delete all local data:** Uninstall EPG Viewer and delete the local application data folder (`%APPDATA%\epg-viewer`).
+5. **Delete all local data:** On Windows, uninstall EPG Viewer and delete the local application data folder (`%APPDATA%\epg-viewer`). On Android, use Android **Settings → Apps → EPG Viewer → Storage & cache → Clear storage**, or uninstall the application.
 
 ---
 

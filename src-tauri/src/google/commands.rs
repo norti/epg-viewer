@@ -55,8 +55,11 @@ pub async fn google_start_auth(
 }
 
 #[tauri::command]
-pub async fn google_cancel_auth(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    google::auth::cancel_google_auth(&state).await;
+pub async fn google_cancel_auth(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    google::auth::cancel_google_auth_with_app(&state, Some(&app)).await;
     Ok(())
 }
 
@@ -75,7 +78,7 @@ pub async fn google_get_auth_status(
     let (configured, profile, loaded_from_db) = {
         let conn = state.db.lock().await;
         let configured =
-            google::auth::get_google_client_credentials(&conn, store.as_ref()).is_ok();
+            google::auth::is_google_configured(&conn, store.as_ref());
         let profile: Option<GoogleProfile> = conn
             .query_row(
                 "SELECT value FROM google_sync_state WHERE key = 'profile_json'",
