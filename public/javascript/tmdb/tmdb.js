@@ -1,5 +1,6 @@
 import { state, invoke } from "../application/state.js";
 import { t, getCurrentLang } from "../application/i18n.js";
+import { isAndroid } from "../application/platform.js";
 import {
   iconHtml,
   showConfirm,
@@ -7,6 +8,10 @@ import {
   escapeHtml,
 } from "../application/ui.js";
 import { attachToModal, detachFromModal } from "../trakt/trakt-ui.js";
+import {
+  openMobilePosterLightbox,
+  closeMobilePosterLightbox,
+} from "../mobile/mobile-lightbox.js";
 
 export function getTmdbLang(countryCode) {
   const code = (countryCode || "").toUpperCase();
@@ -167,6 +172,7 @@ function showPosterZoom(e) {
 
 export function hidePosterZoom() {
   if (posterZoomDebounce) clearTimeout(posterZoomDebounce);
+  closeMobilePosterLightbox();
   const popup = document.getElementById("posterZoomPopup");
   const img = document.getElementById("posterZoomImg");
   const loader = document.getElementById("posterZoomLoader");
@@ -223,6 +229,10 @@ export function updateModalLeftColVisibility() {
   const hasGoogleCal =
     googleCalSection && !googleCalSection.classList.contains("u-hidden");
   leftCol.classList.toggle("u-hidden", !(hasPoster || hasTraktMeta || hasGoogleCal));
+  const modalContent = document.getElementById("modalContent");
+  if (modalContent) {
+    modalContent.classList.toggle("modal-has-poster", !!hasPoster);
+  }
 }
 
 export function resetModalTmdbUi(preserveTrakt = false) {
@@ -620,10 +630,12 @@ export function openFixOverlay() {
   statusEl.classList.add("u-hidden");
   resultsEl.innerHTML = "";
 
-  setTimeout(() => {
-    searchInput.focus();
-    searchInput.select();
-  }, 50);
+  if (!isAndroid()) {
+    setTimeout(() => {
+      searchInput.focus();
+      searchInput.select();
+    }, 50);
+  }
 
   triggerFixSearch(state.currentModalTitle);
 }
@@ -918,20 +930,46 @@ export function initTmdb() {
     invoke("open_url", { url: "https://www.themoviedb.org" });
   };
 
-  // Modal poster hover enlarge listeners
+  // Modal poster zoom: full-screen lightbox on Android, hover popup on desktop
   const modalPosterColEl = document.getElementById("modalPosterCol");
-  modalPosterColEl.addEventListener("mouseenter", (e) => {
-    if (posterZoomDebounce) clearTimeout(posterZoomDebounce);
-    posterZoomDebounce = setTimeout(() => {
-      showPosterZoom(e);
-    }, 120);
-  });
-  modalPosterColEl.addEventListener("mousemove", (e) => {
-    positionPosterZoom(e);
-  });
-  modalPosterColEl.addEventListener("mouseleave", () => {
-    hidePosterZoom();
-  });
+  if (isAndroid()) {
+    if (!modalPosterColEl.querySelector(".mobile-poster-zoom-badge")) {
+      const zoomBadge = document.createElement("span");
+      zoomBadge.className = "mobile-poster-zoom-badge";
+      zoomBadge.setAttribute("aria-hidden", "true");
+      zoomBadge.innerHTML = iconHtml("search", 13);
+      modalPosterColEl.appendChild(zoomBadge);
+    }
+    modalPosterColEl.addEventListener("click", () => {
+      if (!currentModalPosterPath) return;
+      const modalPoster = document.getElementById("modalPoster");
+      const cachedLarge =
+        currentModalLargePosterSrc || largePosterCache.get(currentModalPosterPath) || "";
+      const previewSrc =
+        cachedLarge ||
+        (modalPoster && modalPoster.src ? modalPoster.src : "") ||
+        `https://image.tmdb.org/t/p/w500${currentModalPosterPath}`;
+      openMobilePosterLightbox({
+        previewSrc,
+        posterPath: currentModalPosterPath,
+        title: state.currentModalTitle,
+        resolveLargeSrc: resolveLargePosterOnDemand,
+      });
+    });
+  } else {
+    modalPosterColEl.addEventListener("mouseenter", (e) => {
+      if (posterZoomDebounce) clearTimeout(posterZoomDebounce);
+      posterZoomDebounce = setTimeout(() => {
+        showPosterZoom(e);
+      }, 120);
+    });
+    modalPosterColEl.addEventListener("mousemove", (e) => {
+      positionPosterZoom(e);
+    });
+    modalPosterColEl.addEventListener("mouseleave", () => {
+      hidePosterZoom();
+    });
+  }
 
   document.getElementById("modalFixBtn").onclick = () => {
     openFixOverlay();

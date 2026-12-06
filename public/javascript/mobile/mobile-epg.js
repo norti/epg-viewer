@@ -23,10 +23,12 @@ import {
   isOnWatchlist,
   isTraktMode,
   exitTraktMode,
+  detachFromModal,
 } from "../trakt/trakt-ui.js";
 import {
   prepareCalendarMatchesForEpg,
   isOnGoogleCalendar,
+  detachGoogleCalendarFromModal,
 } from "../google/google-ui.js";
 import {
   buildCalendarEpgKey,
@@ -880,6 +882,8 @@ export async function jumpMobileToEpgAiring(airing) {
 
     hidePosterZoom();
     closeFixOverlay();
+    detachFromModal();
+    detachGoogleCalendarFromModal();
     document.getElementById("modalOverlay")?.classList.remove("active");
     document.getElementById("favoritesModalOverlay")?.classList.remove("active");
     document.getElementById("settingsOverlay")?.classList.remove("active");
@@ -895,6 +899,7 @@ export async function jumpMobileToEpgAiring(airing) {
     if (mobileSearchInput) mobileSearchInput.value = "";
     document.getElementById("mobileSearchClearBtn")?.classList.add("u-hidden");
     document.getElementById("mobileSearchRow")?.classList.add("u-hidden");
+    document.getElementById("mobileSearchToggleBtn")?.classList.remove("active");
 
     const targetChannelId =
       airing.channelId.includes("::") || state.currentSourceId !== "__ALL_FAVORITES__"

@@ -1,5 +1,6 @@
 import { state, invoke } from "./state.js";
 import { t } from "./i18n.js";
+import { isAndroid } from "./platform.js";
 import { iconHtml } from "./ui.js";
 import { toggleFavorite } from "./favorites.js";
 import { closeUpdateModal } from "./updater.js";
@@ -35,6 +36,31 @@ export async function openModal(title, time, desc, channel, options = {}) {
   document.getElementById("modalTime").textContent = time;
   document.getElementById("modalDesc").textContent = desc || t("modal_no_desc");
   updateModalFavStar();
+
+  const modalContent = document.getElementById("modalContent");
+  if (isAndroid() && modalContent) {
+    let channelPill = document.getElementById("mobileModalChannelPill");
+    if (!channelPill) {
+      const topActions = modalContent.querySelector(".modal-top-actions");
+      const closeBtn = document.getElementById("modalClose");
+      if (topActions) {
+        channelPill = document.createElement("span");
+        channelPill.id = "mobileModalChannelPill";
+        channelPill.className = "mobile-modal-channel-pill u-hidden";
+        if (closeBtn && closeBtn.parentNode === topActions) {
+          topActions.insertBefore(channelPill, closeBtn);
+        } else {
+          topActions.appendChild(channelPill);
+        }
+      }
+    }
+    if (channelPill) {
+      const channelName = (channel?.name || "").trim();
+      channelPill.textContent = channelName;
+      channelPill.classList.toggle("u-hidden", !channelName);
+    }
+    modalContent.scrollTop = 0;
+  }
 
   // Close fix overlay and reset TMDB UI
   closeFixOverlay();

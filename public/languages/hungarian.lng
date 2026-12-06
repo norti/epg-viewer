@@ -504,5 +504,8 @@
   "mobile_jump_to_channel": "Ugrás a csatornára",
   "mobile_no_programmes_day": "Nincs elérhető műsoradat ezen a napon.",
   "mobile_prev_channel": "Előző csatorna",
-  "mobile_next_channel": "Következő csatorna"
+  "mobile_next_channel": "Következő csatorna",
+  "mobile_poster_tap_zoom": "Nagyítás",
+  "mobile_lightbox_close": "Bezárás",
+  "mobile_lightbox_hint": "Dupla koppintás a nagyításhoz • Lehúzás a bezáráshoz"
 }

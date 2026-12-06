@@ -12,6 +12,7 @@ import {
   createCollapsibleGroupElement,
   getGroupCollapseSummary,
   setAllGroupsCollapsed,
+  renderAiringRow,
 } from "../application/airing-list.js";
 
 function makeMockElement(tag) {
@@ -664,6 +665,42 @@ function testCollapsibleGroupsAndFoldButton() {
   assert.ok(foldCtrl.element.innerHTML.includes("tabler-icon-fold-up"));
 }
 
+function testMobileAiringCardRow() {
+  const item = {
+    title: "Dune",
+    channelName: "HBO",
+    sourceName: "HU EPG",
+    sourceId: "s1",
+    channelId: "ch1",
+    startDate: new Date("2026-12-06T20:00:00"),
+    stopDate: new Date("2026-12-06T22:30:00"),
+  };
+  let openedTitle = null;
+  const row = renderAiringRow(item, {
+    mobileCard: true,
+    showFavoriteToggle: true,
+    showRemoveWatchlist: true,
+    lang: "hungarian",
+    onOpenModal: (arg) => {
+      openedTitle = arg.title;
+    },
+  });
+
+  assert.strictEqual(row.classList.contains("airing-list-row"), true);
+  assert.strictEqual(row.classList.contains("airing-mobile-card"), true);
+  assert.strictEqual(row.classList.contains("has-wl-remove"), true);
+  assert.ok(row.innerHTML.includes("airing-mobile-card-main"));
+  assert.ok(row.innerHTML.includes("airing-mobile-card-actions"));
+  assert.ok(row.innerHTML.includes("trakt-airing-jump-btn"));
+  assert.ok(row.innerHTML.includes("trakt-airing-fav-btn"));
+  assert.ok(row.innerHTML.includes("trakt-airing-wl-remove-btn"));
+  assert.ok(row.innerHTML.includes("Dune"));
+
+  assert.strictEqual(typeof row.onclick, "function");
+  row.onclick();
+  assert.strictEqual(openedTitle, "Dune");
+}
+
 setupTestEnv();
 testNormalizeAndParseSortLevels();
 testMultiLevelSorting();
@@ -673,4 +710,5 @@ testFilterAiringsByQuery();
 testMultiSortControlsCollisionHandling();
 await testLiveSearchBoxBehavior();
 testCollapsibleGroupsAndFoldButton();
+testMobileAiringCardRow();
 console.log("All airing-list tests passed!");

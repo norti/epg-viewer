@@ -1,3 +1,5 @@
+import { closeMobilePosterLightbox } from "./mobile-lightbox.js";
+
 export function createBackHandler({
   isOverlayActive,
   isVisible,
@@ -153,9 +155,7 @@ export function initMobileBackStack({
     isOverlayActive,
     isVisible,
     clickButton,
-    closeLightbox: () => {
-      document.getElementById("mobileLightboxOverlay")?.classList.remove("active");
-    },
+    closeLightbox: () => closeMobilePosterLightbox(),
     closeFixOverlay,
     closeChannelSheet,
     hasActiveSearch,

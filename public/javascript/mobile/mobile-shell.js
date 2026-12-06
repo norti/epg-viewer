@@ -26,6 +26,7 @@ import {
   toggleActiveChannelFavorite,
 } from "./mobile-epg.js";
 import { refreshChannelSheetLabels } from "./mobile-channel-sheet.js";
+import { refreshMobileLightboxLabels } from "./mobile-lightbox.js";
 import { isTraktMode, exitTraktMode } from "../trakt/trakt-ui.js";
 
 let shellMounted = false;
@@ -263,6 +264,7 @@ export function refreshMobileShellLabels() {
   }
 
   refreshChannelSheetLabels();
+  refreshMobileLightboxLabels();
   syncMobileSourceDropdown();
   syncMobileDateSelectFromDesktop();
 }

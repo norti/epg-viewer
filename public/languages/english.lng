@@ -504,5 +504,8 @@
   "mobile_jump_to_channel": "Jump to channel",
   "mobile_no_programmes_day": "No programmes available for this day.",
   "mobile_prev_channel": "Previous channel",
-  "mobile_next_channel": "Next channel"
+  "mobile_next_channel": "Next channel",
+  "mobile_poster_tap_zoom": "Zoom",
+  "mobile_lightbox_close": "Close",
+  "mobile_lightbox_hint": "Double-tap to zoom • Swipe down to close"
 }
