@@ -513,5 +513,7 @@
   "mobile_trakt_watchlist_epg": "On EPG",
   "mobile_trakt_calendar_my": "My Cal",
   "mobile_trakt_calendar_global": "Global",
-  "mobile_trakt_copy_failed": "Could not copy code automatically, please select it manually."
+  "mobile_trakt_copy_failed": "Could not copy code automatically, please select it manually.",
+  "mobile_share_btn": "Share",
+  "mobile_export_cancelled": "Save cancelled."
 }

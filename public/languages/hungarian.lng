@@ -513,5 +513,7 @@
   "mobile_trakt_watchlist_epg": "EPG",
   "mobile_trakt_calendar_my": "Naptár",
   "mobile_trakt_calendar_global": "Globális",
-  "mobile_trakt_copy_failed": "A kód másolása sikertelen, jelöld ki manuálisan."
+  "mobile_trakt_copy_failed": "A kód másolása sikertelen, jelöld ki manuálisan.",
+  "mobile_share_btn": "Megosztás",
+  "mobile_export_cancelled": "Mentés megszakítva."
 }

@@ -1,5 +1,6 @@
 import { state, invoke, LOCALE_COMPARE_OPTIONS } from "./state.js";
 import { t, getCurrentLang } from "./i18n.js";
+import { isAndroid, setSyncWakeLock } from "./platform.js";
 import { Countries } from "../utils/countries.js";
 import {
   iconHtml,
@@ -163,10 +164,10 @@ export function loadSourcesDropdown() {
       }
     };
 
-    // Drag-and-drop (reuse channel order drag pattern)
+    // Drag-and-drop (disabled on Android Option A in favor of ↑ / ↓ buttons & smooth scroll)
     const handle = item.querySelector(".source-drag-handle");
     handle.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
+      if (isAndroid() || e.button !== 0) return;
       item.classList.add("dragging");
       try {
         handle.setPointerCapture(e.pointerId);
@@ -319,6 +320,9 @@ export async function updateAllSources() {
   }
 
   state.isUpdatingAllSources = true;
+  if (isAndroid()) {
+    setSyncWakeLock(true).catch(() => {});
+  }
   const btn = document.getElementById("updateAllSourcesBtn");
   const originalText = btn ? btn.textContent : t("btn_update_all");
 
@@ -354,6 +358,9 @@ export async function updateAllSources() {
     }
   } finally {
     state.isUpdatingAllSources = false;
+    if (isAndroid()) {
+      setSyncWakeLock(false).catch(() => {});
+    }
   }
 
   await refreshSourcesFromDb();

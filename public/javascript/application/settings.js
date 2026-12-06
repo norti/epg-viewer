@@ -1,7 +1,15 @@
 import { state, invoke, setFavoritesList } from "./state.js";
-import { t, setLanguage } from "./i18n.js";
-import { isAndroid } from "./platform.js";
+import { t, setLanguage, addLanguageChangeListener } from "./i18n.js";
 import {
+  isAndroid,
+  safSaveTextFile,
+  safReadTextFile,
+  shareTextFile,
+  setSyncWakeLock,
+} from "./platform.js";
+import { saveExportedText, readImportedText } from "./settings-io-helper.js";
+import {
+  iconHtml,
   showConfirm,
   showAlert,
   formatByteSize,
@@ -74,12 +82,49 @@ export function switchSettingsTab(tabName) {
   }
 }
 
+function desktopDownloadText(fileName, mimeType, content) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+async function applyImportedSettingsJson(text) {
+  const backup = JSON.parse(text);
+  await invoke("import_settings", { backup });
+  setExportImportStatus(
+    "settingsDataStatus",
+    t("alert_import_success"),
+    "success",
+  );
+  await showAlert(t("alert_success_title"), t("alert_import_success"));
+  invalidateChannelOrderCache();
+  invalidateEpgSourceCache();
+  await refreshSourcesFromDb();
+  setFavoritesList(await invoke("get_favorites"));
+  state.settings = await invoke("get_settings");
+  if (isAndroid()) {
+    state.currentLayout = "vertical";
+  }
+  await fetchEPG({ forceReload: true });
+  refreshFavoritesModalIfOpen();
+  await renderChannelOrderList();
+}
+
 function initSettingsExportHandlers() {
   document.querySelectorAll(".settings-nav-item").forEach((item) => {
     item.onclick = () => switchSettingsTab(item.dataset.tab);
   });
 
-  document.getElementById("exportSettingsBtn").onclick = async () => {
+  const exportSettingsBtn = document.getElementById("exportSettingsBtn");
+  const settingsFileName = () => `epg-viewer-settings-${new Date().toISOString().slice(0, 10)}.json`;
+
+  exportSettingsBtn.onclick = async () => {
     try {
       setExportImportStatus(
         "settingsDataStatus",
@@ -88,20 +133,27 @@ function initSettingsExportHandlers() {
       );
       const backup = await invoke("export_settings");
       const json = JSON.stringify(backup, null, 2);
-      const blob = new Blob([json], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `epg-viewer-settings-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      setExportImportStatus(
-        "settingsDataStatus",
-        t("alert_export_success"),
-        "success",
-      );
+      const res = await saveExportedText({
+        isAndroidPlatform: isAndroid(),
+        fileName: settingsFileName(),
+        mimeType: "application/json",
+        content: json,
+        safSave: safSaveTextFile,
+        desktopDownload: desktopDownloadText,
+      });
+      if (res.cancelled) {
+        setExportImportStatus(
+          "settingsDataStatus",
+          t("mobile_export_cancelled"),
+          "info",
+        );
+      } else {
+        setExportImportStatus(
+          "settingsDataStatus",
+          t("alert_export_success"),
+          "success",
+        );
+      }
     } catch (err) {
       setExportImportStatus(
         "settingsDataStatus",
@@ -115,6 +167,50 @@ function initSettingsExportHandlers() {
     }
   };
 
+  if (isAndroid() && exportSettingsBtn.parentNode) {
+    const shareSettingsBtn = document.createElement("button");
+    shareSettingsBtn.type = "button";
+    shareSettingsBtn.id = "shareSettingsBtn";
+    shareSettingsBtn.className = "btn btn-green";
+    shareSettingsBtn.innerHTML = `${iconHtml("external-link", 15)} <span id="shareSettingsBtnLabel" data-i18n="mobile_share_btn">${t("mobile_share_btn")}</span>`;
+    shareSettingsBtn.onclick = async () => {
+      try {
+        setExportImportStatus("settingsDataStatus", t("status_exporting"), "loading");
+        const backup = await invoke("export_settings");
+        await shareTextFile(settingsFileName(), "application/json", JSON.stringify(backup, null, 2));
+        setExportImportStatus("settingsDataStatus", t("alert_export_success"), "success");
+      } catch (err) {
+        setExportImportStatus("settingsDataStatus", t("alert_export_error"), "error");
+        await showAlert(t("alert_error_title"), t("alert_export_error") + ": " + err);
+      }
+    };
+    const statusEl = document.getElementById("settingsDataStatus");
+    if (statusEl && statusEl.parentNode === exportSettingsBtn.parentNode) {
+      exportSettingsBtn.parentNode.insertBefore(shareSettingsBtn, statusEl);
+    } else {
+      exportSettingsBtn.parentNode.appendChild(shareSettingsBtn);
+    }
+  }
+
+  const importSettingsLabel = document.getElementById("importSettingsLabel");
+  if (isAndroid() && importSettingsLabel) {
+    importSettingsLabel.addEventListener("click", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await readImportedText({
+          safRead: safReadTextFile,
+          mimeTypes: ["application/json", "text/plain", "*/*"],
+        });
+        if (res.cancelled) return;
+        setExportImportStatus("settingsDataStatus", t("status_importing"), "loading");
+        await applyImportedSettingsJson(res.content);
+      } catch (err) {
+        setExportImportStatus("settingsDataStatus", t("alert_import_error"), "error");
+        await showAlert(t("alert_error_title"), t("alert_import_error") + ": " + err);
+      }
+    });
+  }
+
   document.getElementById("importSettingsInput").onchange = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -125,21 +221,7 @@ function initSettingsExportHandlers() {
         "loading",
       );
       const text = await file.text();
-      const backup = JSON.parse(text);
-      await invoke("import_settings", { backup });
-      setExportImportStatus(
-        "settingsDataStatus",
-        t("alert_import_success"),
-        "success",
-      );
-      await showAlert(t("alert_success_title"), t("alert_import_success"));
-      invalidateChannelOrderCache();
-      invalidateEpgSourceCache();
-      await refreshSourcesFromDb();
-      setFavoritesList(await invoke("get_favorites"));
-      await fetchEPG({ forceReload: true });
-      refreshFavoritesModalIfOpen();
-      await renderChannelOrderList();
+      await applyImportedSettingsJson(text);
     } catch (err) {
       setExportImportStatus(
         "settingsDataStatus",
@@ -255,174 +337,234 @@ function escapeCsvField(val) {
   return str;
 }
 
-function initChannelExportImportHandlers() {
-  document.getElementById("exportChannelDataBtn").onclick = async () => {
-  try {
-    setExportImportStatus(
-      "channelDataStatus",
-      t("status_exporting"),
-      "loading",
-    );
-    const exportData = await invoke("export_channel_data");
-    const channels = exportData.channels || [];
+async function buildChannelExportCsv() {
+  const exportData = await invoke("export_channel_data");
+  const channels = exportData.channels || [];
 
-    const headers = [
-      "source_id",
-      "source_name",
-      "source_url",
-      "channel_id",
-      "channel_name",
-      "favorite",
-      "hidden",
-      "channel_position",
-      "custom_icon_url",
-      "custom_name",
+  const headers = [
+    "source_id",
+    "source_name",
+    "source_url",
+    "channel_id",
+    "channel_name",
+    "favorite",
+    "hidden",
+    "channel_position",
+    "custom_icon_url",
+    "custom_name",
+  ];
+
+  const csvRows = [headers.join(";")];
+  for (const ch of channels) {
+    const row = [
+      escapeCsvField(ch.sourceId || ""),
+      escapeCsvField(ch.sourceName || ""),
+      escapeCsvField(ch.sourceUrl || ""),
+      escapeCsvField(ch.channelId || ""),
+      escapeCsvField(ch.channelName || ""),
+      escapeCsvField(ch.isFavorite ? 1 : 0),
+      escapeCsvField(ch.isHidden ? 1 : 0),
+      escapeCsvField(
+        ch.position !== null && ch.position !== undefined ? ch.position : "",
+      ),
+      escapeCsvField(ch.customIcon || ""),
+      escapeCsvField(ch.customName || ""),
     ];
-
-    const csvRows = [headers.join(";")];
-    for (const ch of channels) {
-      const row = [
-        escapeCsvField(ch.sourceId || ""),
-        escapeCsvField(ch.sourceName || ""),
-        escapeCsvField(ch.sourceUrl || ""),
-        escapeCsvField(ch.channelId || ""),
-        escapeCsvField(ch.channelName || ""),
-        escapeCsvField(ch.isFavorite ? 1 : 0),
-        escapeCsvField(ch.isHidden ? 1 : 0),
-        escapeCsvField(
-          ch.position !== null && ch.position !== undefined ? ch.position : "",
-        ),
-        escapeCsvField(ch.customIcon || ""),
-        escapeCsvField(ch.customName || ""),
-      ];
-      csvRows.push(row.join(";"));
-    }
-
-    const csvString = "\uFEFF" + csvRows.join("\r\n");
-    const blob = new Blob([csvString], {
-      type: "text/csv;charset=utf-8;",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `epg-channels-${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    setExportImportStatus(
-      "channelDataStatus",
-      t("alert_export_success"),
-      "success",
-    );
-  } catch (err) {
-    setExportImportStatus(
-      "channelDataStatus",
-      t("alert_channel_export_error"),
-      "error",
-    );
-    await showAlert(
-      t("alert_error_title"),
-      t("alert_channel_export_error") + ": " + err,
-    );
+    csvRows.push(row.join(";"));
   }
-};
 
-document.getElementById("importChannelDataInput").onchange = async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  try {
-    setExportImportStatus(
-      "channelDataStatus",
-      t("status_importing"),
-      "loading",
-    );
-    const text = await file.text();
-    let channels = [];
+  return "\uFEFF" + csvRows.join("\r\n");
+}
 
-    // Support both CSV and legacy JSON fallback
-    if (
-      file.name.toLowerCase().endsWith(".json") ||
-      text.trim().startsWith("{")
-    ) {
-      const parsed = JSON.parse(text);
-      channels = parsed.channels || [];
-    } else {
-      const rows = parseCsvRows(text);
-      channels = rows.map((r) => {
-        const favVal = (
-          r["favorite"] ||
-          r["is_favorite"] ||
-          r["isfavorite"] ||
-          "0"
-        ).trim();
-        const hidVal = (
-          r["hidden"] ||
-          r["is_hidden"] ||
-          r["ishidden"] ||
-          "0"
-        ).trim();
-        const posVal = (r["channel_position"] || r["position"] || "").trim();
+async function applyImportedChannelText(text, fileName = "") {
+  let channels = [];
 
-        const sourceId = r["source_id"] || r["sourceid"] || "";
-        const channelId = r["channel_id"] || r["channelid"] || "";
+  // Support both CSV and legacy JSON fallback
+  if (
+    fileName.toLowerCase().endsWith(".json") ||
+    text.trim().startsWith("{")
+  ) {
+    const parsed = JSON.parse(text);
+    channels = parsed.channels || [];
+  } else {
+    const rows = parseCsvRows(text);
+    channels = rows.map((r) => {
+      const favVal = (
+        r["favorite"] ||
+        r["is_favorite"] ||
+        r["isfavorite"] ||
+        "0"
+      ).trim();
+      const hidVal = (
+        r["hidden"] ||
+        r["is_hidden"] ||
+        r["ishidden"] ||
+        "0"
+      ).trim();
+      const posVal = (r["channel_position"] || r["position"] || "").trim();
 
-        const customIcon =
-          r["custom_icon_url"] || r["custom_icon"] || r["customicon"] || "";
-        const customName = r["custom_name"] || r["customname"] || "";
+      const sourceId = r["source_id"] || r["sourceid"] || "";
+      const channelId = r["channel_id"] || r["channelid"] || "";
 
-        return {
-          sourceId,
-          sourceName: r["source_name"] || r["sourcename"] || "",
-          sourceUrl: r["source_url"] || r["sourceurl"] || "",
-          channelId,
-          channelName: r["channel_name"] || r["channelname"] || "",
-          isFavorite: favVal === "1" || favVal.toLowerCase() === "true" ? 1 : 0,
-          isHidden: hidVal === "1" || hidVal.toLowerCase() === "true" ? 1 : 0,
-          position:
-            posVal !== "" && !isNaN(parseInt(posVal, 10))
-              ? parseInt(posVal, 10)
-              : null,
-          customIcon: customIcon || null,
-          customName: customName || null,
-        };
+      const customIcon =
+        r["custom_icon_url"] || r["custom_icon"] || r["customicon"] || "";
+      const customName = r["custom_name"] || r["customname"] || "";
+
+      return {
+        sourceId,
+        sourceName: r["source_name"] || r["sourcename"] || "",
+        sourceUrl: r["source_url"] || r["sourceurl"] || "",
+        channelId,
+        channelName: r["channel_name"] || r["channelname"] || "",
+        isFavorite: favVal === "1" || favVal.toLowerCase() === "true" ? 1 : 0,
+        isHidden: hidVal === "1" || hidVal.toLowerCase() === "true" ? 1 : 0,
+        position:
+          posVal !== "" && !isNaN(parseInt(posVal, 10))
+            ? parseInt(posVal, 10)
+            : null,
+        customIcon: customIcon || null,
+        customName: customName || null,
+      };
+    });
+  }
+
+  await invoke("import_channel_data", {
+    data: {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      channels,
+    },
+  });
+  setExportImportStatus(
+    "channelDataStatus",
+    t("alert_channel_import_success"),
+    "success",
+  );
+  await showAlert(
+    t("alert_success_title"),
+    t("alert_channel_import_success"),
+  );
+  invalidateChannelOrderCache();
+  invalidateEpgSourceCache();
+  await refreshSourcesFromDb();
+  await fetchEPG({ forceReload: true });
+  await renderChannelOrderList();
+}
+
+function initChannelExportImportHandlers() {
+  const exportChBtn = document.getElementById("exportChannelDataBtn");
+  const channelFileName = () => `epg-channels-${new Date().toISOString().slice(0, 10)}.csv`;
+
+  exportChBtn.onclick = async () => {
+    try {
+      setExportImportStatus(
+        "channelDataStatus",
+        t("status_exporting"),
+        "loading",
+      );
+      const csvString = await buildChannelExportCsv();
+      const res = await saveExportedText({
+        isAndroidPlatform: isAndroid(),
+        fileName: channelFileName(),
+        mimeType: "text/csv;charset=utf-8;",
+        content: csvString,
+        safSave: safSaveTextFile,
+        desktopDownload: desktopDownloadText,
       });
+      if (res.cancelled) {
+        setExportImportStatus(
+          "channelDataStatus",
+          t("mobile_export_cancelled"),
+          "info",
+        );
+      } else {
+        setExportImportStatus(
+          "channelDataStatus",
+          t("alert_export_success"),
+          "success",
+        );
+      }
+    } catch (err) {
+      setExportImportStatus(
+        "channelDataStatus",
+        t("alert_channel_export_error"),
+        "error",
+      );
+      await showAlert(
+        t("alert_error_title"),
+        t("alert_channel_export_error") + ": " + err,
+      );
     }
+  };
 
-    await invoke("import_channel_data", {
-      data: {
-        version: 1,
-        exportedAt: new Date().toISOString(),
-        channels,
-      },
-    });
-    setExportImportStatus(
-      "channelDataStatus",
-      t("alert_channel_import_success"),
-      "success",
-    );
-    await showAlert(
-      t("alert_success_title"),
-      t("alert_channel_import_success"),
-    );
-    invalidateChannelOrderCache();
-    invalidateEpgSourceCache();
-    await refreshSourcesFromDb();
-    await fetchEPG({ forceReload: true });
-    await renderChannelOrderList();
-  } catch (err) {
-    setExportImportStatus(
-      "channelDataStatus",
-      t("alert_channel_import_error"),
-      "error",
-    );
-    await showAlert(
-      t("alert_error_title"),
-      t("alert_channel_import_error") + ": " + err,
-    );
+  if (isAndroid() && exportChBtn.parentNode) {
+    const shareChBtn = document.createElement("button");
+    shareChBtn.type = "button";
+    shareChBtn.id = "shareChannelDataBtn";
+    shareChBtn.className = "btn btn-green";
+    shareChBtn.innerHTML = `${iconHtml("external-link", 15)} <span id="shareChannelDataBtnLabel" data-i18n="mobile_share_btn">${t("mobile_share_btn")}</span>`;
+    shareChBtn.onclick = async () => {
+      try {
+        setExportImportStatus("channelDataStatus", t("status_exporting"), "loading");
+        const csvString = await buildChannelExportCsv();
+        await shareTextFile(channelFileName(), "text/csv", csvString);
+        setExportImportStatus("channelDataStatus", t("alert_export_success"), "success");
+      } catch (err) {
+        setExportImportStatus("channelDataStatus", t("alert_channel_export_error"), "error");
+        await showAlert(t("alert_error_title"), t("alert_channel_export_error") + ": " + err);
+      }
+    };
+    const statusEl = document.getElementById("channelDataStatus");
+    if (statusEl && statusEl.parentNode === exportChBtn.parentNode) {
+      exportChBtn.parentNode.insertBefore(shareChBtn, statusEl);
+    } else {
+      exportChBtn.parentNode.appendChild(shareChBtn);
+    }
   }
-  e.target.value = "";
-};
+
+  const importChLabel = document.getElementById("importChannelDataLabel");
+  if (isAndroid() && importChLabel) {
+    importChLabel.addEventListener("click", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await readImportedText({
+          safRead: safReadTextFile,
+          mimeTypes: ["text/csv", "text/comma-separated-values", "application/json", "text/plain", "*/*"],
+        });
+        if (res.cancelled) return;
+        setExportImportStatus("channelDataStatus", t("status_importing"), "loading");
+        await applyImportedChannelText(res.content, res.name);
+      } catch (err) {
+        setExportImportStatus("channelDataStatus", t("alert_channel_import_error"), "error");
+        await showAlert(t("alert_error_title"), t("alert_channel_import_error") + ": " + err);
+      }
+    });
+  }
+
+  document.getElementById("importChannelDataInput").onchange = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      setExportImportStatus(
+        "channelDataStatus",
+        t("status_importing"),
+        "loading",
+      );
+      const text = await file.text();
+      await applyImportedChannelText(text, file.name);
+    } catch (err) {
+      setExportImportStatus(
+        "channelDataStatus",
+        t("alert_channel_import_error"),
+        "error",
+      );
+      await showAlert(
+        t("alert_error_title"),
+        t("alert_channel_import_error") + ": " + err,
+      );
+    }
+    e.target.value = "";
+  };
 }
 
 // ============================================================================
@@ -570,6 +712,9 @@ export function initSettings() {
       if (!confirmed) return;
 
       maintainDatabaseBtn.disabled = true;
+      if (isAndroid()) {
+        setSyncWakeLock(true).catch(() => {});
+      }
       try {
         setExportImportStatus(
           "dbMaintenanceStatus",
@@ -595,9 +740,19 @@ export function initSettings() {
         await showAlert(t("alert_error_title"), String(err));
       } finally {
         maintainDatabaseBtn.disabled = false;
+        if (isAndroid()) {
+          setSyncWakeLock(false).catch(() => {});
+        }
       }
     };
   }
+
+  addLanguageChangeListener(() => {
+    const shareChLbl = document.getElementById("shareChannelDataBtnLabel");
+    if (shareChLbl) shareChLbl.textContent = t("mobile_share_btn");
+    const shareSetLbl = document.getElementById("shareSettingsBtnLabel");
+    if (shareSetLbl) shareSetLbl.textContent = t("mobile_share_btn");
+  });
 
   document.getElementById("settingsBtn").onclick = () => {
     switchSettingsTab("sources");

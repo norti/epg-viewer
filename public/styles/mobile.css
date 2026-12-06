@@ -2013,6 +2013,7 @@ body.platform-android .settings-content-area {
   min-height: 0;
   padding: 12px 12px 24px;
   overflow-y: auto;
+  overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   box-sizing: border-box;
 }
@@ -2180,4 +2181,506 @@ body.platform-android #modalGoogleCalendarSection .google-calendar-target-name {
   flex: 1 1 100%;
   justify-content: flex-start;
   font-size: 12px;
+}
+
+/* ==========================================================================
+   M7: Remaining Settings Tabs & Admin Sub-Modals
+   ========================================================================== */
+
+/* Sources Tab */
+body.platform-android .sources-header-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+body.platform-android .sources-header-actions {
+  display: flex;
+  width: 100%;
+  gap: 8px;
+}
+
+body.platform-android #sortSourcesAzBtn {
+  min-height: 40px;
+}
+
+body.platform-android #updateAllSourcesBtn {
+  flex: 1 1 auto;
+  min-height: 40px;
+  justify-content: center;
+}
+
+body.platform-android .source-input-box {
+  padding: 10px;
+  border-radius: 10px;
+}
+
+body.platform-android .source-input-row,
+body.platform-android .source-options-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body.platform-android #sourceNameInput,
+body.platform-android #sourceUrlInput,
+body.platform-android #sourceCountrySelect {
+  flex: 1 1 100%;
+  min-width: 0;
+  width: 100%;
+  height: 40px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+body.platform-android .source-field-group {
+  flex: 1 1 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+body.platform-android #sourceOffsetInput {
+  height: 38px;
+  font-size: 14px;
+}
+
+body.platform-android .source-form-actions {
+  width: 100%;
+  margin-left: 0;
+  justify-content: flex-end;
+}
+
+body.platform-android #saveSourceBtn {
+  flex: 1 1 auto;
+  min-height: 40px;
+}
+
+body.platform-android #cancelEditSourceBtn {
+  min-width: 40px;
+  min-height: 40px;
+}
+
+body.platform-android .source-drag-handle {
+  display: none !important;
+}
+
+body.platform-android #sourcesList {
+  overflow: visible;
+  flex: 0 0 auto;
+}
+
+body.platform-android .source-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+}
+
+body.platform-android .source-row-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+body.platform-android .source-header-actions {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+body.platform-android .source-reorder-btns .btn-order-arrow {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+}
+
+body.platform-android .source-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1 1 auto;
+  justify-content: flex-end;
+}
+
+body.platform-android .source-actions .btn {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+body.platform-android .source-url {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Channels Tab (Option A: Touch Arrow Ordering & Smooth Scroll) */
+body.platform-android .channels-source-row,
+body.platform-android .channels-presets-row,
+body.platform-android .channels-search-bar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+body.platform-android #channelOrderSourceSelect,
+body.platform-android #channelSortPresetSelect,
+body.platform-android #channelOrderSearchInput {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  height: 40px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+body.platform-android .channel-sort-actions {
+  margin-left: 0;
+  width: 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+body.platform-android .channel-sort-actions .btn {
+  flex: 1 1 auto;
+  min-height: 38px;
+  justify-content: center;
+  font-size: 12px;
+}
+
+body.platform-android .channels-presets-row .btn {
+  min-height: 38px;
+}
+
+body.platform-android .channel-filter-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+}
+
+body.platform-android .channel-filter-tabs .btn-filter-channel {
+  flex: 1 1 auto;
+  min-height: 36px;
+  justify-content: center;
+  font-size: 12px;
+}
+
+body.platform-android .channels-drag-hint {
+  display: none;
+}
+
+body.platform-android #channelOrderList {
+  overflow: visible;
+  flex: 0 0 auto;
+}
+
+body.platform-android .channel-order-item {
+  padding: 10px;
+  border-radius: 10px;
+  gap: 8px;
+}
+
+body.platform-android .channel-order-item .drag-handle {
+  display: none !important;
+}
+
+body.platform-android .channel-item-main {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+body.platform-android .channel-order-item .channel-order-name {
+  flex: 1 1 120px;
+  min-width: 0;
+  font-size: 14px;
+  word-break: break-word;
+}
+
+body.platform-android .channel-order-item .channel-tag {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.platform-android .channel-order-item .btn-channel-fav,
+body.platform-android .channel-order-item .btn-channel-hide,
+body.platform-android .channel-reorder-btns .btn-order-arrow {
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: 8px;
+  padding: 0;
+}
+
+body.platform-android .channel-reorder-btns {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+body.platform-android .channel-rename-row,
+body.platform-android .channel-logo-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+body.platform-android .channel-rename-row input,
+body.platform-android .channel-logo-row input {
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  font-size: 13.5px;
+  box-sizing: border-box;
+}
+
+body.platform-android .channel-edit-fields-actions .btn,
+body.platform-android .btn-channel-logo-search {
+  min-height: 38px;
+}
+
+/* Channel Logos Tab & Logo Sub-Modals */
+body.platform-android .logos-controls-row,
+body.platform-android .logos-control-actions,
+body.platform-android .logos-dedup-actions {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+body.platform-android #logoSourceSelect {
+  width: 100%;
+  height: 40px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+body.platform-android .logos-control-actions .btn,
+body.platform-android .logos-dedup-actions .btn {
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
+}
+
+body.platform-android .logo-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+body.platform-android .logo-stat-card {
+  padding: 8px 6px;
+}
+
+body.platform-android .logo-matches-preview-grid,
+body.platform-android .logo-search-results-grid {
+  grid-template-columns: repeat(auto-fill, minmax(105px, 1fr));
+  gap: 8px;
+}
+
+body.platform-android #missingLogosModal .missing-logos-modal-content,
+body.platform-android #logoSearchModal .logo-search-modal-content {
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  max-height: 100dvh !important;
+  border-radius: 0 !important;
+  border: none !important;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  box-sizing: border-box;
+}
+
+body.platform-android .logo-search-controls {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+body.platform-android #logoSearchInput,
+body.platform-android #logoSearchCountrySelect {
+  width: 100%;
+  height: 40px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+body.platform-android #logoSearchExecBtn {
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
+}
+
+body.platform-android #missingLogosClose,
+body.platform-android #logoSearchClose,
+body.platform-android #channelEditCloseBtn {
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 10px;
+  background-color: var(--bg-btn-secondary);
+  border: 1px solid var(--border-input-subtle);
+  color: var(--text-primary);
+}
+
+body.platform-android #channelEditModalOverlay .channel-edit-dialog {
+  width: calc(100vw - 20px) !important;
+  max-width: 480px !important;
+  max-height: 90dvh;
+  overflow-y: auto;
+  border-radius: 12px;
+  box-sizing: border-box;
+}
+
+body.platform-android #channelEditModalOverlay .channel-edit-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body.platform-android #channelEditModalOverlay .channel-edit-actions .btn {
+  min-height: 40px;
+}
+
+/* TMDB Tab */
+body.platform-android .tmdb-key-card,
+body.platform-android .tmdb-cache-section {
+  padding: 14px 12px;
+  border-radius: 10px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+body.platform-android #tmdbApiKeyInput {
+  min-width: 0;
+  height: 40px;
+  font-size: 14px;
+}
+
+body.platform-android #toggleTmdbKeyBtn {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+}
+
+body.platform-android .tmdb-key-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body.platform-android .tmdb-key-actions .btn {
+  flex: 1 1 130px;
+  min-height: 40px;
+  justify-content: center;
+}
+
+body.platform-android #clearTmdbCacheBtn {
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
+}
+
+/* Trakt Settings Tab */
+body.platform-android #tabPaneTrakt .trakt-settings-card {
+  padding: 14px 12px;
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+
+body.platform-android .trakt-cache-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+body.platform-android #traktClearCacheBtn {
+  width: 100%;
+  min-height: 40px;
+  justify-content: center;
+}
+
+body.platform-android .trakt-advanced-fields {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+body.platform-android .trakt-advanced-fields input {
+  width: 100%;
+  height: 40px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+body.platform-android #traktSaveCustomKeysBtn {
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
+}
+
+/* Database & Export/Import Tab */
+body.platform-android .export-section-card,
+body.platform-android .export-section-card--danger {
+  padding: 14px 12px;
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+
+body.platform-android #tabPaneExport .export-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body.platform-android #tabPaneExport .export-section-actions .btn,
+body.platform-android #tabPaneExport .export-section-actions .export-import-label {
+  flex: 1 1 140px;
+  min-height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-align: center;
+  box-sizing: border-box;
+  font-size: 12.5px;
+}
+
+body.platform-android .cache-stats-row {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body.platform-android #clearDbBtn {
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
+}
+
+/* About Tab & Update Dialog */
+body.platform-android .about-info-card,
+body.platform-android .about-changelog-card {
+  padding: 14px 12px;
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+
+body.platform-android .about-meta-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+body.platform-android .about-repo-link {
+  word-break: break-all;
+  text-align: left;
+}
+
+body.platform-android #checkUpdatesBtn {
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
 }

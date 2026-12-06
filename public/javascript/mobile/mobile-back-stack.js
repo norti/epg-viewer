@@ -36,8 +36,12 @@ export function createBackHandler({
       clickButton("logoSearchClose");
       return true;
     }
-    if (isOverlayActive("channelEditOverlay")) {
-      clickButton("channelEditClose");
+    if (isOverlayActive("missingLogosModal")) {
+      clickButton("missingLogosClose");
+      return true;
+    }
+    if (isOverlayActive("channelEditModalOverlay")) {
+      clickButton("channelEditCloseBtn");
       return true;
     }
     if (isOverlayActive("updateAvailableOverlay")) {

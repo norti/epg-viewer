@@ -7,6 +7,9 @@ function runTests() {
     const calls = [];
     const active = new Set([
       "customConfirmOverlay",
+      "logoSearchModal",
+      "missingLogosModal",
+      "channelEditModalOverlay",
       "mobileLightboxOverlay",
       "mobileChannelSheetOverlay",
       "modalOverlay",
@@ -29,6 +32,9 @@ function runTests() {
       clickButton: (id) => {
         calls.push(`click:${id}`);
         if (id === "customConfirmCancelBtn") active.delete("customConfirmOverlay");
+        if (id === "logoSearchClose") active.delete("logoSearchModal");
+        if (id === "missingLogosClose") active.delete("missingLogosModal");
+        if (id === "channelEditCloseBtn") active.delete("channelEditModalOverlay");
         if (id === "modalClose") active.delete("modalOverlay");
         if (id === "favoritesModalClose") active.delete("favoritesModalOverlay");
         if (id === "settingsClose") active.delete("settingsOverlay");
@@ -80,9 +86,15 @@ function runTests() {
     assert.strictEqual(handle(), true);
     assert.strictEqual(handle(), true);
     assert.strictEqual(handle(), true);
+    assert.strictEqual(handle(), true);
+    assert.strictEqual(handle(), true);
+    assert.strictEqual(handle(), true);
 
     assert.deepStrictEqual(calls, [
       "click:customConfirmCancelBtn",
+      "click:logoSearchClose",
+      "click:missingLogosClose",
+      "click:channelEditCloseBtn",
       "lightbox",
       "fixOverlay",
       "channelSheet",
