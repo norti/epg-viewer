@@ -1,95 +1,128 @@
 {
-  "latestVersion": "1.2.1",
-  "releases": [
-    {
-      "version": "1.2.1",
-      "pubDate": "2026-12-04T19:50:58Z",
-      "installerFile": "epg-viewer_1.2.1_x64-setup.exe",
-      "sizeBytes": 6372466,
-      "sha256": "233ace59708492179a48fa9de71c94776d4069d2f582b65c8933d39b38f49610",
-      "changelog": {
-        "hu": [
-          "TMDB keresési fallback írásjeleket tartalmazó címekhez: ha a szó szerinti keresés nem ad találatot (pl. kettőspont, kötőjel vagy pont eltérése miatt), az automatikus lekérés és a TMDB Fix kereső is újrapróbálja a keresést normalizált címmel",
-          "Nyelvhez igazított TMDB poszterválasztás: a címváltozat-nyelvválasztó használatakor a rendszer a kiválasztott nyelvhez tartozó legjobb TMDB posztert és háttérképet tölti be a más nyelvből örökölt poszter helyett",
-          "Kattintható műsorcím a részletező modálban: a program eredeti EPG címére kattintva (vagy Enter/Szóköz gombbal) bármikor visszaállítható a forrás alapértelmezett nyelvű leírása és posztere",
-          "Automatikus TMDB gyorsítótár-tisztítás (v15–v16 migrációk): a korábbi örökölt poszterű és írásjel miatt sikertelen automatikus TMDB cache-sorok megújítása a kézi javítások megőrzésével",
-          "Tauri v2.13.0 függőségfrissítés, valamint Adatvédelmi irányelvek és Felhasználási feltételek dokumentumok hozzáadása"
-        ],
-        "en": [
-          "Punctuation-normalized TMDB search fallback: when a literal query returns no hits (e.g. colon, dash, or dot mismatches), both automatic lookups and the TMDB Fix search retry with punctuation normalized to spaces",
-          "Language-aware TMDB poster selection: switching title languages in the programme modal now fetches the highest-voted localized poster and backdrop for the target language instead of reusing another language's poster",
-          "Clickable programme title in the detail modal: click the original EPG title (or press Enter/Space) to restore the source's default language overview and poster at any time",
-          "Automatic TMDB cache cleanup (v15–v16 migrations): refreshes previously derived cross-language poster entries and punctuation-affected automatic negative cache entries while preserving all manual fixes",
-          "Updated Tauri runtime dependencies to v2.13.0 and added Privacy Policy and Terms of Service documents"
-        ]
-      }
-    },
-    {
-      "version": "1.2.0",
-      "pubDate": "2026-11-27T10:47:49Z",
-      "installerFile": "epg-viewer_1.2.0_x64-setup.exe",
-      "sizeBytes": 6340530,
-      "sha256": "1a7cee51284304495120b1f21cf1a8f4739249969d2eed96b63b075750c34682",
-      "changelog": {
-        "hu": [
-          "Google OAuth 2.0 bejelentkezés (PKCE + helyi loopback) DPAPI titkosított tokenkezeléssel és új Google Fiók beállítások füllel",
-          "Google Drive szinkronizáció: beállítások, források, csatornaadatok, rendezési sablonok és kedvencek mentése/visszaállítása a rejtett appDataFolder mappába (előnézettel és ütközésvédett indításkori ellenőrzéssel)",
-          "Google Naptár integráció: célnaptár választó színes jelöléssel (csak írható saját naptárak), 1-kattintásos hozzáadás és eltávolítás a műsor részletező modálból dinamikus napi Google Naptár ikonnal",
-          "Inkrementális Google Naptár szinkronizáció (syncToken) a helyi adatbázissal és naptár jelvény a hozzáadott műsorokon az EPG műsorújságban",
-          "Régi naptárbejegyzések tömeges törlése a Beállításokban (X napnál régebbi vagy összes, kizárólag az EPG Viewer által létrehozott esemény törlése helyben és a Google Naptárból is)"
-        ],
-        "en": [
-          "Google OAuth 2.0 sign-in (PKCE + local loopback) with DPAPI-encrypted token storage and a new Google Account tab in Settings",
-          "Google Drive synchronization: back up and restore settings, sources, channel data, sort presets, and favorites in the hidden appDataFolder (with restore preview and conflict-safe startup check)",
-          "Google Calendar integration: target calendar selector with calendar color indicators (writable calendars only), one-click add and remove in the programme detail modal with a dynamic daily Google Calendar icon",
-          "Incremental Google Calendar sync (syncToken) with local database tracking and a calendar badge on added programmes in the EPG grid",
-          "Bulk cleanup of old calendar events in Settings (delete events older than X days or all events created exclusively by EPG Viewer, both locally and in Google Calendar)"
-        ]
-      }
-    },
-    {
-      "version": "1.1.0",
-      "pubDate": "2026-11-26T09:50:51Z",
-      "installerFile": "epg-viewer_1.1.0_x64-setup.exe",
-      "sizeBytes": 6050191,
-      "sha256": "5e8339f3cf70d99b4801bf9dd8f14a4a8b1b62d1fcfe5d80f2ff5677cc4c1584",
-      "changelog": {
-        "hu": [
-          "Önálló Kedvenc műsorok modal ablak (kikerült a Beállításokból), összes EPG forrás lekérdezésével, forrásszűrővel, múltbeli adások kapcsolóval, ugrás gombbal és TMDB információs ablakkal a program nevére klikkelve",
-          "Új Trakt 'Watchlist az EPG-n' nézet az összes EPG forrásban szereplő Watchlist műsorhoz (alapértelmezett A-Z rendezés, forrás/csatorna/dátum/nap/idő badge-ek, ugrás, kedvenc csillag, azonnali Watchlist törlés és TMDB információs ablakkal a program nevére klikkelve)",
-          "Max. 3 szintű rendezés (Dátum, A-Z, Csatorna, Forrás) és az 1. szint szerint összecsukható/kibontható szakaszok Mind becsukása / Mind kinyitása gombbal",
-          "Konzisztens EPG / Trakt módváltó gomb a fejléc jobb oldalán azonos mérettel, valamint egységes élő keresőmezők belső X gombbal és ESC törléssel az egész alkalmazásban",
-          "Finomított modal-kezelés (a Beállítások és a Csatorna szerkesztése modal nem záródik be ESC-re vagy mellékattintásra) és egységesített kedvenc csillag / dátum badge stílusok"
-        ],
-        "en": [
-          "Standalone Favorite Programmes modal (moved out of Settings), querying all EPG sources with source filter, past airings toggle, jump-to-EPG button, and TMDB modal support",
-          "New Trakt 'Watchlist on EPG' view, listing all Watchlist programmes across local EPG sources (default A-Z sort, source/channel/date/day/time badges, jump to EPG, favorite toggle, instant Watchlist removal, and TMDB modal)",
-          "Up to 3 level sorting (Date, A-Z, Channel, Source) with collapsible sections by primary sort level and a Collapse all / Expand all toggle button",
-          "Consistent EPG / Trakt mode toggle button on the right side of the header with matching dimensions, plus unified live search inputs with inline X clear button and ESC clearing across the app",
-          "Refined modal behavior (Settings and Edit Channel modals no longer close on ESC or backdrop click) and unified favorite star / date badge styling"
-        ]
-      }
-    },
-    {
-      "version": "1.0.0",
-      "pubDate": "2026-11-25T20:02:40Z",
-      "installerFile": "epg-viewer_1.0.0_x64-setup.exe",
-      "sizeBytes": 6012762,
-      "sha256": "f0d46a25272dcc1034aacf645801b4173f028a4d60d87d2db3f1baff69420c3d",
-      "changelog": {
-        "hu": [
-          "Első stabil kiadás: XML/GZ EPG műsorújság megjelenítő függőleges és vízszintes nézettel",
-          "TMDB és Trakt.tv integráció (poszterek, leírások, Watchlist, naptár, megtekintési előzmények)",
-          "Automatikus csatornalogó-keresés és duplikátum-kezelés helyi SQLite gyorsítótárral",
-          "Magyar és angol nyelvű felület, beállítások és csatornaadatok exportálása/importálása"
-        ],
-        "en": [
-          "Initial stable release: XML/GZ EPG TV guide viewer with vertical and horizontal layouts",
-          "TMDB and Trakt.tv integration (posters, descriptions, Watchlist, calendar, watch history)",
-          "Automatic channel logo matching and deduplication with local SQLite image cache",
-          "Hungarian and English UI with settings and channel data export/import"
-        ]
-      }
-    }
-  ]
+    "latestVersion":  "1.3.0",
+    "releases":  [
+                     {
+                         "version":  "1.3.0",
+                         "pubDate":  "2026-12-06T19:18:42Z",
+                         "installerFile":  "epg-viewer_1.3.0_x64-setup.exe",
+                         "sizeBytes":  5108546,
+                         "sha256":  "89ee308c80d357102c78e6b91bc46e6a3f5de8420bf17f1fd3efa271103382dc",
+                         "changelog":  {
+                                           "hu":  [
+                                                      "Android alkalmazás (első kiadás — arm64-v8a és Universal APK): telefonra optimalizált felület rögzített alsó navigációs sávval, 1-oszlopos csatorna-idővonallal, animált csatornalapozással, teljes képernyős csatornaválasztóval, valamint kompakt mobil Kedvencek, Trakt, TMDB részletek és Beállítások nézetekkel",
+                                                      "Natív Android integráció (epg-android-bridge): hardveres Android Keystore AES-256-GCM titkosítás, Google OAuth 2.0 bejelentkezés Chrome Custom Tabs-szal (PKCE), Google Drive biztonsági mentés és Google Naptár emlékeztetők, Android SAF fájl-export/import és megosztás, ébrentartás (WakeLock) szinkronizálás közben, valamint beépített SHA-256 ellenőrzött APK frissítő (architektúra-alapú arm64-v8a / Universal választással)",
+                                                      "Nagy méretű EPG XML/GZ források kezelésének és a csatornalogó-gyorsítótárazásnak a javítása és optimalizálása (Windows és Android): beállítások/mentés visszaállításakor automatikus logó-cache ellenőrzés és hiányzó logók újratöltése, így a megadott URL-ű csatornalogók nem tűnnek el",
+                                                      "Beállítások → Csatorna logók átrendezése (Windows és Android): a Hiányzó logók automatikus keresése gomb kiemelt elhelyezése, áttekinthetőbb alsó műveleti gombok, valamint a Logo URL-ek törlése gomb áthelyezése a számlálók alá",
+                                                      "Frissített alkalmazás- és adaptív Android ikonok, Windows és Android platformra kibővített Adatvédelmi irányelvek és Felhasználási feltételek, valamint általános stabilitási és teljesítmény-optimalizálások"
+                                                  ],
+                                           "en":  [
+                                                      "Android application (initial release — arm64-v8a and Universal APK): mobile-first interface with a persistent bottom navigation bar, single-channel EPG timeline with animated swipe channel switching, full-screen channel selector, and compact mobile Favorites, Trakt, TMDB detail modal, and Settings views",
+                                                      "Native Android integration (epg-android-bridge): hardware-backed Android Keystore AES-256-GCM secret storage, Google OAuth 2.0 sign-in via Chrome Custom Tabs (PKCE), full Google Drive backup and Google Calendar reminders parity, Android Storage Access Framework (SAF) export/import and Share Sheet, sync WakeLock, and built-in SHA-256 verified APK updater with automatic arm64-v8a / Universal selection",
+                                                      "Large EPG XML/GZ source handling and channel logo caching fixes and optimizations (Windows and Android): restoring settings or cloud backups now verifies cached channel logos and automatically re-downloads missing logos so configured channel icons stay visible",
+                                                      "Settings → Channel Logos layout improvements (Windows and Android): refined action button placement for Auto-search missing logos and logo tools, and moved the Clear logo URLs button underneath the logo counters",
+                                                      "Updated app and adaptive Android launcher icons, expanded Privacy Policy and Terms of Service for Windows and Android, plus general stability and performance optimizations"
+                                                  ]
+                                       },
+                         "android":  {
+                                         "apkFile":  "epg-viewer-1.3.0-universal-release.apk",
+                                         "sizeBytes":  56935450,
+                                         "sha256":  "d8712d44af46c254b3222089175114266944bcef146c9ad860b528a5093b507c",
+                                         "arm64":  {
+                                                       "apkFile":  "epg-viewer-1.3.0-arm64-release.apk",
+                                                       "sizeBytes":  15931801,
+                                                       "sha256":  "6daafbd09528fa5976dfcf1d5368cb8e0712e01360d43c36f7711e71a7467646"
+                                                   }
+                                     }
+                     },
+                     {
+                         "version":  "1.2.1",
+                         "pubDate":  "2026-12-04T19:50:58Z",
+                         "installerFile":  "epg-viewer_1.2.1_x64-setup.exe",
+                         "sizeBytes":  6372466,
+                         "sha256":  "233ace59708492179a48fa9de71c94776d4069d2f582b65c8933d39b38f49610",
+                         "changelog":  {
+                                           "hu":  [
+                                                      "TMDB keresési fallback írásjeleket tartalmazó címekhez: ha a szó szerinti keresés nem ad találatot (pl. kettőspont, kötőjel vagy pont eltérése miatt), az automatikus lekérés és a TMDB Fix kereső is újrapróbálja a keresést normalizált címmel",
+                                                      "Nyelvhez igazított TMDB poszterválasztás: a címváltozat-nyelvválasztó használatakor a rendszer a kiválasztott nyelvhez tartozó legjobb TMDB posztert és háttérképet tölti be a más nyelvből örökölt poszter helyett",
+                                                      "Kattintható műsorcím a részletező modálban: a program eredeti EPG címére kattintva (vagy Enter/Szóköz gombbal) bármikor visszaállítható a forrás alapértelmezett nyelvű leírása és posztere",
+                                                      "Automatikus TMDB gyorsítótár-tisztítás (v15–v16 migrációk): a korábbi örökölt poszterű és írásjel miatt sikertelen automatikus TMDB cache-sorok megújítása a kézi javítások megőrzésével",
+                                                      "Tauri v2.13.0 függőségfrissítés, valamint Adatvédelmi irányelvek és Felhasználási feltételek dokumentumok hozzáadása"
+                                                  ],
+                                           "en":  [
+                                                      "Punctuation-normalized TMDB search fallback: when a literal query returns no hits (e.g. colon, dash, or dot mismatches), both automatic lookups and the TMDB Fix search retry with punctuation normalized to spaces",
+                                                      "Language-aware TMDB poster selection: switching title languages in the programme modal now fetches the highest-voted localized poster and backdrop for the target language instead of reusing another language\u0027s poster",
+                                                      "Clickable programme title in the detail modal: click the original EPG title (or press Enter/Space) to restore the source\u0027s default language overview and poster at any time",
+                                                      "Automatic TMDB cache cleanup (v15–v16 migrations): refreshes previously derived cross-language poster entries and punctuation-affected automatic negative cache entries while preserving all manual fixes",
+                                                      "Updated Tauri runtime dependencies to v2.13.0 and added Privacy Policy and Terms of Service documents"
+                                                  ]
+                                       }
+                     },
+                     {
+                         "version":  "1.2.0",
+                         "pubDate":  "2026-11-27T10:47:49Z",
+                         "installerFile":  "epg-viewer_1.2.0_x64-setup.exe",
+                         "sizeBytes":  6340530,
+                         "sha256":  "1a7cee51284304495120b1f21cf1a8f4739249969d2eed96b63b075750c34682",
+                         "changelog":  {
+                                           "hu":  [
+                                                      "Google OAuth 2.0 bejelentkezés (PKCE + helyi loopback) DPAPI titkosított tokenkezeléssel és új Google Fiók beállítások füllel",
+                                                      "Google Drive szinkronizáció: beállítások, források, csatornaadatok, rendezési sablonok és kedvencek mentése/visszaállítása a rejtett appDataFolder mappába (előnézettel és ütközésvédett indításkori ellenőrzéssel)",
+                                                      "Google Naptár integráció: célnaptár választó színes jelöléssel (csak írható saját naptárak), 1-kattintásos hozzáadás és eltávolítás a műsor részletező modálból dinamikus napi Google Naptár ikonnal",
+                                                      "Inkrementális Google Naptár szinkronizáció (syncToken) a helyi adatbázissal és naptár jelvény a hozzáadott műsorokon az EPG műsorújságban",
+                                                      "Régi naptárbejegyzések tömeges törlése a Beállításokban (X napnál régebbi vagy összes, kizárólag az EPG Viewer által létrehozott esemény törlése helyben és a Google Naptárból is)"
+                                                  ],
+                                           "en":  [
+                                                      "Google OAuth 2.0 sign-in (PKCE + local loopback) with DPAPI-encrypted token storage and a new Google Account tab in Settings",
+                                                      "Google Drive synchronization: back up and restore settings, sources, channel data, sort presets, and favorites in the hidden appDataFolder (with restore preview and conflict-safe startup check)",
+                                                      "Google Calendar integration: target calendar selector with calendar color indicators (writable calendars only), one-click add and remove in the programme detail modal with a dynamic daily Google Calendar icon",
+                                                      "Incremental Google Calendar sync (syncToken) with local database tracking and a calendar badge on added programmes in the EPG grid",
+                                                      "Bulk cleanup of old calendar events in Settings (delete events older than X days or all events created exclusively by EPG Viewer, both locally and in Google Calendar)"
+                                                  ]
+                                       }
+                     },
+                     {
+                         "version":  "1.1.0",
+                         "pubDate":  "2026-11-26T09:50:51Z",
+                         "installerFile":  "epg-viewer_1.1.0_x64-setup.exe",
+                         "sizeBytes":  6050191,
+                         "sha256":  "5e8339f3cf70d99b4801bf9dd8f14a4a8b1b62d1fcfe5d80f2ff5677cc4c1584",
+                         "changelog":  {
+                                           "hu":  [
+                                                      "Önálló Kedvenc műsorok modal ablak (kikerült a Beállításokból), összes EPG forrás lekérdezésével, forrásszűrővel, múltbeli adások kapcsolóval, ugrás gombbal és TMDB információs ablakkal a program nevére klikkelve",
+                                                      "Új Trakt \u0027Watchlist az EPG-n\u0027 nézet az összes EPG forrásban szereplő Watchlist műsorhoz (alapértelmezett A-Z rendezés, forrás/csatorna/dátum/nap/idő badge-ek, ugrás, kedvenc csillag, azonnali Watchlist törlés és TMDB információs ablakkal a program nevére klikkelve)",
+                                                      "Max. 3 szintű rendezés (Dátum, A-Z, Csatorna, Forrás) és az 1. szint szerint összecsukható/kibontható szakaszok Mind becsukása / Mind kinyitása gombbal",
+                                                      "Konzisztens EPG / Trakt módváltó gomb a fejléc jobb oldalán azonos mérettel, valamint egységes élő keresőmezők belső X gombbal és ESC törléssel az egész alkalmazásban",
+                                                      "Finomított modal-kezelés (a Beállítások és a Csatorna szerkesztése modal nem záródik be ESC-re vagy mellékattintásra) és egységesített kedvenc csillag / dátum badge stílusok"
+                                                  ],
+                                           "en":  [
+                                                      "Standalone Favorite Programmes modal (moved out of Settings), querying all EPG sources with source filter, past airings toggle, jump-to-EPG button, and TMDB modal support",
+                                                      "New Trakt \u0027Watchlist on EPG\u0027 view, listing all Watchlist programmes across local EPG sources (default A-Z sort, source/channel/date/day/time badges, jump to EPG, favorite toggle, instant Watchlist removal, and TMDB modal)",
+                                                      "Up to 3 level sorting (Date, A-Z, Channel, Source) with collapsible sections by primary sort level and a Collapse all / Expand all toggle button",
+                                                      "Consistent EPG / Trakt mode toggle button on the right side of the header with matching dimensions, plus unified live search inputs with inline X clear button and ESC clearing across the app",
+                                                      "Refined modal behavior (Settings and Edit Channel modals no longer close on ESC or backdrop click) and unified favorite star / date badge styling"
+                                                  ]
+                                       }
+                     },
+                     {
+                         "version":  "1.0.0",
+                         "pubDate":  "2026-11-25T20:02:40Z",
+                         "installerFile":  "epg-viewer_1.0.0_x64-setup.exe",
+                         "sizeBytes":  6012762,
+                         "sha256":  "f0d46a25272dcc1034aacf645801b4173f028a4d60d87d2db3f1baff69420c3d",
+                         "changelog":  {
+                                           "hu":  [
+                                                      "Első stabil kiadás: XML/GZ EPG műsorújság megjelenítő függőleges és vízszintes nézettel",
+                                                      "TMDB és Trakt.tv integráció (poszterek, leírások, Watchlist, naptár, megtekintési előzmények)",
+                                                      "Automatikus csatornalogó-keresés és duplikátum-kezelés helyi SQLite gyorsítótárral",
+                                                      "Magyar és angol nyelvű felület, beállítások és csatornaadatok exportálása/importálása"
+                                                  ],
+                                           "en":  [
+                                                      "Initial stable release: XML/GZ EPG TV guide viewer with vertical and horizontal layouts",
+                                                      "TMDB and Trakt.tv integration (posters, descriptions, Watchlist, calendar, watch history)",
+                                                      "Automatic channel logo matching and deduplication with local SQLite image cache",
+                                                      "Hungarian and English UI with settings and channel data export/import"
+                                                  ]
+                                       }
+                     }
+                 ]
 }

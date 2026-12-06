@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.3.0 (2026-12-06)
+
+### Magyar
+- Android alkalmazás (első kiadás — arm64-v8a és Universal APK): telefonra optimalizált felület rögzített alsó navigációs sávval, 1-oszlopos csatorna-idővonallal, animált csatornalapozással, teljes képernyős csatornaválasztóval, valamint kompakt mobil Kedvencek, Trakt, TMDB részletek és Beállítások nézetekkel
+- Natív Android integráció (epg-android-bridge): hardveres Android Keystore AES-256-GCM titkosítás, Google OAuth 2.0 bejelentkezés Chrome Custom Tabs-szal (PKCE), Google Drive biztonsági mentés és Google Naptár emlékeztetők, Android SAF fájl-export/import és megosztás, ébrentartás (WakeLock) szinkronizálás közben, valamint beépített SHA-256 ellenőrzött APK frissítő (architektúra-alapú arm64-v8a / Universal választással)
+- Nagy méretű EPG XML/GZ források kezelésének és a csatornalogó-gyorsítótárazásnak a javítása és optimalizálása (Windows és Android): beállítások/mentés visszaállításakor automatikus logó-cache ellenőrzés és hiányzó logók újratöltése, így a megadott URL-ű csatornalogók nem tűnnek el
+- Beállítások → Csatorna logók átrendezése (Windows és Android): a Hiányzó logók automatikus keresése gomb kiemelt elhelyezése, áttekinthetőbb alsó műveleti gombok, valamint a Logo URL-ek törlése gomb áthelyezése a számlálók alá
+- Frissített alkalmazás- és adaptív Android ikonok, Windows és Android platformra kibővített Adatvédelmi irányelvek és Felhasználási feltételek, valamint általános stabilitási és teljesítmény-optimalizálások
+
+### English
+- Android application (initial release — arm64-v8a and Universal APK): mobile-first interface with a persistent bottom navigation bar, single-channel EPG timeline with animated swipe channel switching, full-screen channel selector, and compact mobile Favorites, Trakt, TMDB detail modal, and Settings views
+- Native Android integration (epg-android-bridge): hardware-backed Android Keystore AES-256-GCM secret storage, Google OAuth 2.0 sign-in via Chrome Custom Tabs (PKCE), full Google Drive backup and Google Calendar reminders parity, Android Storage Access Framework (SAF) export/import and Share Sheet, sync WakeLock, and built-in SHA-256 verified APK updater with automatic arm64-v8a / Universal selection
+- Large EPG XML/GZ source handling and channel logo caching fixes and optimizations (Windows and Android): restoring settings or cloud backups now verifies cached channel logos and automatically re-downloads missing logos so configured channel icons stay visible
+- Settings → Channel Logos layout improvements (Windows and Android): refined action button placement for Auto-search missing logos and logo tools, and moved the Clear logo URLs button underneath the logo counters
+- Updated app and adaptive Android launcher icons, expanded Privacy Policy and Terms of Service for Windows and Android, plus general stability and performance optimizations
+
 ## v1.2.1 (2026-12-04)
 
 ### Magyar
