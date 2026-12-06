@@ -488,5 +488,21 @@
   "google_calendar_error": "Naptár esemény létrehozás sikertelen: {error}",
   "google_calendar_not_found": "A kiválasztott naptár nem elérhető. Ellenőrizze a beállításokat.",
   "google_calendar_no_permission": "Nincs engedély a Google Naptár használatához. Jelentkezzen ki, majd be újra.",
-  "google_session_expired": "A Google munkamenet lejárt. Kérjük, jelentkezzen be újra."
+  "google_session_expired": "A Google munkamenet lejárt. Kérjük, jelentkezzen be újra.",
+  "mobile_nav_epg": "EPG",
+  "mobile_nav_favorites": "Kedvencek",
+  "mobile_nav_trakt": "Trakt",
+  "mobile_nav_settings": "Beállítások",
+  "mobile_tap_to_switch_channel": "Koppints a csatornaváltáshoz",
+  "mobile_channel_sheet_title": "Csatornaválasztás",
+  "mobile_channel_search_placeholder": "Csatorna vagy aktuális műsor keresése...",
+  "mobile_no_now_playing": "Nincs aktuális műsoradat",
+  "mobile_back_press_again_exit": "Nyomd meg még egyszer a kilépéshez",
+  "mobile_multiday_title": "Többnapos műsor",
+  "mobile_search_results_count": "{count} találat",
+  "mobile_search_no_results": "Nincs találat a keresésre.",
+  "mobile_jump_to_channel": "Ugrás a csatornára",
+  "mobile_no_programmes_day": "Nincs elérhető műsoradat ezen a napon.",
+  "mobile_prev_channel": "Előző csatorna",
+  "mobile_next_channel": "Következő csatorna"
 }

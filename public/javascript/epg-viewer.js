@@ -1,4 +1,5 @@
 import { state, invoke, setFavoritesList } from "./application/state.js";
+import { initPlatform, isAndroid, moveTaskToBack } from "./application/platform.js";
 import {
   t,
   setLanguage,
@@ -34,8 +35,19 @@ import { initTmdb } from "./tmdb/tmdb.js";
 import { initModal } from "./application/modal.js";
 import { initSettings } from "./application/settings.js";
 import { scheduleStartupUpdateCheck } from "./application/updater.js";
-import { initTraktUI } from "./trakt/trakt-ui.js";
+import { initTraktUI, isTraktMode, exitTraktMode } from "./trakt/trakt-ui.js";
 import { initGoogleUI } from "./google/google-ui.js";
+import { closeFixOverlay } from "./tmdb/tmdb.js";
+import {
+  initMobileShell,
+  refreshMobileShellLabels,
+  syncMobileNavState,
+  syncMobileSourceDropdown,
+  hasMobileSearchActive,
+  clearAndCloseMobileSearch,
+} from "./mobile/mobile-shell.js";
+import { closeMobileChannelSheet } from "./mobile/mobile-channel-sheet.js";
+import { initMobileBackStack } from "./mobile/mobile-back-stack.js";
 
 function initHeaderScroll() {
   const scrollArea = document.getElementById("headerScrollArea");
@@ -90,6 +102,8 @@ function initHeaderScroll() {
 }
 
 async function init() {
+  await initPlatform();
+
   registerTraktIcons();
   Countries.populateSelect("sourceCountrySelect", {
     format: "source",
@@ -97,7 +111,23 @@ async function init() {
   });
   Icons.replace();
 
-  initHeaderScroll();
+  if (isAndroid()) {
+    initMobileShell();
+    initMobileBackStack({
+      t,
+      closeFixOverlay,
+      closeChannelSheet: closeMobileChannelSheet,
+      hasActiveSearch: hasMobileSearchActive,
+      clearSearch: clearAndCloseMobileSearch,
+      isTraktMode,
+      exitTraktMode,
+      state,
+      renderEPG,
+      moveTaskToBack,
+    });
+  } else {
+    initHeaderScroll();
+  }
   initSources();
   initChannels();
   initEpg();
@@ -144,7 +174,9 @@ async function init() {
   if (state.settings.view_minute_height) {
     state.currentMinuteHeight = parseFloat(state.settings.view_minute_height);
   }
-  if (
+  if (isAndroid()) {
+    state.currentLayout = "vertical";
+  } else if (
     state.settings.view_layout === "horizontal" ||
     state.settings.view_layout === "vertical"
   ) {
@@ -156,6 +188,10 @@ async function init() {
   const viewSelect = document.getElementById("viewSelect");
   if (viewSelect) {
     viewSelect.value = String(state.currentStepMin);
+  }
+  if (isAndroid()) {
+    refreshMobileShellLabels();
+    syncMobileNavState();
   }
 
   const prevDayBtn = document.getElementById("prevDayBtn");
@@ -187,6 +223,9 @@ async function init() {
       state.currentSourceId = "__ALL_FAVORITES__";
     }
     document.getElementById("sourceSelect").value = state.currentSourceId;
+    if (isAndroid()) {
+      syncMobileSourceDropdown();
+    }
     updateAllFavBtnState();
     await fetchEPG();
   } else {

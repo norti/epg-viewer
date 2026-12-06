@@ -1,0 +1,893 @@
+/* ==========================================================================
+   EPG Viewer Android — 1-Column Touch Layout (Scoped to body.platform-android)
+   Desktop Windows UI remains 100% untouched.
+   ========================================================================== */
+
+html.platform-android,
+body.platform-android {
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-app);
+  -webkit-tap-highlight-color: transparent;
+}
+
+body.platform-android {
+  display: flex;
+  flex-direction: column;
+}
+
+body.platform-android ::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+/* Hide desktop header & multi-column viewport on Android */
+body.platform-android > header,
+body.platform-android > #epgViewport {
+  display: none !important;
+}
+
+body.platform-android.trakt-mode #mobileTopBar .epg-only,
+body.platform-android.trakt-mode #mobileEpgStage {
+  display: none !important;
+}
+
+/* ==========================================================================
+   Sticky Top Bar (Safe-area aware)
+   ========================================================================== */
+body.platform-android .mobile-top-bar {
+  flex: 0 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  background-color: var(--bg-header);
+  border-bottom: 1px solid var(--border-divider);
+  box-shadow: var(--shadow-header);
+  padding: calc(env(safe-area-inset-top, 0px) + 6px) 10px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 90;
+}
+
+body.platform-android .mobile-top-row,
+body.platform-android .mobile-date-row,
+body.platform-android .mobile-channel-bar,
+body.platform-android .mobile-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+body.platform-android .mobile-top-bar .btn {
+  min-height: 40px;
+  box-shadow: none;
+  border: 1px solid var(--border-input-subtle);
+  background-color: var(--bg-btn-secondary);
+  color: var(--text-primary);
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+body.platform-android .mobile-top-bar .mobile-icon-btn {
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+  padding: 0;
+}
+
+body.platform-android .mobile-top-bar .mobile-icon-btn.active {
+  background-color: var(--accent-yellow-bg);
+  border-color: var(--accent-yellow);
+  color: var(--accent-yellow);
+}
+
+body.platform-android .mobile-top-bar .mobile-icon-btn:disabled {
+  opacity: 0.35;
+}
+
+body.platform-android .mobile-source-select,
+body.platform-android .mobile-date-select,
+body.platform-android .mobile-view-select {
+  height: 40px;
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-input);
+  border-radius: 8px;
+  padding: 0 8px;
+  font-size: 13px;
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+body.platform-android .mobile-source-select,
+body.platform-android .mobile-date-select {
+  flex: 1 1 auto;
+}
+
+body.platform-android .mobile-view-select {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 72px;
+}
+
+body.platform-android .mobile-top-bar .mobile-now-btn {
+  background-color: var(--accent-red-bg);
+  border-color: var(--accent-red);
+  color: var(--text-primary);
+  padding: 0 11px;
+  letter-spacing: 0.3px;
+}
+
+body.platform-android .mobile-search-row .search-input-wrap {
+  width: 100%;
+  flex: 1 1 auto;
+  display: flex;
+  position: relative;
+}
+
+body.platform-android .mobile-search-row #mobileSearchInput {
+  width: 100%;
+  height: 40px;
+  box-sizing: border-box;
+  background-color: var(--bg-modal-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-input);
+  border-radius: 8px;
+  padding: 0 36px 0 12px;
+  font-size: 14px;
+}
+
+body.platform-android #mobileSearchToggleBtn.active {
+  background-color: var(--accent-blue-bg);
+  border-color: var(--accent-blue-light);
+  color: var(--accent-blue-text-soft);
+}
+
+/* Active channel bar */
+body.platform-android .mobile-channel-bar {
+  padding-top: 2px;
+}
+
+body.platform-android .mobile-channel-picker-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+body.platform-android .mobile-channel-picker-btn:active {
+  background-color: var(--bg-card-hover);
+}
+
+body.platform-android .mobile-channel-bar-logo {
+  width: 32px;
+  height: 28px;
+  flex: 0 0 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+}
+
+body.platform-android .mobile-channel-bar-img {
+  max-width: 32px;
+  max-height: 26px;
+  object-fit: contain;
+}
+
+body.platform-android .mobile-channel-bar-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+body.platform-android .mobile-channel-bar-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.platform-android .mobile-channel-bar-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.platform-android .mobile-channel-bar-caret {
+  flex: 0 0 auto;
+  color: var(--text-subtle);
+}
+
+body.platform-android #mobileChannelMultiDayBtn.active {
+  background-color: var(--accent-blue-bg);
+  border-color: var(--accent-blue-light);
+  color: var(--accent-blue-text-soft);
+}
+
+/* Trakt sub-bar when Trakt mode is active */
+body.platform-android .mobile-trakt-subbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px 0;
+  -webkit-overflow-scrolling: touch;
+}
+
+body.platform-android .mobile-trakt-tab {
+  min-height: 36px !important;
+  padding: 0 10px !important;
+  font-size: 12px !important;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   Main 1-Column EPG Stage & Trakt Viewport
+   ========================================================================== */
+body.platform-android .mobile-epg-stage,
+body.platform-android #traktViewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  box-sizing: border-box;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  background-color: var(--bg-app);
+  padding: 0 0 18px;
+}
+
+body.platform-android .mobile-stage-status {
+  padding: 36px 20px;
+  text-align: center;
+  color: var(--text-subtle);
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+body.platform-android .mobile-epg-stage .empty-grid-notice {
+  margin: 28px 16px;
+  padding: 28px 18px;
+  width: auto;
+  height: auto;
+  min-height: 220px;
+  max-width: 100%;
+  box-sizing: border-box;
+  text-align: center;
+  background-color: var(--bg-panel);
+  border: 1px solid var(--border-card);
+  border-radius: 12px;
+}
+
+body.platform-android .mobile-epg-stage .empty-grid-notice h2 {
+  margin: 0 0 10px;
+  font-size: 18px;
+}
+
+body.platform-android .mobile-epg-stage .empty-grid-notice p {
+  margin: 0 0 18px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+/* ==========================================================================
+   1-Column Proportional Vertical Timeline (Option A)
+   ========================================================================== */
+body.platform-android .mobile-day-section {
+  width: 100%;
+}
+
+body.platform-android .mobile-day-sticky-header {
+  position: sticky;
+  top: 0;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background-color: var(--bg-modal-header);
+  border-top: 1px solid var(--border-divider);
+  border-bottom: 1px solid var(--border-divider);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+body.platform-android .mobile-day-sticky-header.is-today {
+  color: var(--accent-yellow);
+  border-left: 3px solid var(--accent-yellow);
+}
+
+body.platform-android .mobile-day-date {
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--text-subtle);
+}
+
+body.platform-android .mobile-timeline {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  box-sizing: border-box;
+  background-color: var(--bg-timeline);
+}
+
+body.platform-android .mobile-time-gutter {
+  flex: 0 0 50px;
+  width: 50px;
+  background-color: var(--bg-recessed);
+  border-right: 1px solid var(--border-grid);
+  box-sizing: border-box;
+}
+
+body.platform-android .mobile-time-slot {
+  box-sizing: border-box;
+  padding: 3px 6px 0 0;
+  text-align: right;
+  font-size: 11px;
+  color: var(--text-time);
+  border-top: 1px solid var(--border-grid);
+  user-select: none;
+}
+
+body.platform-android .mobile-time-slot.full-hour {
+  border-top: 1px solid var(--border-hour);
+  color: var(--text-muted);
+  font-weight: 700;
+}
+
+body.platform-android .mobile-progs-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  position: relative;
+  background-color: var(--bg-timeline);
+}
+
+body.platform-android .mobile-prog-card {
+  position: absolute;
+  left: 4px;
+  right: 6px;
+  box-sizing: border-box;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-left: 3px solid var(--border-input);
+  border-radius: 6px;
+  padding: 4px 8px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+}
+
+body.platform-android .mobile-prog-card:active {
+  background-color: var(--bg-card-hover);
+}
+
+body.platform-android .mobile-prog-card.current {
+  background-color: var(--accent-yellow-bg);
+  border-color: var(--accent-yellow-border-alpha);
+  border-left-color: var(--accent-yellow);
+}
+
+body.platform-android .mobile-prog-card.is-favorite {
+  border-left-color: var(--accent-yellow);
+}
+
+body.platform-android .mobile-prog-card.is-trakt:not(.is-favorite) {
+  border-left-color: var(--accent-blue-light);
+}
+
+body.platform-android .mobile-prog-card--compact {
+  justify-content: center;
+  padding: 2px 8px;
+}
+
+body.platform-android .mobile-prog-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+body.platform-android .mobile-prog-header .start-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  padding: 1px 5px;
+}
+
+body.platform-android .mobile-prog-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.platform-android .mobile-prog-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+body.platform-android .mobile-prog-fav-btn {
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+body.platform-android .mobile-prog-fav-btn.active {
+  color: var(--accent-yellow);
+}
+
+body.platform-android .mobile-prog-desc {
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--text-subtle);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+body.platform-android .mobile-prog-card--tall .mobile-prog-desc {
+  -webkit-line-clamp: 4;
+}
+
+body.platform-android .mobile-now-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background-color: var(--now-line-color);
+  box-shadow: var(--now-line-glow);
+  z-index: 10;
+  pointer-events: none;
+}
+
+body.platform-android .mobile-now-line::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--now-dot-color);
+  box-shadow: var(--accent-red-glow);
+}
+
+/* ==========================================================================
+   Cross-Channel Mobile Search Results (1-Column)
+   ========================================================================== */
+body.platform-android .mobile-search-summary {
+  padding: 10px 12px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-subtle);
+}
+
+body.platform-android .mobile-search-card {
+  margin: 0 10px 8px;
+  padding: 10px 12px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+body.platform-android .mobile-search-card.is-favorite {
+  border-left: 3px solid var(--accent-yellow);
+}
+
+body.platform-android .mobile-search-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+body.platform-android .mobile-search-ch-logo {
+  width: 20px;
+  height: 18px;
+  flex: 0 0 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+body.platform-android .mobile-search-ch-img {
+  max-width: 20px;
+  max-height: 18px;
+  object-fit: contain;
+}
+
+body.platform-android .mobile-search-ch-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.platform-android .mobile-source-pill {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: var(--bg-subtle-pill);
+  color: var(--text-subtle);
+}
+
+body.platform-android .mobile-search-card-body {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+body.platform-android .mobile-search-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+body.platform-android .mobile-search-jump-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  border: 1px solid var(--border-input);
+  background-color: var(--bg-btn-secondary);
+  color: var(--accent-blue-text-soft);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ==========================================================================
+   Channel Picker Bottom Sheet
+   ========================================================================== */
+body.platform-android .mobile-sheet-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background-color: var(--bg-modal-overlay);
+  z-index: var(--z-modal);
+  align-items: flex-end;
+  justify-content: center;
+}
+
+body.platform-android .mobile-sheet-overlay.active {
+  display: flex;
+}
+
+body.platform-android .mobile-sheet-panel {
+  width: 100%;
+  max-height: 86vh;
+  max-height: 86dvh;
+  background-color: var(--bg-modal);
+  border-top: 1px solid var(--border-modal);
+  border-radius: 16px 16px 0 0;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  box-shadow: var(--shadow-modal);
+}
+
+body.platform-android .mobile-sheet-handle {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background-color: var(--border-input);
+  margin: 8px auto 4px;
+}
+
+body.platform-android .mobile-sheet-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 14px 8px;
+}
+
+body.platform-android .mobile-sheet-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+body.platform-android .mobile-sheet-close {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-close);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+body.platform-android .mobile-sheet-search-wrap {
+  padding: 0 12px 10px;
+}
+
+body.platform-android .mobile-sheet-search-wrap .search-input-wrap {
+  width: 100%;
+  display: flex;
+  position: relative;
+}
+
+body.platform-android #mobileChannelSheetSearch {
+  width: 100%;
+  height: 42px;
+  box-sizing: border-box;
+  background-color: var(--bg-modal-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-input);
+  border-radius: 10px;
+  padding: 0 36px 0 12px;
+  font-size: 14px;
+}
+
+body.platform-android .mobile-sheet-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+body.platform-android .mobile-sheet-empty {
+  padding: 24px 12px;
+  text-align: center;
+  color: var(--text-subtle);
+  font-size: 14px;
+}
+
+body.platform-android .mobile-channel-row {
+  width: 100%;
+  min-height: 54px;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  background-color: var(--bg-card);
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+}
+
+body.platform-android .mobile-channel-row.active {
+  background-color: var(--accent-blue-bg-subtle);
+  border-color: var(--accent-blue-light);
+}
+
+body.platform-android .mobile-channel-row-logo {
+  width: 36px;
+  height: 30px;
+  flex: 0 0 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+}
+
+body.platform-android .mobile-channel-row-img {
+  max-width: 36px;
+  max-height: 28px;
+  object-fit: contain;
+}
+
+body.platform-android .mobile-channel-row-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+body.platform-android .mobile-channel-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+body.platform-android .mobile-channel-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.platform-android .mobile-channel-row-star {
+  color: var(--accent-yellow);
+  flex: 0 0 auto;
+}
+
+body.platform-android .mobile-channel-row-now {
+  font-size: 12px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.platform-android .mobile-channel-row-now.is-empty {
+  color: var(--text-disabled);
+  font-style: italic;
+}
+
+body.platform-android .mobile-channel-now-time {
+  color: var(--accent-green);
+  font-weight: 600;
+}
+
+/* ==========================================================================
+   Fixed Bottom Navigation Bar & Back Toast
+   ========================================================================== */
+body.platform-android .mobile-bottom-nav {
+  flex: 0 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  background-color: var(--bg-header);
+  border-top: 1px solid var(--border-divider);
+  padding: 4px 6px calc(env(safe-area-inset-bottom, 0px) + 4px);
+  display: flex;
+  align-items: stretch;
+  justify-content: space-around;
+  z-index: 95;
+}
+
+body.platform-android .mobile-nav-item {
+  flex: 1 1 0;
+  min-height: 48px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-dim);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 4px 2px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+body.platform-android .mobile-nav-item.active {
+  color: var(--accent-green);
+  background-color: var(--accent-green-tint-subtle);
+}
+
+body.platform-android .mobile-nav-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+body.platform-android .mobile-trakt-nav-img {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+
+body.platform-android .mobile-nav-badge {
+  position: absolute;
+  top: -5px;
+  right: -12px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background-color: var(--trakt-red);
+  color: var(--text-on-solid);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+body.platform-android .mobile-back-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 72px);
+  transform: translateX(-50%);
+  background-color: var(--bg-modal);
+  color: var(--text-primary);
+  border: 1px solid var(--border-modal);
+  border-radius: 999px;
+  padding: 10px 18px;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--shadow-dialog);
+  z-index: var(--z-popup);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   Safe Phone Bounds for Shared Overlays (Full M4 refinement comes next)
+   ========================================================================== */
+body.platform-android .modal-overlay .modal-content,
+body.platform-android .modal-overlay .settings-modal-content,
+body.platform-android .modal-overlay .favorites-modal-content {
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  max-height: 100dvh !important;
+  margin: 0 !important;
+  border-radius: 0 !important;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  box-sizing: border-box;
+}
+
+body.platform-android .custom-dialog-card {
+  width: calc(100vw - 24px) !important;
+  max-width: 440px !important;
+}
+
+body.platform-android .fix-search-input-wrap,
+body.platform-android .fix-search-input {
+  min-width: 0 !important;
+  width: 100%;
+}

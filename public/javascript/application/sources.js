@@ -16,6 +16,7 @@ import {
   invalidateChannelOrderCache,
 } from "./channels.js";
 import { populateFavoritesSourceFilter } from "./favorites.js";
+import { syncMobileSourceDropdown } from "../mobile/mobile-shell.js";
 
 export async function refreshSourcesFromDb() {
   invalidateChannelOrderCache();
@@ -49,6 +50,7 @@ async function saveSourceOrderFromDom() {
     sourceSelect.appendChild(opt);
   });
   sourceSelect.value = state.currentSourceId;
+  syncMobileSourceDropdown();
   // Renumber order-index badges
   items.forEach((el, i) => {
     const badge = el.querySelector(".source-order-index");
@@ -211,6 +213,7 @@ export function loadSourcesDropdown() {
     state.currentSourceId = "__ALL_FAVORITES__";
   }
   sourceSelect.value = state.currentSourceId;
+  syncMobileSourceDropdown();
   updateAllFavBtnState();
 
   sourceSelect.onchange = async (e) => {
