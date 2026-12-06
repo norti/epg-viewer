@@ -6,6 +6,11 @@ src-tauri/target/
 src-tauri/gen/schemas/
 
 # Helyi adatok és adatbázisok
+*.jks
+*.keystore
+*.apk
+*.aab
+*.sig
 *.db
 *.db-wal
 *.db-shm
@@ -24,6 +29,7 @@ cloudflare-worker/
 scripts/
 .antigravityignore
 eslint.config.mjs
+.idea/
 
 # OS által generált fájlok
 .DS_Store
