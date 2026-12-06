@@ -14,6 +14,7 @@ src-tauri/gen/schemas/
 .vscode/
 .env
 .env.*
+.wrangler/
 *.patch
 *.bak
 *.tmp
