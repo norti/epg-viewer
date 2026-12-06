@@ -1928,3 +1928,256 @@ body.platform-android .trakt-airing-row .trakt-airing-source {
   width: auto;
   max-width: 100%;
 }
+
+/* ==========================================================================
+   M6: Settings Shell (Option A: Horizontal Scroll Tab Bar) & Google Tab UI
+   ========================================================================== */
+body.platform-android .settings-modal-header {
+  padding: 8px 12px;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+body.platform-android .settings-title-group {
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+body.platform-android .settings-title {
+  font-size: 15px;
+  white-space: nowrap;
+}
+
+body.platform-android .settings-lang-label {
+  display: none;
+}
+
+body.platform-android #languageSelect {
+  min-height: 36px;
+  padding: 4px 8px;
+  font-size: 13px;
+}
+
+body.platform-android #settingsClose {
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 10px;
+  background-color: var(--bg-btn-secondary);
+  border: 1px solid var(--border-input-subtle);
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+body.platform-android .settings-modal-body {
+  flex-direction: column;
+  overflow: hidden;
+}
+
+body.platform-android .settings-sidebar {
+  width: 100%;
+  min-width: 0;
+  flex: 0 0 auto;
+  flex-direction: row;
+  align-items: center;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  border-right: none;
+  border-bottom: 1px solid var(--border-divider);
+  padding: 8px 10px;
+  gap: 6px;
+  -webkit-overflow-scrolling: touch;
+  box-sizing: border-box;
+}
+
+body.platform-android .settings-sidebar::-webkit-scrollbar {
+  display: none;
+}
+
+body.platform-android .settings-nav-item {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  min-height: 36px;
+  padding: 6px 12px;
+  gap: 6px;
+  font-size: 12.5px;
+  border-radius: 999px;
+  margin-top: 0 !important;
+  box-sizing: border-box;
+}
+
+body.platform-android .settings-content-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px 12px 24px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  box-sizing: border-box;
+}
+
+body.platform-android .settings-tab-pane {
+  height: auto;
+  min-height: 0;
+  gap: 12px;
+}
+
+/* Google Account, Drive Sync & Google Calendar Tab */
+body.platform-android #tabPaneGoogle .tmdb-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 2px;
+}
+
+body.platform-android #tabPaneGoogle .trakt-settings-card {
+  padding: 14px 12px;
+  border-radius: 10px;
+  box-sizing: border-box;
+}
+
+body.platform-android .google-profile-row {
+  gap: 10px;
+}
+
+body.platform-android .google-user-info {
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+body.platform-android .google-user-email {
+  overflow-wrap: anywhere;
+}
+
+body.platform-android #googleLogoutBtn {
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
+  border-radius: 8px;
+}
+
+body.platform-android .google-login-actions {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+body.platform-android .google-signin-btn {
+  width: 100%;
+  height: 44px;
+  border-radius: 22px;
+  font-size: 14px;
+}
+
+body.platform-android #googleCancelLoginBtn {
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
+  border-radius: 8px;
+}
+
+body.platform-android #googleDriveCard .export-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body.platform-android #googleSaveBtn,
+body.platform-android #googleLoadBtn {
+  flex: 1 1 calc(50% - 4px);
+  min-height: 42px;
+  justify-content: center;
+  font-size: 13px;
+  border-radius: 8px;
+}
+
+body.platform-android #googleAuthInlineStatus,
+body.platform-android #googleDriveStatus,
+body.platform-android #googleCalendarStatus,
+body.platform-android #googleCalendarCleanupStatus {
+  flex: 1 1 100%;
+  margin-left: 0;
+  font-size: 12px;
+}
+
+body.platform-android .google-auto-sync-row {
+  min-height: 38px;
+  align-items: flex-start;
+  gap: 10px;
+  line-height: 1.35;
+}
+
+body.platform-android .google-calendar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+body.platform-android .google-calendar-row .settings-label {
+  flex: 1 1 100%;
+}
+
+body.platform-android .google-calendar-dropdown {
+  min-width: 0;
+  flex: 1 1 calc(100% - 50px);
+}
+
+body.platform-android .google-calendar-dropdown-btn {
+  min-height: 42px;
+  padding: 8px 12px;
+  font-size: 14px;
+  border-radius: 8px;
+}
+
+body.platform-android .google-calendar-option {
+  min-height: 42px;
+  padding: 9px 10px;
+  font-size: 14px;
+}
+
+body.platform-android #googleCalendarRefreshBtn {
+  width: 42px;
+  height: 42px;
+  flex: 0 0 42px;
+  border-radius: 8px;
+}
+
+body.platform-android .google-calendar-cleanup-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+body.platform-android .google-calendar-cleanup-row .settings-label {
+  flex: 1 1 100%;
+}
+
+body.platform-android #googleCalendarCleanupMode {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 40px;
+  font-size: 14px;
+}
+
+body.platform-android #googleCalendarCleanupDays {
+  width: 84px;
+  height: 40px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+body.platform-android #googleCalendarCleanupBtn {
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
+  border-radius: 8px;
+}
+
+body.platform-android #modalGoogleCalendarSection .google-calendar-target-name {
+  flex: 1 1 100%;
+  justify-content: flex-start;
+  font-size: 12px;
+}

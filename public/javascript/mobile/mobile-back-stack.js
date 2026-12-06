@@ -1,4 +1,5 @@
 import { closeMobilePosterLightbox } from "./mobile-lightbox.js";
+import { closeCalendarDropdown } from "../google/google-ui.js";
 
 export function createBackHandler({
   isOverlayActive,
@@ -7,6 +8,7 @@ export function createBackHandler({
   closeLightbox,
   closeFixOverlay,
   closeChannelSheet,
+  closeGoogleCalendarDropdown,
   hasActiveSearch,
   clearSearch,
   isTraktMode,
@@ -73,8 +75,12 @@ export function createBackHandler({
       return true;
     }
 
-    // 7. Settings Modal
+    // 7. Settings Modal (close open Google Calendar dropdown first)
     if (isOverlayActive("settingsOverlay")) {
+      if (isVisible("googleCalendarDropdownMenu")) {
+        closeGoogleCalendarDropdown?.();
+        return true;
+      }
       clickButton("settingsClose");
       return true;
     }
@@ -158,6 +164,7 @@ export function initMobileBackStack({
     closeLightbox: () => closeMobilePosterLightbox(),
     closeFixOverlay,
     closeChannelSheet,
+    closeGoogleCalendarDropdown: () => closeCalendarDropdown(),
     hasActiveSearch,
     clearSearch,
     isTraktMode,

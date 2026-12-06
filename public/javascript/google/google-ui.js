@@ -2,6 +2,7 @@
  * Google OAuth 2.0, Drive Sync & Calendar UI Controller
  */
 import { state, invoke, listen, hasTauri, setFavoritesList } from "../application/state.js";
+import { isAndroid, setSyncWakeLock } from "../application/platform.js";
 import {
   t,
   getCurrentLang,
@@ -34,6 +35,7 @@ import {
   buildCalendarEpgKey,
   getGoogleCalendarIconSvg,
 } from "./google-calendar-utils.js";
+import { createGoogleResumeHandler } from "./google-mobile-resume.js";
 
 let authStatus = { loggedIn: false, configured: false, profile: null };
 let syncState = {
@@ -257,7 +259,7 @@ function applyDotColor(dotEl, color) {
   }
 }
 
-function closeCalendarDropdown() {
+export function closeCalendarDropdown() {
   const menu = document.getElementById("googleCalendarDropdownMenu");
   const btn = document.getElementById("googleCalendarDropdownBtn");
   if (menu) menu.classList.add("u-hidden");
@@ -507,6 +509,9 @@ async function saveToDrive() {
   const btn = document.getElementById("googleSaveBtn");
   if (btn) btn.disabled = true;
   setExportImportStatus("googleDriveStatus", t("google_saving"), "loading");
+  if (isAndroid()) {
+    setSyncWakeLock(true).catch(() => {});
+  }
 
   try {
     await invoke("google_save_to_drive");
@@ -523,6 +528,9 @@ async function saveToDrive() {
     );
   } finally {
     if (btn) btn.disabled = false;
+    if (isAndroid()) {
+      setSyncWakeLock(false).catch(() => {});
+    }
   }
 }
 
@@ -530,6 +538,9 @@ async function loadFromDrive() {
   const btn = document.getElementById("googleLoadBtn");
   if (btn) btn.disabled = true;
   setExportImportStatus("googleDriveStatus", t("status_loading"), "loading");
+  if (isAndroid()) {
+    setSyncWakeLock(true).catch(() => {});
+  }
 
   try {
     const preview = await invoke("google_load_from_drive");
@@ -563,6 +574,22 @@ async function loadFromDrive() {
     await refreshSourcesFromDb();
     setFavoritesList(await invoke("get_favorites"));
     state.settings = await invoke("get_settings");
+    if (isAndroid()) {
+      state.currentLayout = "vertical";
+      if (state.settings?.view_step_min) {
+        state.currentStepMin = parseInt(state.settings.view_step_min, 10) || state.currentStepMin;
+      }
+      if (state.settings?.view_minute_height) {
+        const parsedH = parseFloat(state.settings.view_minute_height);
+        if (!isNaN(parsedH) && parsedH > 0) {
+          state.currentMinuteHeight = parsedH;
+        }
+      }
+      const viewSel = document.getElementById("viewSelect");
+      if (viewSel) viewSel.value = String(state.currentStepMin);
+      const mobileViewSel = document.getElementById("mobileViewSelect");
+      if (mobileViewSel) mobileViewSel.value = String(state.currentStepMin);
+    }
     await setLanguage(state.settings.language || "hungarian", {
       persist: false,
       notify: true,
@@ -579,6 +606,9 @@ async function loadFromDrive() {
     );
   } finally {
     if (btn) btn.disabled = false;
+    if (isAndroid()) {
+      setSyncWakeLock(false).catch(() => {});
+    }
   }
 }
 
@@ -621,6 +651,9 @@ async function runCalendarCleanup() {
   if (!confirmed) return;
 
   btn.disabled = true;
+  if (isAndroid()) {
+    setSyncWakeLock(true).catch(() => {});
+  }
   setExportImportStatus(
     "googleCalendarCleanupStatus",
     t("google_calendar_cleanup_running"),
@@ -668,6 +701,9 @@ async function runCalendarCleanup() {
     );
   } finally {
     btn.disabled = false;
+    if (isAndroid()) {
+      setSyncWakeLock(false).catch(() => {});
+    }
   }
 }
 
@@ -790,6 +826,41 @@ export async function initGoogleUI() {
       if (authStatus.loggedIn) {
         renderCalendarOptions();
       }
+    }
+  });
+
+  const handleResume = createGoogleResumeHandler({
+    isVisible: () => typeof document === "undefined" || !document.hidden,
+    isLoginInProgress: () => loginInProgress,
+    isLoggedIn: () => !!authStatus.loggedIn,
+    checkAuthStatus: () => invoke("google_get_auth_status"),
+    onAuthRecovered: async (st) => {
+      resetLoginUi();
+      const statusEl = document.getElementById("googleAuthInlineStatus");
+      if (statusEl) statusEl.classList.add("u-hidden");
+      authStatus = st;
+      try {
+        syncState = await invoke("google_get_sync_state");
+      } catch (_) {}
+      renderAccountSection();
+      renderDriveSection();
+      await loadCalendarList(true);
+      await invoke("google_sync_calendar_events", { forceFull: true }).catch(() => {});
+      await prepareCalendarMatchesForEpg();
+      renderTrackedEventsCount();
+      renderEPG();
+    },
+    syncCalendarEvents: async () => {
+      await invoke("google_sync_calendar_events", { forceFull: false });
+      await prepareCalendarMatchesForEpg();
+      renderTrackedEventsCount();
+      renderEPG();
+    },
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      handleResume().catch(() => {});
     }
   });
 }

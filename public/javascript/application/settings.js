@@ -1,5 +1,6 @@
 import { state, invoke, setFavoritesList } from "./state.js";
 import { t, setLanguage } from "./i18n.js";
+import { isAndroid } from "./platform.js";
 import {
   showConfirm,
   showAlert,
@@ -59,6 +60,17 @@ export function switchSettingsTab(tabName) {
   } else if (tabName === "about") {
     document.getElementById("tabPaneAbout").classList.add("active");
     loadAboutTab();
+  }
+
+  if (isAndroid()) {
+    const activeNav = document.querySelector(`.settings-nav-item[data-tab="${tabName}"]`);
+    if (activeNav && typeof activeNav.scrollIntoView === "function") {
+      activeNav.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+    }
+    const contentArea = document.querySelector("#settingsOverlay .settings-content-area");
+    if (contentArea) {
+      contentArea.scrollTop = 0;
+    }
   }
 }
 

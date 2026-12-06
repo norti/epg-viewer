@@ -13,7 +13,11 @@ function runTests() {
       "favoritesModalOverlay",
       "settingsOverlay",
     ]);
-    const visible = new Set(["customConfirmCancelBtn", "modalFixOverlay"]);
+    const visible = new Set([
+      "customConfirmCancelBtn",
+      "modalFixOverlay",
+      "googleCalendarDropdownMenu",
+    ]);
     let searchActive = true;
     let traktActive = true;
     let multiDayActive = true;
@@ -40,6 +44,10 @@ function runTests() {
       closeChannelSheet: () => {
         calls.push("channelSheet");
         active.delete("mobileChannelSheetOverlay");
+      },
+      closeGoogleCalendarDropdown: () => {
+        calls.push("googleCalDropdown");
+        visible.delete("googleCalendarDropdownMenu");
       },
       hasActiveSearch: () => searchActive,
       clearSearch: () => {
@@ -71,6 +79,7 @@ function runTests() {
     assert.strictEqual(handle(), true);
     assert.strictEqual(handle(), true);
     assert.strictEqual(handle(), true);
+    assert.strictEqual(handle(), true);
 
     assert.deepStrictEqual(calls, [
       "click:customConfirmCancelBtn",
@@ -79,6 +88,7 @@ function runTests() {
       "channelSheet",
       "click:modalClose",
       "click:favoritesModalClose",
+      "googleCalDropdown",
       "click:settingsClose",
       "clearSearch",
       "exitTrakt",
