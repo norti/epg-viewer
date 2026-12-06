@@ -607,8 +607,9 @@ document.getElementById("clearLogoCacheBtn").onclick = async () => {
     invalidateChannelOrderCache();
     invalidateEpgSourceCache();
     setExportImportStatus("cacheDataStatus", t("alert_cache_cleared"), "success");
-    await showAlert(t("alert_success_title"), t("alert_cache_cleared"));
     await updateCacheSectionStats();
+    await updateDatabaseStats();
+    await showAlert(t("alert_success_title"), t("alert_cache_cleared"));
     await fetchEPG({ forceReload: true });
   } catch (err) {
     setExportImportStatus("cacheDataStatus", String(err), "error");
@@ -629,8 +630,9 @@ document.getElementById("clearPosterCacheBtn").onclick = async () => {
     clearTraktImageCaches();
     clearTmdbPosterMemoryCache();
     setExportImportStatus("cacheDataStatus", t("alert_cache_cleared"), "success");
-    await showAlert(t("alert_success_title"), t("alert_cache_cleared"));
     await updateCacheSectionStats();
+    await updateDatabaseStats();
+    await showAlert(t("alert_success_title"), t("alert_cache_cleared"));
   } catch (err) {
     setExportImportStatus("cacheDataStatus", String(err), "error");
     await showAlert(t("alert_error_title"), String(err));
@@ -653,9 +655,9 @@ document.getElementById("clearAllCacheBtn").onclick = async () => {
     invalidateChannelOrderCache();
     invalidateEpgSourceCache();
     setExportImportStatus("cacheDataStatus", t("alert_cache_cleared"), "success");
-    await showAlert(t("alert_success_title"), t("alert_cache_cleared"));
     await updateCacheSectionStats();
     await updateDatabaseStats();
+    await showAlert(t("alert_success_title"), t("alert_cache_cleared"));
     await fetchEPG({ forceReload: true });
   } catch (err) {
     setExportImportStatus("cacheDataStatus", String(err), "error");

@@ -8,7 +8,7 @@ use crate::trakt::calendar::{
     CalendarEpisodeItem, GlobalCalendarFilters,
 };
 use crate::trakt::client::{trakt_get_cached, trakt_post};
-use crate::trakt::matcher::{find_matching_watchlist_ref, match_titles, rebuild_title_index, TitleIndex};
+use crate::trakt::matcher::{find_matching_watchlist_ref, rebuild_title_index, TitleIndex};
 use crate::trakt::secret::default_secret_store;
 use crate::trakt::sync::{
     enrich_missing_history_posters, get_sync_runtime_state, get_sync_state_val, is_sync_overdue,
@@ -1315,14 +1315,6 @@ pub async fn trakt_set_global_calendar_filters(
 ) -> Result<GlobalCalendarFilters, String> {
     let conn = state.db.lock().await;
     save_global_calendar_filters(&conn, &countries, &languages)
-}
-
-#[tauri::command]
-pub async fn trakt_match_titles(
-    state: tauri::State<'_, AppState>,
-    raw_titles: Vec<String>,
-) -> Result<Vec<String>, String> {
-    match_titles(state.inner(), raw_titles).await
 }
 
 pub fn query_epg_airings(

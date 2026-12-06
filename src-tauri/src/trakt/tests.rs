@@ -24,6 +24,8 @@ pub(crate) fn make_test_state(api_base: String, auth_base: String) -> AppState {
     AppState {
         data_dir: std::path::PathBuf::new(),
         db: Mutex::new(conn),
+        epg_ro_db: None,
+        images_ro_db: None,
         http,
         http_epg,
         trakt,

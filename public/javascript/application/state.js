@@ -40,7 +40,14 @@ export function setInvokeForTesting(fn) {
 }
 
 export const state = {
-  epgData: { channels: [], programmes: [] },
+  epgData: {
+    channels: [],
+    programmes: [],
+    dates: [],
+    activeChannelIds: new Set(),
+    earliestActualStartTs: null,
+    timeOffset: 0,
+  },
   selectedDateStr: "",
   currentSourceId: "",
   currentStepMin: 20,

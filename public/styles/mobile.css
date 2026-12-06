@@ -870,22 +870,6 @@ body.platform-android .mobile-trakt-nav-img {
   object-fit: contain;
 }
 
-body.platform-android .mobile-nav-badge {
-  position: absolute;
-  top: -5px;
-  right: -12px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background-color: var(--trakt-red);
-  color: var(--text-on-solid);
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 16px;
-  text-align: center;
-}
-
 body.platform-android .mobile-back-toast {
   position: fixed;
   left: 50%;
@@ -2464,9 +2448,21 @@ body.platform-android .logos-dedup-actions .btn {
   justify-content: center;
 }
 
+body.platform-android .logos-options-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+body.platform-android #clearSourceLogoUrlsBtn {
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
+}
+
 body.platform-android .logo-stats-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -2647,6 +2643,11 @@ body.platform-android #tabPaneExport .export-section-actions .export-import-labe
   text-align: center;
   box-sizing: border-box;
   font-size: 12.5px;
+}
+
+body.platform-android #tabPaneExport .cache-clear-actions .cache-clear-all-btn {
+  margin-left: 0;
+  flex-basis: 100%;
 }
 
 body.platform-android .cache-stats-row {

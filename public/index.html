@@ -87,6 +87,7 @@
                 data-i18n-placeholder="search_placeholder"
                 autocomplete="off"
               />
+              <span id="searchSpinner" class="search-spinner" aria-hidden="true"></span>
               <button
                 type="button"
                 class="search-input-clear-btn u-hidden"
@@ -143,7 +144,6 @@
         <button class="btn trakt-header-btn u-hidden" id="traktBtn" title="Trakt.tv">
           <img src="images/trakt/logo.svg" alt="Trakt" class="trakt-logo-btn-img" />
           <span>Trakt</span>
-          <span id="traktWatchlistCountBadge" class="trakt-wl-count-badge u-hidden"></span>
         </button>
         <button
           class="btn btn-blue epg-header-btn u-hidden"
@@ -737,6 +737,10 @@
                       <span data-icon="photo-search" data-icon-size="15"></span>
                       <span data-i18n="btn_show_missing_logos">Hiányzó csatornák listázása</span>
                     </button>
+                    <button class="btn btn-blue" id="cacheSourceLogosBtn">
+                      <span data-icon="download" data-icon-size="15"></span>
+                      <span data-i18n="btn_cache_source_logos">Beállított logók gyorsítótárazása</span>
+                    </button>
                     <button class="btn btn-green" id="autoMatchLogosBtn">
                       <span data-icon="bolt" data-icon-size="15"></span>
                       <span data-i18n="btn_auto_match_logos">Hiányzó logók automatikus keresése</span>
@@ -749,6 +753,10 @@
                     <input type="checkbox" id="logoIncludeWikimediaCheck" checked />
                     <span data-i18n="logo_opt_wikimedia">Keresés a Wikimédián is (2. kör a GitHubon nem talált logókhoz)</span>
                   </label>
+                  <button class="btn btn-red" id="clearSourceLogoUrlsBtn">
+                    <span data-icon="trash" data-icon-size="15"></span>
+                    <span data-i18n="btn_clear_logo_urls">Logo URL-ek törlése</span>
+                  </button>
                 </div>
 
                 <div class="logo-stats-grid" id="logoStatsGrid">
@@ -759,6 +767,10 @@
                   <div class="logo-stat-card">
                     <div class="logo-stat-number stat-has-logo" id="logoStatWithLogo">-</div>
                     <div class="logo-stat-label" data-i18n="logo_stat_with_logo">Beállított logóval</div>
+                  </div>
+                  <div class="logo-stat-card">
+                    <div class="logo-stat-number stat-uncached" id="logoStatUncached">-</div>
+                    <div class="logo-stat-label" data-i18n="logo_stat_uncached">Gyorsítótárazatlan</div>
                   </div>
                   <div class="logo-stat-card">
                     <div class="logo-stat-number stat-missing" id="logoStatMissing">-</div>
@@ -1242,7 +1254,7 @@
                   </div>
                 </div>
 
-                <div class="export-section-actions">
+                <div class="export-section-actions cache-clear-actions">
                   <button
                     class="btn btn-red"
                     id="clearLogoCacheBtn"
@@ -1258,17 +1270,17 @@
                     POSZTEREK TÖRLÉSE
                   </button>
                   <button
-                    class="btn btn-red"
+                    class="btn btn-red cache-clear-all-btn"
                     id="clearAllCacheBtn"
                     data-i18n="btn_clear_all_cache"
                   >
                     ÖSSZES KÉP TÖRLÉSE
                   </button>
-                  <span
-                    id="cacheDataStatus"
-                    class="export-import-status u-hidden"
-                  ></span>
                 </div>
+                <span
+                  id="cacheDataStatus"
+                  class="export-import-status cache-clear-status u-hidden"
+                ></span>
               </div>
 
               <!-- Szekció 3.5: Adatbázis karbantartás -->

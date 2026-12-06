@@ -19,8 +19,6 @@ import {
   setupDateSelector,
 } from "../application/epg.js";
 import {
-  prepareMatchesForEpg,
-  isOnWatchlist,
   isTraktMode,
   exitTraktMode,
   detachFromModal,
@@ -133,8 +131,7 @@ export function updateMobileChannelBar() {
 
   if (pickerLogo) {
     pickerLogo.innerHTML = "";
-    const logoSrc =
-      ch.cachedIcon || (ch.iconFailed ? "" : ch.customIcon || ch.icon || "");
+    const logoSrc = ch.cachedIcon || "";
     if (logoSrc) {
       const img = appendSafeImage(pickerLogo, logoSrc, {
         className: "mobile-channel-bar-img",
@@ -268,10 +265,7 @@ async function loadActiveChannelProgrammes(options = {}) {
       dates,
     };
 
-    await Promise.all([
-      prepareMatchesForEpg(parsed),
-      prepareCalendarMatchesForEpg(),
-    ]);
+    await prepareCalendarMatchesForEpg();
     if (
       gen !== mobileEpgState.progGen ||
       state.currentSourceId !== requestedSourceId
@@ -377,42 +371,6 @@ export async function fetchMobileEPG(options = {}) {
     }
     updateMobileChannelBar();
 
-    // Background-cache uncached logos for visible channels
-    const uncached = visible.filter((c) => {
-      if (c.iconFailed) return false;
-      const logoUrl = c.customIcon || c.icon;
-      return (
-        logoUrl &&
-        !c.cachedIcon &&
-        (logoUrl.startsWith("http://") || logoUrl.startsWith("https://"))
-      );
-    });
-    if (uncached.length > 0) {
-      (async () => {
-        for (let i = 0; i < uncached.length; i += 3) {
-          if (gen !== mobileEpgState.fetchGen) break;
-          const batch = uncached.slice(i, i + 3);
-          await Promise.all(
-            batch.map(async (ch) => {
-              const logoUrl = ch.customIcon || ch.icon;
-              try {
-                const uri = await invoke("cache_logo", { url: logoUrl });
-                if (gen === mobileEpgState.fetchGen) {
-                  ch.cachedIcon = uri;
-                  ch.iconFailed = false;
-                  if (ch.id === mobileEpgState.activeChannelId) {
-                    updateMobileChannelBar();
-                  }
-                }
-              } catch (_) {
-                if (gen === mobileEpgState.fetchGen) ch.iconFailed = true;
-              }
-            }),
-          );
-        }
-      })();
-    }
-
     await loadActiveChannelProgrammes({
       targetDateStr: options.targetDateStr,
       skipScrollToNow: options.skipScrollToNow,
@@ -517,7 +475,7 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
     const isVeryTall = heightPx >= 96;
 
     const isFav = state.favoritesSet.has(prog.title);
-    const isTrakt = isOnWatchlist(prog.title);
+    const isTrakt = !!prog.isTraktWatchlist;
     const progSourceId = channel?.sourceId || state.currentSourceId;
     const progChannelId = channel?.id || prog.channel;
     const isGoogleCal = isOnGoogleCalendar(
@@ -1069,5 +1027,13 @@ export function bindMobileEpgGestures() {
     mobileEpgState.nowTimer = setInterval(() => {
       renderMobileNowLine();
     }, 60000);
+  }
+}
+
+export async function refreshMobileEpgAfterWatchlistChange({ rerender = true } = {}) {
+  if (!state.currentSourceId || !mobileEpgState.activeChannelId) return;
+  await loadActiveChannelProgrammes({ skipScrollToNow: true });
+  if (rerender) {
+    renderMobileEPG();
   }
 }

@@ -132,7 +132,6 @@ function buildMobileShellDom() {
     <button type="button" class="mobile-nav-item" id="mobileNavTraktBtn">
       <span class="mobile-nav-icon">
         <img src="images/trakt/logo.svg" alt="Trakt" class="mobile-trakt-nav-img" />
-        <span id="mobileTraktBadge" class="mobile-nav-badge u-hidden"></span>
       </span>
       <span class="mobile-nav-label" id="mobileNavTraktLabel">Trakt</span>
     </button>
@@ -224,14 +223,6 @@ export function syncMobileNavState() {
   document
     .getElementById("mobileNavTraktBtn")
     ?.classList.toggle("u-hidden", !traktEnabled);
-
-  const desktopBadge = document.getElementById("traktWatchlistCountBadge");
-  const mobileBadge = document.getElementById("mobileTraktBadge");
-  if (desktopBadge && mobileBadge) {
-    const hidden = desktopBadge.classList.contains("u-hidden");
-    mobileBadge.classList.toggle("u-hidden", hidden);
-    mobileBadge.textContent = desktopBadge.textContent || "";
-  }
 }
 
 export function refreshMobileShellLabels() {
@@ -450,11 +441,11 @@ export function initMobileShell() {
   document.getElementById("mobileTraktSyncBtn").onclick = () =>
     document.getElementById("traktSyncBtn")?.click();
 
-  // Observe body/modal class changes so bottom nav & Trakt badge always stay in sync
+  // Observe body/modal class changes so bottom nav always stays in sync
   if (typeof MutationObserver === "function") {
     const mo = new MutationObserver(() => syncMobileNavState());
     mo.observe(document.body, { attributes: true, attributeFilter: ["class"] });
-    ["favoritesModalOverlay", "settingsOverlay", "traktBtn", "traktWatchlistCountBadge"].forEach(
+    ["favoritesModalOverlay", "settingsOverlay", "traktBtn"].forEach(
       (id) => {
         const el = document.getElementById(id);
         if (el) mo.observe(el, { attributes: true, attributeFilter: ["class"] });

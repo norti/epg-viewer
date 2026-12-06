@@ -12,7 +12,7 @@ import { Icons } from '../utils/icons.js';
 import { TraktDates } from './trakt-dates.js';
 import { createTraktResumeHandler } from './trakt-mobile-resume.js';
 import { iconHtml, showConfirm, showAlert } from '../application/ui.js';
-import { renderEPG } from '../application/epg.js';
+import { refreshEpgAfterWatchlistChange, renderEPG } from '../application/epg.js';
 import {
   updateModalLeftColVisibility,
   resetModalTmdbUi,
@@ -46,7 +46,6 @@ import {
     isFull: false,
     offline: false,
   };
-  let watchlistTitleSet = new Set();
   let watchlistState = { filter: 'all', sort: 'added', query: '' };
   let activeDeviceFlow = null;
   let loginPollFallbackTimer = null;
@@ -193,23 +192,9 @@ import {
     }
   }
 
-  function updateWatchlistCountBadge() {
-    const badge = document.getElementById('traktWatchlistCountBadge');
-    if (!badge) return;
-    const count = watchlistTitleSet.size;
-    if (count > 0 && authStatus.loggedIn && authStatus.enabled) {
-      badge.textContent = count > 99 ? '99+' : String(count);
-      badge.classList.remove('u-hidden');
-    } else {
-      badge.classList.add('u-hidden');
-    }
-    syncHeaderModeButtonWidth();
-  }
-
   function updateHeaderVisibility() {
     const traktBtn = document.getElementById('traktBtn');
     const backBtn = document.getElementById('traktBackBtn');
-    syncHeaderModeButtonWidth();
     if (!authStatus.enabled) {
       if (traktBtn) traktBtn.classList.add('u-hidden');
       if (backBtn) backBtn.classList.add('u-hidden');
@@ -218,7 +203,7 @@ import {
       if (traktBtn) traktBtn.classList.toggle('u-hidden', traktModeActive);
       if (backBtn) backBtn.classList.toggle('u-hidden', !traktModeActive);
     }
-    updateWatchlistCountBadge();
+    syncHeaderModeButtonWidth();
   }
 
   function formatSyncProgressText() {
@@ -704,35 +689,6 @@ import {
   }
 
   // ==========================================================================
-  // EPG Grid Title Matching
-  // ==========================================================================
-
-  async function prepareMatchesForEpg(programmes) {
-    watchlistTitleSet.clear();
-    if (!authStatus.enabled || !programmes || programmes.length === 0) {
-      updateWatchlistCountBadge();
-      return;
-    }
-    try {
-      const uniqueTitles = Array.from(new Set(programmes.map((p) => p.title).filter(Boolean)));
-      if (uniqueTitles.length === 0) {
-        updateWatchlistCountBadge();
-        return;
-      }
-      const matched = await invoke('trakt_match_titles', { rawTitles: uniqueTitles });
-      watchlistTitleSet = new Set(matched || []);
-    } catch (e) {
-      console.warn('[Trakt] prepareMatchesForEpg error:', e);
-    }
-    updateWatchlistCountBadge();
-  }
-
-  function isOnWatchlist(rawTitle) {
-    if (!authStatus.enabled || !rawTitle) return false;
-    return watchlistTitleSet.has(rawTitle);
-  }
-
-  // ==========================================================================
   // Modal Integration (EPG Modal + Trakt Card Modal)
   // ==========================================================================
 
@@ -1168,8 +1124,7 @@ import {
             authStatus.profile = null;
             cachedAvatarUrl = null;
             cachedAvatarDataUri = null;
-            watchlistTitleSet.clear();
-            updateWatchlistCountBadge();
+            await refreshEpgAfterWatchlistChange({ rerender: !traktModeActive });
             await loadSettingsTab();
           };
         }
@@ -1296,9 +1251,8 @@ import {
           authStatus.profile = null;
           cachedAvatarUrl = null;
           cachedAvatarDataUri = null;
-          watchlistTitleSet.clear();
-          updateWatchlistCountBadge();
           updateSyncStatusUi();
+          await refreshEpgAfterWatchlistChange({ rerender: !traktModeActive });
           if (traktModeActive) await loadActiveTraktView();
           if (document.getElementById('tabPaneTrakt')?.classList.contains('active')) {
             await loadSettingsTab();
@@ -1344,14 +1298,7 @@ import {
       }).catch((e) => console.warn('[Trakt] listen trakt-sync-state failed:', e));
 
       listen('trakt-watchlist-changed', async () => {
-        if (state.epgData && state.epgData.programmes) {
-          await prepareMatchesForEpg(state.epgData.programmes);
-          if (!traktModeActive) {
-            renderEPG();
-          }
-        } else {
-          updateWatchlistCountBadge();
-        }
+        await refreshEpgAfterWatchlistChange({ rerender: !traktModeActive });
         // Refresh the global calendar, watchlist, or watchlist-on-EPG view so watchlist state reflects the change
         if (traktModeActive && currentSubView === 'watchlist_epg') {
           await refreshWatchlistEpgIfActive();
@@ -1435,8 +1382,6 @@ export {
   enterTraktMode,
   exitTraktMode,
   switchTraktSubView,
-  prepareMatchesForEpg,
-  isOnWatchlist,
   attachToModal,
   detachFromModal,
   openTraktItemModal,

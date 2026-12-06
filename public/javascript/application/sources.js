@@ -1,4 +1,4 @@
-import { state, invoke, LOCALE_COMPARE_OPTIONS } from "./state.js";
+import { state, invoke, listen, LOCALE_COMPARE_OPTIONS } from "./state.js";
 import { t, getCurrentLang } from "./i18n.js";
 import { isAndroid, setSyncWakeLock } from "./platform.js";
 import { Countries } from "../utils/countries.js";
@@ -298,6 +298,55 @@ export async function downloadSource(id, options = {}) {
     ) {
       await fetchEPG({ forceReload: true });
     }
+
+    const dismissKey = `logo_prompt_dismissed_${id}`;
+    if (
+      !options.skipPrompt &&
+      !state.isUpdatingAllSources &&
+      state.settings?.[dismissKey] !== "1"
+    ) {
+      try {
+        const logoStats = await invoke("get_channel_logo_stats", {
+          sourceId: id,
+        });
+        const missingCnt = Number(logoStats?.missingLogoCount) || 0;
+        const uncachedCnt = Number(logoStats?.uncachedLogoCount) || 0;
+        if (missingCnt > 0 || uncachedCnt > 0) {
+          const accepted = await showConfirm(
+            t("logo_prompt_title"),
+            t("logo_prompt_message", {
+              name: src.name,
+              uncached: uncachedCnt,
+              missing: missingCnt,
+            }),
+          );
+          if (accepted) {
+            const settingsOverlay = document.getElementById("settingsOverlay");
+            if (settingsOverlay) settingsOverlay.classList.add("active");
+            const tabBtn = document.querySelector(
+              '.settings-nav-item[data-tab="logos"]',
+            );
+            tabBtn?.click();
+            const logoSelect = document.getElementById("logoSourceSelect");
+            if (
+              logoSelect &&
+              Array.from(logoSelect.options).some((o) => o.value === id)
+            ) {
+              logoSelect.value = id;
+              logoSelect.dispatchEvent(new Event("change"));
+            }
+          } else {
+            if (state.settings) state.settings[dismissKey] = "1";
+            invoke("set_setting", { key: dismissKey, value: "1" }).catch(
+              () => {},
+            );
+          }
+        }
+      } catch (_) {
+        // Ignore logo stats failure after successful EPG download
+      }
+    }
+
     return true;
   } catch (err) {
     state.downloadingSources.delete(id);
@@ -455,7 +504,31 @@ export async function deleteSource(id) {
   }
 }
 
+let epgImportProgressBound = false;
+
 export function initSources() {
+  if (!epgImportProgressBound) {
+    epgImportProgressBound = true;
+    listen("epg-import-progress", (event) => {
+      const payload = event?.payload;
+      if (!payload) return;
+      const statusEl = document.getElementById("status");
+      if (!statusEl) return;
+      if (payload.stage === "downloading") {
+        const mb = ((Number(payload.downloadedBytes) || 0) / 1048576).toFixed(1);
+        statusEl.textContent = t("epg_import_downloading", { mb });
+      } else if (payload.stage === "parsing") {
+        statusEl.textContent = t("epg_import_parsing", {
+          count: Number(payload.programmesCount) || 0,
+        });
+      } else if (payload.stage === "saving") {
+        statusEl.textContent = t("epg_import_saving", {
+          count: Number(payload.programmesCount) || 0,
+        });
+      }
+    }).catch(() => {});
+  }
+
   const updateAllBtn = document.getElementById("updateAllSourcesBtn");
   if (updateAllBtn) {
     updateAllBtn.onclick = () => updateAllSources();

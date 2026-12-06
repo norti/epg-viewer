@@ -11,10 +11,16 @@ import { SearchUtils } from "../utils/search.js";
 let sheetState = {
   initialized: false,
   channels: [],
+  filtered: [],
   activeChannelId: null,
   onSelect: null,
   searchCtrl: null,
   openSeq: 0,
+  canvas: null,
+  mounted: new Map(),
+  rowHeight: 62,
+  scrollBound: false,
+  rafId: null,
 };
 
 function ensureSheetDom() {
@@ -95,22 +101,148 @@ function formatNowTimeRange(ch) {
   return `${fmt(ch.nowStartTs)}–${fmt(ch.nowStopTs)}`;
 }
 
+function updateSheetVirtualWindow() {
+  const listEl = document.getElementById("mobileChannelSheetList");
+  if (!listEl || !sheetState.canvas) return;
+
+  const filtered = sheetState.filtered;
+  const total = filtered.length;
+  if (total === 0) return;
+
+  const rowH = sheetState.rowHeight;
+  const scrollTop = listEl.scrollTop || 0;
+  const viewH = listEl.clientHeight || 500;
+  const OVERSCAN = 6;
+
+  const startIdx = Math.max(0, Math.floor(scrollTop / rowH) - OVERSCAN);
+  const endIdx = Math.min(total - 1, Math.floor((scrollTop + viewH) / rowH) + OVERSCAN);
+
+  const keepIdxById = new Map();
+  for (let i = startIdx; i <= endIdx; i++) {
+    keepIdxById.set(filtered[i].id, i);
+  }
+
+  for (const [id, el] of sheetState.mounted.entries()) {
+    if (!keepIdxById.has(id)) {
+      el.remove();
+      sheetState.mounted.delete(id);
+    }
+  }
+
+  const isAllFav = state.currentSourceId === "__ALL_FAVORITES__";
+  const frag = document.createDocumentFragment();
+
+  for (const [id, idx] of keepIdxById.entries()) {
+    let row = sheetState.mounted.get(id);
+    if (!row) {
+      const ch = filtered[idx];
+      row = document.createElement("button");
+      row.type = "button";
+      row.className = `mobile-channel-row${ch.id === sheetState.activeChannelId ? " active" : ""}`;
+      row.dataset.channelId = ch.id;
+      row.style.position = "absolute";
+      row.style.left = "0";
+      row.style.right = "0";
+      row.style.top = `${idx * rowH}px`;
+
+      const logoWrap = document.createElement("div");
+      logoWrap.className = "mobile-channel-row-logo";
+      const logoSrc = ch.cachedIcon || "";
+      if (logoSrc) {
+        const img = appendSafeImage(logoWrap, logoSrc, {
+          className: "mobile-channel-row-img",
+        });
+        if (!img) {
+          logoWrap.innerHTML = iconHtml("device-tv", 20);
+        }
+      } else {
+        logoWrap.innerHTML = iconHtml("device-tv", 20);
+      }
+
+      const body = document.createElement("div");
+      body.className = "mobile-channel-row-body";
+
+      const topLine = document.createElement("div");
+      topLine.className = "mobile-channel-row-top";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "mobile-channel-row-name";
+      nameEl.textContent = ch.name;
+      topLine.appendChild(nameEl);
+
+      if (isAllFav && ch.sourceName) {
+        const srcBadge = document.createElement("span");
+        srcBadge.className = "mobile-source-pill";
+        srcBadge.textContent = ch.sourceName;
+        topLine.appendChild(srcBadge);
+      }
+
+      if (ch.isFavorite) {
+        const starEl = document.createElement("span");
+        starEl.className = "mobile-channel-row-star";
+        starEl.innerHTML = iconHtml("star-filled", 14);
+        topLine.appendChild(starEl);
+      }
+
+      const nowLine = document.createElement("div");
+      nowLine.className = "mobile-channel-row-now";
+      if (ch.nowTitle) {
+        const timeRange = formatNowTimeRange(ch);
+        nowLine.innerHTML = `${timeRange ? `<span class="mobile-channel-now-time">${escapeHtml(timeRange)}</span> ` : ""}<span class="mobile-channel-now-title">${escapeHtml(ch.nowTitle)}</span>`;
+      } else {
+        nowLine.classList.add("is-empty");
+        nowLine.textContent = t("mobile_no_now_playing");
+      }
+
+      body.appendChild(topLine);
+      body.appendChild(nowLine);
+      row.appendChild(logoWrap);
+      row.appendChild(body);
+
+      row.onclick = () => {
+        const cb = sheetState.onSelect;
+        closeMobileChannelSheet();
+        cb?.(ch.id);
+      };
+
+      sheetState.mounted.set(id, row);
+      frag.appendChild(row);
+    }
+  }
+
+  if (frag.childNodes.length > 0) {
+    sheetState.canvas.appendChild(frag);
+  }
+}
+
 function renderSheetList() {
   const listEl = document.getElementById("mobileChannelSheetList");
   if (!listEl) return;
 
   const query = (sheetState.searchCtrl?.getValue() || "").trim();
   const visibleChannels = sheetState.channels.filter((c) => !c.isHidden);
+  const prepared = query ? SearchUtils.prepareQuery(query) : null;
 
-  const filtered = query
+  for (const ch of visibleChannels) {
+    if (ch._normName === undefined) {
+      ch._normName = SearchUtils.normalizeText(ch.name || "");
+      ch._normOrig = ch.originalName ? SearchUtils.normalizeText(ch.originalName) : "";
+      ch._normNow = ch.nowTitle ? SearchUtils.normalizeText(ch.nowTitle) : "";
+    }
+  }
+
+  const filtered = prepared
     ? visibleChannels.filter(
         (c) =>
-          SearchUtils.fuzzyMatch(c.name || "", query) ||
-          SearchUtils.fuzzyMatch(c.originalName || "", query) ||
-          SearchUtils.fuzzyMatch(c.nowTitle || "", query),
+          SearchUtils.matchPrepared(c._normName, prepared) ||
+          (c._normOrig && SearchUtils.matchPrepared(c._normOrig, prepared)) ||
+          (c._normNow && SearchUtils.matchPrepared(c._normNow, prepared)),
       )
     : visibleChannels;
 
+  sheetState.filtered = filtered;
+  sheetState.mounted.clear();
+  sheetState.canvas = null;
   listEl.innerHTML = "";
 
   if (filtered.length === 0) {
@@ -121,80 +253,31 @@ function renderSheetList() {
     return;
   }
 
-  const isAllFav = state.currentSourceId === "__ALL_FAVORITES__";
-  const frag = document.createDocumentFragment();
+  const canvas = document.createElement("div");
+  canvas.className = "mobile-sheet-virtual-canvas";
+  canvas.style.position = "relative";
+  canvas.style.height = `${filtered.length * sheetState.rowHeight}px`;
+  sheetState.canvas = canvas;
+  listEl.appendChild(canvas);
 
-  filtered.forEach((ch) => {
-    const row = document.createElement("button");
-    row.type = "button";
-    row.className = `mobile-channel-row${ch.id === sheetState.activeChannelId ? " active" : ""}`;
-    row.dataset.channelId = ch.id;
-
-    const logoWrap = document.createElement("div");
-    logoWrap.className = "mobile-channel-row-logo";
-    const logoSrc =
-      ch.cachedIcon || (ch.iconFailed ? "" : ch.customIcon || ch.icon || "");
-    if (logoSrc) {
-      const img = appendSafeImage(logoWrap, logoSrc, {
-        className: "mobile-channel-row-img",
+  if (!sheetState.scrollBound) {
+    sheetState.scrollBound = true;
+    listEl.addEventListener("scroll", () => {
+      if (sheetState.rafId !== null) return;
+      sheetState.rafId = requestAnimationFrame(() => {
+        sheetState.rafId = null;
+        updateSheetVirtualWindow();
       });
-      if (!img) {
-        logoWrap.innerHTML = iconHtml("device-tv", 20);
-      }
-    } else {
-      logoWrap.innerHTML = iconHtml("device-tv", 20);
-    }
+    });
+  }
 
-    const body = document.createElement("div");
-    body.className = "mobile-channel-row-body";
+  updateSheetVirtualWindow();
 
-    const topLine = document.createElement("div");
-    topLine.className = "mobile-channel-row-top";
-
-    const nameEl = document.createElement("span");
-    nameEl.className = "mobile-channel-row-name";
-    nameEl.textContent = ch.name;
-    topLine.appendChild(nameEl);
-
-    if (isAllFav && ch.sourceName) {
-      const srcBadge = document.createElement("span");
-      srcBadge.className = "mobile-source-pill";
-      srcBadge.textContent = ch.sourceName;
-      topLine.appendChild(srcBadge);
-    }
-
-    if (ch.isFavorite) {
-      const starEl = document.createElement("span");
-      starEl.className = "mobile-channel-row-star";
-      starEl.innerHTML = iconHtml("star-filled", 14);
-      topLine.appendChild(starEl);
-    }
-
-    const nowLine = document.createElement("div");
-    nowLine.className = "mobile-channel-row-now";
-    if (ch.nowTitle) {
-      const timeRange = formatNowTimeRange(ch);
-      nowLine.innerHTML = `${timeRange ? `<span class="mobile-channel-now-time">${escapeHtml(timeRange)}</span> ` : ""}<span class="mobile-channel-now-title">${escapeHtml(ch.nowTitle)}</span>`;
-    } else {
-      nowLine.classList.add("is-empty");
-      nowLine.textContent = t("mobile_no_now_playing");
-    }
-
-    body.appendChild(topLine);
-    body.appendChild(nowLine);
-    row.appendChild(logoWrap);
-    row.appendChild(body);
-
-    row.onclick = () => {
-      const cb = sheetState.onSelect;
-      closeMobileChannelSheet();
-      cb?.(ch.id);
-    };
-
-    frag.appendChild(row);
-  });
-
-  listEl.appendChild(frag);
+  const activeIdx = filtered.findIndex((c) => c.id === sheetState.activeChannelId);
+  if (activeIdx !== -1) {
+    listEl.scrollTop = Math.max(0, activeIdx * sheetState.rowHeight - 160);
+    updateSheetVirtualWindow();
+  }
 }
 
 export async function openMobileChannelSheet({

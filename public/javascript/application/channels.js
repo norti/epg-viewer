@@ -44,6 +44,9 @@ export async function openMissingLogosModal(sourceId, onStatsChanged) {
   let items = [];
   let isClosed = false;
   let missingSearchCtrl = null;
+  const PAGE_SIZE = 80;
+  let activeFiltered = [];
+  let renderedCount = 0;
 
   const updateCountBadge = () => {
     if (!countBadge) return;
@@ -106,7 +109,111 @@ export async function openMissingLogosModal(sourceId, onStatsChanged) {
       });
     }
     if (touched) {
-      renderEPG();
+      renderEPG({ preserveScroll: true });
+    }
+  };
+
+  const createMissingLogoRow = (item) => {
+    const row = document.createElement("div");
+    row.className = `missing-logo-item${item.selectedUrl ? " is-assigned" : ""}`;
+    row.dataset.key = item.key;
+
+    row.innerHTML = `
+      <div class="missing-logo-preview"></div>
+      <div class="missing-logo-info">
+        <div class="missing-logo-header-line">
+          <span class="missing-logo-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+          <span class="channel-order-source-badge" title="${escapeHtml(item.sourceName)}">${escapeHtml(item.sourceName)}</span>
+        </div>
+        <div class="missing-logo-url${item.selectedUrl ? "" : " u-hidden"}" title="${escapeHtml(item.selectedUrl || "")}">${escapeHtml(item.selectedUrl || "")}</div>
+      </div>
+      <div class="missing-logo-actions">
+        <button type="button" class="btn btn-blue btn-icon-only btn-missing-logo-search" title="${escapeHtml(t("btn_search_logo_title"))}">${iconHtml("photo-search", 15)}</button>
+      </div>
+    `;
+
+    const previewEl = row.querySelector(".missing-logo-preview");
+    const urlEl = row.querySelector(".missing-logo-url");
+    const searchBtn = row.querySelector(".btn-missing-logo-search");
+
+    renderPreview(previewEl, item);
+
+    searchBtn.onclick = async (e) => {
+      e.stopPropagation();
+      const selectedUrl = await openLogoSearchModal(
+        item.name,
+        item.countryCode || "HU",
+      );
+      if (!selectedUrl || isClosed) return;
+
+      searchBtn.disabled = true;
+      try {
+        await invoke("set_channel_logo", {
+          sourceId: item.sourceId,
+          channelId: item.id,
+          logoUrl: selectedUrl,
+        });
+      } catch (err) {
+        searchBtn.disabled = false;
+        await showAlert(t("alert_error_title"), String(err));
+        return;
+      }
+      searchBtn.disabled = false;
+
+      item.selectedUrl = selectedUrl;
+      item.cachedData = null;
+      item.loadingPreview = true;
+
+      row.classList.add("is-assigned");
+      if (urlEl) {
+        urlEl.textContent = selectedUrl;
+        urlEl.title = selectedUrl;
+        urlEl.classList.remove("u-hidden");
+      }
+      renderPreview(previewEl, item);
+      updateCountBadge();
+
+      syncEpgChannelLogo(item, selectedUrl, null);
+      if (typeof onStatsChanged === "function") {
+        onStatsChanged();
+      }
+
+      try {
+        const dataUri = await invoke("cache_logo", { url: selectedUrl });
+        if (item.selectedUrl !== selectedUrl) return;
+        item.cachedData = dataUri || null;
+        item.loadingPreview = false;
+        if (!isClosed && previewEl.isConnected) {
+          renderPreview(previewEl, item);
+        }
+        syncEpgChannelLogo(item, selectedUrl, item.cachedData);
+      } catch (_) {
+        if (item.selectedUrl !== selectedUrl) return;
+        item.loadingPreview = false;
+        if (!isClosed && previewEl.isConnected) {
+          renderPreview(previewEl, item);
+        }
+      }
+    };
+
+    return row;
+  };
+
+  const appendNextChunk = () => {
+    if (renderedCount >= activeFiltered.length) return;
+    const sliceEnd = Math.min(activeFiltered.length, renderedCount + PAGE_SIZE);
+    const frag = document.createDocumentFragment();
+    for (let i = renderedCount; i < sliceEnd; i++) {
+      frag.appendChild(createMissingLogoRow(activeFiltered[i]));
+    }
+    listEl.appendChild(frag);
+    renderedCount = sliceEnd;
+  };
+
+  listEl.onscroll = () => {
+    if (renderedCount >= activeFiltered.length) return;
+    if (listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 160) {
+      appendNextChunk();
     }
   };
 
@@ -115,7 +222,7 @@ export async function openMissingLogosModal(sourceId, onStatsChanged) {
     const preparedQuery =
       query && SearchUtils ? SearchUtils.prepareQuery(query) : null;
 
-    const filtered = items.filter((item) => {
+    activeFiltered = items.filter((item) => {
       if (!query) return true;
       if (preparedQuery) {
         return (
@@ -130,107 +237,26 @@ export async function openMissingLogosModal(sourceId, onStatsChanged) {
     });
 
     listEl.innerHTML = "";
+    listEl.scrollTop = 0;
+    renderedCount = 0;
 
     if (items.length === 0) {
       listEl.innerHTML = `<div class="missing-logos-empty">${escapeHtml(t("logos_no_missing"))}</div>`;
       return;
     }
 
-    if (filtered.length === 0) {
+    if (activeFiltered.length === 0) {
       listEl.innerHTML = `<div class="missing-logos-empty">${escapeHtml(t("no_channels_match_filter"))}</div>`;
       return;
     }
 
-    filtered.forEach((item) => {
-      const row = document.createElement("div");
-      row.className = `missing-logo-item${item.selectedUrl ? " is-assigned" : ""}`;
-      row.dataset.key = item.key;
-
-      row.innerHTML = `
-        <div class="missing-logo-preview"></div>
-        <div class="missing-logo-info">
-          <div class="missing-logo-header-line">
-            <span class="missing-logo-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
-            <span class="channel-order-source-badge" title="${escapeHtml(item.sourceName)}">${escapeHtml(item.sourceName)}</span>
-          </div>
-          <div class="missing-logo-url${item.selectedUrl ? "" : " u-hidden"}" title="${escapeHtml(item.selectedUrl || "")}">${escapeHtml(item.selectedUrl || "")}</div>
-        </div>
-        <div class="missing-logo-actions">
-          <button type="button" class="btn btn-blue btn-icon-only btn-missing-logo-search" title="${escapeHtml(t("btn_search_logo_title"))}">${iconHtml("photo-search", 15)}</button>
-        </div>
-      `;
-
-      const previewEl = row.querySelector(".missing-logo-preview");
-      const urlEl = row.querySelector(".missing-logo-url");
-      const searchBtn = row.querySelector(".btn-missing-logo-search");
-
-      renderPreview(previewEl, item);
-
-      searchBtn.onclick = async (e) => {
-        e.stopPropagation();
-        const selectedUrl = await openLogoSearchModal(
-          item.name,
-          item.countryCode || "HU",
-        );
-        if (!selectedUrl || isClosed) return;
-
-        searchBtn.disabled = true;
-        try {
-          await invoke("set_channel_logo", {
-            sourceId: item.sourceId,
-            channelId: item.id,
-            logoUrl: selectedUrl,
-          });
-        } catch (err) {
-          searchBtn.disabled = false;
-          await showAlert(t("alert_error_title"), String(err));
-          return;
-        }
-        searchBtn.disabled = false;
-
-        item.selectedUrl = selectedUrl;
-        item.cachedData = null;
-        item.loadingPreview = true;
-
-        row.classList.add("is-assigned");
-        if (urlEl) {
-          urlEl.textContent = selectedUrl;
-          urlEl.title = selectedUrl;
-          urlEl.classList.remove("u-hidden");
-        }
-        renderPreview(previewEl, item);
-        updateCountBadge();
-
-        syncEpgChannelLogo(item, selectedUrl, null);
-        if (typeof onStatsChanged === "function") {
-          onStatsChanged();
-        }
-
-        try {
-          const dataUri = await invoke("cache_logo", { url: selectedUrl });
-          if (item.selectedUrl !== selectedUrl) return;
-          item.cachedData = dataUri || null;
-          item.loadingPreview = false;
-          if (!isClosed && previewEl.isConnected) {
-            renderPreview(previewEl, item);
-          }
-          syncEpgChannelLogo(item, selectedUrl, item.cachedData);
-        } catch (_) {
-          if (item.selectedUrl !== selectedUrl) return;
-          item.loadingPreview = false;
-          if (!isClosed && previewEl.isConnected) {
-            renderPreview(previewEl, item);
-          }
-        }
-      };
-
-      listEl.appendChild(row);
-    });
+    appendNextChunk();
   };
 
   const closeModal = () => {
     if (isClosed) return;
     isClosed = true;
+    listEl.onscroll = null;
     modal.classList.add("u-hidden");
     modal.classList.remove("active");
     modal.onclick = null;
@@ -300,13 +326,17 @@ export async function openMissingLogosModal(sourceId, onStatsChanged) {
 }
 
 let isAutoMatchRunning = false;
+let isLogoCachingRunning = false;
 
 export async function loadChannelLogosTab() {
   const select = document.getElementById("logoSourceSelect");
   const showMissingBtn = document.getElementById("showMissingLogosBtn");
+  const cacheLogosBtn = document.getElementById("cacheSourceLogosBtn");
   const autoMatchBtn = document.getElementById("autoMatchLogosBtn");
+  const clearLogoUrlsBtn = document.getElementById("clearSourceLogoUrlsBtn");
   const statsTotal = document.getElementById("logoStatTotal");
   const statsWith = document.getElementById("logoStatWithLogo");
+  const statsUncached = document.getElementById("logoStatUncached");
   const statsMissing = document.getElementById("logoStatMissing");
   const progressContainer = document.getElementById("logosProgressContainer");
   const progressFill = document.getElementById("logosProgressFill");
@@ -340,6 +370,8 @@ export async function loadChannelLogosTab() {
     select.value = "__ALL_SOURCES__";
   }
 
+  let lastLogoStats = null;
+
   const updateStats = async () => {
     const targetSource =
       select.value === "__ALL_SOURCES__" ? null : select.value;
@@ -347,13 +379,22 @@ export async function loadChannelLogosTab() {
       const stats = await invoke("get_channel_logo_stats", {
         sourceId: targetSource,
       });
+      lastLogoStats = stats;
       statsTotal.textContent = stats.totalChannels;
       statsWith.textContent = stats.withLogoCount;
+      if (statsUncached) {
+        statsUncached.textContent = stats.uncachedLogoCount ?? 0;
+      }
       statsMissing.textContent = stats.missingLogoCount;
-      if (!isAutoMatchRunning) {
+      if (!isAutoMatchRunning && !isLogoCachingRunning) {
         const noMissing = stats.missingLogoCount === 0;
+        const noUncached = (stats.uncachedLogoCount ?? 0) === 0;
+        const hasAssignedUrls =
+          Math.max(0, (stats.totalChannels || 0) - (stats.missingLogoCount || 0)) > 0;
         autoMatchBtn.disabled = noMissing;
         if (showMissingBtn) showMissingBtn.disabled = noMissing;
+        if (cacheLogosBtn) cacheLogosBtn.disabled = noUncached;
+        if (clearLogoUrlsBtn) clearLogoUrlsBtn.disabled = !hasAssignedUrls;
       }
     } catch (e) {
       console.error("Hiba a statisztika lekérésekor:", e);
@@ -361,11 +402,255 @@ export async function loadChannelLogosTab() {
   };
 
   select.onchange = () => {
-    if (isAutoMatchRunning) return;
+    if (isAutoMatchRunning || isLogoCachingRunning) return;
     progressContainer.classList.add("u-hidden");
     resultsContainer.classList.add("u-hidden");
     updateStats();
   };
+
+  const setCacheLogosRunningState = (running) => {
+    isLogoCachingRunning = running;
+    if (!cacheLogosBtn) return;
+    if (running) {
+      cacheLogosBtn.className = "btn btn-red";
+      cacheLogosBtn.disabled = false;
+      cacheLogosBtn.innerHTML = `<span data-icon="stop" data-icon-size="15">${iconHtml("stop", 15)}</span><span data-i18n="btn_stop_cache_logos">${escapeHtml(t("btn_stop_cache_logos"))}</span>`;
+      select.disabled = true;
+      autoMatchBtn.disabled = true;
+      if (showMissingBtn) showMissingBtn.disabled = true;
+      if (clearLogoUrlsBtn) clearLogoUrlsBtn.disabled = true;
+    } else {
+      cacheLogosBtn.className = "btn btn-blue";
+      cacheLogosBtn.innerHTML = `<span data-icon="download" data-icon-size="15">${iconHtml("download", 15)}</span><span data-i18n="btn_cache_source_logos">${escapeHtml(t("btn_cache_source_logos"))}</span>`;
+      select.disabled = false;
+    }
+  };
+
+  if (cacheLogosBtn) {
+    cacheLogosBtn.onclick = async () => {
+      if (isLogoCachingRunning) {
+        isLogoCachingRunning = false;
+        statusText.textContent = t("logos_stopping");
+        cacheLogosBtn.disabled = true;
+        return;
+      }
+
+      const targetSource =
+        select.value === "__ALL_SOURCES__" ? null : select.value;
+
+      let uncachedList = [];
+      try {
+        uncachedList = await invoke("get_uncached_logo_channels", {
+          sourceId: targetSource,
+        });
+      } catch (err) {
+        await showAlert(
+          t("alert_error_title"),
+          `${t("channels_load_error")} ${err}`,
+        );
+        return;
+      }
+
+      if (!uncachedList || uncachedList.length === 0) {
+        await showAlert(
+          t("alert_info_title") || "Info",
+          t("logos_no_uncached"),
+        );
+        await updateStats();
+        return;
+      }
+
+      setCacheLogosRunningState(true);
+      if (isAndroid()) {
+        setSyncWakeLock(true).catch(() => {});
+      }
+
+      let cachedCount = 0;
+      let failedCount = 0;
+      let doneCount = 0;
+      let wasStopped = false;
+      const totalCount = uncachedList.length;
+      let currentWithLogo = parseInt(statsWith.textContent, 10) || 0;
+      let currentUncached =
+        (statsUncached ? parseInt(statsUncached.textContent, 10) : NaN) ||
+        totalCount;
+
+      try {
+        progressContainer.classList.remove("u-hidden");
+        progressFill.style.width = "0%";
+        statusText.textContent = t("logos_caching_progress", {
+          current: 0,
+          total: totalCount,
+          channel: uncachedList[0]?.name || "",
+          done: 0,
+          cached: 0,
+          failed: 0,
+        });
+
+        const BATCH_SIZE = 4;
+        for (let i = 0; i < totalCount; i += BATCH_SIZE) {
+          if (!isLogoCachingRunning) {
+            wasStopped = true;
+            break;
+          }
+          const batch = uncachedList.slice(i, i + BATCH_SIZE);
+          let lastChannelName = batch[batch.length - 1]?.name || "";
+          await Promise.all(
+            batch.map(async (item) => {
+              if (!isLogoCachingRunning) return;
+              try {
+                const uri = await invoke("cache_logo", { url: item.logoUrl });
+                if (uri) {
+                  cachedCount++;
+                  currentWithLogo++;
+                  currentUncached = Math.max(0, currentUncached - 1);
+                  statsWith.textContent = currentWithLogo;
+                  if (statsUncached) {
+                    statsUncached.textContent = currentUncached;
+                  }
+                } else {
+                  failedCount++;
+                }
+              } catch (_) {
+                failedCount++;
+              } finally {
+                doneCount++;
+                lastChannelName = item.name || lastChannelName;
+              }
+            }),
+          );
+
+          const pct = Math.round((doneCount / totalCount) * 100);
+          progressFill.style.width = `${pct}%`;
+          statusText.textContent = t("logos_caching_progress", {
+            current: doneCount,
+            total: totalCount,
+            channel: lastChannelName,
+            done: doneCount,
+            cached: cachedCount,
+            failed: failedCount,
+          });
+        }
+
+        progressFill.style.width = "100%";
+        statusText.textContent = wasStopped
+          ? t("logos_cache_stopped", {
+              count: cachedCount,
+              cached: cachedCount,
+              failed: failedCount,
+            })
+          : t("logos_cache_summary", {
+              total: totalCount,
+              cached: cachedCount,
+              failed: failedCount,
+            });
+
+        invalidateEpgSourceCache(targetSource);
+        invalidateChannelOrderCache(targetSource);
+        clearChannelLogoPreviewCache();
+
+        if (state.currentSourceId) {
+          await fetchEPG({ forceReload: true, skipScrollToNow: true });
+        }
+        await updateStats();
+      } finally {
+        setCacheLogosRunningState(false);
+        await updateStats();
+        if (isAndroid()) {
+          setSyncWakeLock(false).catch(() => {});
+        }
+      }
+    };
+  }
+
+  if (clearLogoUrlsBtn) {
+    clearLogoUrlsBtn.onclick = async () => {
+      if (isAutoMatchRunning || isLogoCachingRunning) return;
+
+      const targetSource =
+        select.value === "__ALL_SOURCES__" ? null : select.value;
+
+      let stats = lastLogoStats;
+      try {
+        stats = await invoke("get_channel_logo_stats", {
+          sourceId: targetSource,
+        });
+        lastLogoStats = stats;
+      } catch (err) {
+        await showAlert(
+          t("alert_error_title"),
+          `${t("channels_load_error")} ${err}`,
+        );
+        return;
+      }
+
+      const assignedCount = Math.max(
+        0,
+        (stats?.totalChannels || 0) - (stats?.missingLogoCount || 0),
+      );
+      if (assignedCount === 0) {
+        await showAlert(
+          t("alert_info_title") || "Info",
+          t("alert_logo_urls_none"),
+        );
+        await updateStats();
+        return;
+      }
+
+      let confirmMsg;
+      if (targetSource) {
+        const srcObj = state.sources.find((s) => s.id === targetSource);
+        const sourceName =
+          srcObj?.name ||
+          select.options[select.selectedIndex]?.textContent ||
+          targetSource;
+        confirmMsg = t("confirm_clear_logo_urls_source", {
+          source: sourceName,
+          count: assignedCount,
+        });
+      } else {
+        confirmMsg = t("confirm_clear_logo_urls_all", {
+          count: assignedCount,
+        });
+      }
+
+      const confirmed = await showConfirm(
+        t("confirm_clear_logo_urls_title"),
+        confirmMsg,
+      );
+      if (!confirmed) return;
+
+      select.disabled = true;
+      clearLogoUrlsBtn.disabled = true;
+      if (showMissingBtn) showMissingBtn.disabled = true;
+      if (cacheLogosBtn) cacheLogosBtn.disabled = true;
+      if (autoMatchBtn) autoMatchBtn.disabled = true;
+
+      try {
+        const clearedCount = await invoke("clear_channel_logo_urls", {
+          sourceId: targetSource,
+        });
+        clearChannelLogoPreviewCache();
+        invalidateChannelOrderCache(targetSource);
+        invalidateEpgSourceCache(targetSource);
+        progressContainer.classList.add("u-hidden");
+        resultsContainer.classList.add("u-hidden");
+        await updateStats();
+        if (state.currentSourceId) {
+          await fetchEPG({ forceReload: true, skipScrollToNow: true });
+        }
+        await showAlert(
+          t("alert_success_title"),
+          t("alert_logo_urls_cleared", { count: clearedCount }),
+        );
+      } catch (err) {
+        await showAlert(t("alert_error_title"), String(err));
+      } finally {
+        select.disabled = false;
+        await updateStats();
+      }
+    };
+  }
 
   if (showMissingBtn) {
     showMissingBtn.onclick = () => {
@@ -384,10 +669,13 @@ export async function loadChannelLogosTab() {
       autoMatchBtn.disabled = false;
       select.disabled = true;
       if (showMissingBtn) showMissingBtn.disabled = true;
+      if (cacheLogosBtn) cacheLogosBtn.disabled = true;
+      if (clearLogoUrlsBtn) clearLogoUrlsBtn.disabled = true;
     } else {
       autoMatchBtn.className = "btn btn-green";
       autoMatchBtn.innerHTML = `<span data-icon="bolt" data-icon-size="15">${iconHtml("bolt", 15)}</span><span data-i18n="btn_auto_match_logos">${escapeHtml(t("btn_auto_match_logos") || "Hiányzó logók automatikus keresése")}</span>`;
       select.disabled = false;
+      if (cacheLogosBtn) cacheLogosBtn.disabled = false;
     }
   };
 
@@ -438,6 +726,8 @@ export async function loadChannelLogosTab() {
 
     // Aktuális számláló értékek beolvasása a valós idejű léptetéshez
     let currentWithLogo = parseInt(statsWith.textContent, 10) || 0;
+    let currentUncached =
+      (statsUncached ? parseInt(statsUncached.textContent, 10) : NaN) || 0;
     let currentMissing =
       parseInt(statsMissing.textContent, 10) || missingChannels.length;
 
@@ -495,10 +785,12 @@ export async function loadChannelLogosTab() {
         if (match) {
           matchedList.push(match);
 
-          // Minden megtalált logó után azonnal frissíti a számlálókat!
-          currentWithLogo++;
+          // Keresési fázisban még csak az URL került beállításra, letöltés a 3. lépésben történik
+          currentUncached++;
           currentMissing = Math.max(0, currentMissing - 1);
-          statsWith.textContent = currentWithLogo;
+          if (statsUncached) {
+            statsUncached.textContent = currentUncached;
+          }
           statsMissing.textContent = currentMissing;
 
           const foundMsg = (
@@ -557,9 +849,11 @@ export async function loadChannelLogosTab() {
           if (match) {
             matchedList.push(match);
 
-            currentWithLogo++;
+            currentUncached++;
             currentMissing = Math.max(0, currentMissing - 1);
-            statsWith.textContent = currentWithLogo;
+            if (statsUncached) {
+              statsUncached.textContent = currentUncached;
+            }
             statsMissing.textContent = currentMissing;
 
             const foundMsg = (
@@ -610,6 +904,14 @@ export async function loadChannelLogosTab() {
             try {
               const dataUri = await invoke("cache_logo", { url: item.logoUrl });
               item.cachedData = dataUri;
+              if (dataUri) {
+                currentWithLogo++;
+                currentUncached = Math.max(0, currentUncached - 1);
+                statsWith.textContent = currentWithLogo;
+                if (statsUncached) {
+                  statsUncached.textContent = currentUncached;
+                }
+              }
             } catch (dlErr) {
               console.warn("Hiba a logó letöltésekor:", item.logoUrl, dlErr);
             } finally {
@@ -713,6 +1015,7 @@ export async function loadChannelLogosTab() {
     await updateStats();
     } finally {
       setButtonRunningState(false);
+      await updateStats();
       if (isAndroid()) {
         setSyncWakeLock(false).catch(() => {});
       }
@@ -855,10 +1158,6 @@ function setupLogoDeduplicationHandlers() {
 
 let currentSettingsPresets = [];
 let currentChannelOrderList = [];
-let channelLogoPreviewObserver = null;
-const channelLogoPreviewQueue = [];
-let activeChannelLogoLoads = 0;
-const MAX_CONCURRENT_CHANNEL_LOGOS = 4;
 const resolvedChannelLogoCache = new Map();
 
 export function clearChannelLogoPreviewCache() {
@@ -899,132 +1198,55 @@ function syncCachedLogoToEpgState(ch, dataUri) {
   }
 }
 
-function pumpChannelLogoQueue() {
-  while (
-    activeChannelLogoLoads < MAX_CONCURRENT_CHANNEL_LOGOS &&
-    channelLogoPreviewQueue.length > 0
-  ) {
-    const task = channelLogoPreviewQueue.shift();
-    if (!task || !task.previewEl.isConnected) continue;
-    const expectedUrl = (task.ch.customIcon || task.ch.icon || "").trim();
-    if (expectedUrl !== task.url) continue;
-
-    activeChannelLogoLoads++;
-    (async () => {
-      try {
-        let dataUri = resolvedChannelLogoCache.get(task.url);
-        if (!dataUri) {
-          dataUri = await invoke("cache_logo", { url: task.url });
-          if (dataUri) {
-            if (resolvedChannelLogoCache.size > 400) {
-              const firstKey = resolvedChannelLogoCache.keys().next().value;
-              resolvedChannelLogoCache.delete(firstKey);
-            }
-            resolvedChannelLogoCache.set(task.url, dataUri);
-          }
-        }
-        const currentUrl = (task.ch.customIcon || task.ch.icon || "").trim();
-        if (currentUrl !== task.url) return;
-        if (dataUri) {
-          task.ch.iconFailed = false;
-          syncCachedLogoToEpgState(task.ch, dataUri);
-          if (task.previewEl.isConnected) {
-            setLogoPreviewImg(task.previewEl, dataUri);
-          }
-          if (task.rerenderEpg) {
-            renderEPG();
-          }
-        } else if (task.previewEl.isConnected) {
-          task.previewEl.innerHTML = getTvPlaceholderHtml();
-        }
-      } catch (_) {
-        const currentUrl = (task.ch.customIcon || task.ch.icon || "").trim();
-        if (currentUrl === task.url) {
-          task.ch.iconFailed = true;
-          if (task.previewEl.isConnected) {
-            task.previewEl.innerHTML = getTvPlaceholderHtml();
-          }
-        }
-      } finally {
-        activeChannelLogoLoads--;
-        pumpChannelLogoQueue();
-      }
-    })();
-  }
-}
-
-function ensureChannelLogoObserver(rootEl) {
-  if (channelLogoPreviewObserver) {
-    channelLogoPreviewObserver.disconnect();
-  }
-  channelLogoPreviewObserver = new IntersectionObserver(
-    (entries) => {
-      entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
-        const previewEl = entry.target;
-        channelLogoPreviewObserver.unobserve(previewEl);
-        const task = previewEl._logoTask;
-        if (task) {
-          delete previewEl._logoTask;
-          channelLogoPreviewQueue.push(task);
-          pumpChannelLogoQueue();
-        }
-      });
-    },
-    { root: rootEl || null, rootMargin: "200px", threshold: 0.01 },
-  );
-}
-
 function renderChannelLogoPreview(previewEl, ch, options = {}) {
   if (!previewEl) return;
-  delete previewEl._logoTask;
 
   const rawUrl = (ch.customIcon || ch.icon || "").trim();
   const cachedSrc = (ch.cachedIcon || "").trim();
 
   if (cachedSrc) {
     setLogoPreviewImg(previewEl, cachedSrc, () => {
-      if (rawUrl && rawUrl !== cachedSrc) {
-        setLogoPreviewImg(previewEl, rawUrl);
-      } else {
-        previewEl.innerHTML = getTvPlaceholderHtml();
-      }
+      previewEl.innerHTML = getTvPlaceholderHtml();
     });
     return;
   }
 
-  if (!rawUrl || (ch.iconFailed && !options.immediate)) {
-    previewEl.innerHTML = getTvPlaceholderHtml();
-    return;
-  }
-
-  if (resolvedChannelLogoCache.has(rawUrl)) {
+  if (rawUrl && resolvedChannelLogoCache.has(rawUrl)) {
     const dataUri = resolvedChannelLogoCache.get(rawUrl);
     syncCachedLogoToEpgState(ch, dataUri);
     setLogoPreviewImg(previewEl, dataUri);
-    if (options.rerenderEpg) renderEPG();
+    if (options.rerenderEpg) renderEPG({ preserveScroll: true });
     return;
   }
 
-  if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
+  // Never automatically download external HTTP/HTTPS logos while browsing Settings -> Channels.
+  if (
+    options.immediate &&
+    rawUrl &&
+    (rawUrl.startsWith("http://") || rawUrl.startsWith("https://"))
+  ) {
     previewEl.innerHTML = getTvPlaceholderHtml();
-    const task = {
-      previewEl,
-      ch,
-      url: rawUrl,
-      rerenderEpg: !!options.rerenderEpg,
-    };
-    if (options.immediate || !channelLogoPreviewObserver) {
-      channelLogoPreviewQueue.push(task);
-      pumpChannelLogoQueue();
-    } else {
-      previewEl._logoTask = task;
-      channelLogoPreviewObserver.observe(previewEl);
-    }
+    invoke("cache_logo", { url: rawUrl })
+      .then((dataUri) => {
+        const currentUrl = (ch.customIcon || ch.icon || "").trim();
+        if (currentUrl !== rawUrl || !dataUri) return;
+        resolvedChannelLogoCache.set(rawUrl, dataUri);
+        ch.iconFailed = false;
+        syncCachedLogoToEpgState(ch, dataUri);
+        if (previewEl.isConnected) {
+          setLogoPreviewImg(previewEl, dataUri);
+        }
+        if (options.rerenderEpg) {
+          renderEPG({ preserveScroll: true });
+        }
+      })
+      .catch(() => {
+        ch.iconFailed = true;
+      });
     return;
   }
 
-  setLogoPreviewImg(previewEl, rawUrl);
+  previewEl.innerHTML = getTvPlaceholderHtml();
 }
 
 async function applyFullChannelOrder(targetSourceId, orderedIds) {
@@ -1324,31 +1546,58 @@ if (sortSourceAzBtn) {
 }
 }
 
-function setupChannelOrderPointerDrag(item, handle, container, updateAndSave) {
+let channelOrderRenderSeq = 0;
+const channelOrderBoundScrollEls = new WeakSet();
+let channelOrderResizeBound = false;
+
+let channelOrderVirtual = {
+  filtered: [],
+  sourceChannels: [],
+  targetSourceId: "",
+  filterMode: "",
+  searchQuery: "",
+  rowHeight: 126,
+  container: null,
+  contentArea: null,
+  canvas: null,
+  mounted: new Map(),
+  pinnedId: null,
+  scrollEl: null,
+  rafId: null,
+};
+
+function setupChannelOrderPointerDrag(
+  item,
+  handle,
+  ch,
+  getFilteredIdx,
+  commitReorder,
+) {
   handle.addEventListener("pointerdown", (e) => {
     if (isAndroid() || e.button !== 0) return;
+    const fromIdx = getFilteredIdx();
+    if (fromIdx < 0) return;
+
+    channelOrderVirtual.pinnedId = ch.id;
     item.classList.add("dragging");
+    let hoverIdx = fromIdx;
     try {
       handle.setPointerCapture(e.pointerId);
     } catch (_err) {}
 
     const onPointerMove = (moveEvent) => {
-      const targetEl = document
-        .elementFromPoint(moveEvent.clientX, moveEvent.clientY)
-        ?.closest(".channel-order-item");
-      if (
-        targetEl &&
-        targetEl !== item &&
-        targetEl.parentElement === container
-      ) {
-        const rect = targetEl.getBoundingClientRect();
-        const midY = rect.top + rect.height / 2;
-        if (moveEvent.clientY < midY) {
-          container.insertBefore(item, targetEl);
-        } else {
-          container.insertBefore(item, targetEl.nextSibling);
-        }
-      }
+      const canvas = channelOrderVirtual.canvas;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const rawIdx = Math.floor(
+        (moveEvent.clientY - rect.top) / channelOrderVirtual.rowHeight,
+      );
+      hoverIdx = Math.max(
+        0,
+        Math.min(channelOrderVirtual.filtered.length - 1, rawIdx),
+      );
+      item.style.zIndex = "5";
+      item.style.top = `${hoverIdx * channelOrderVirtual.rowHeight}px`;
     };
 
     const onPointerUp = async (upEvent) => {
@@ -1361,7 +1610,14 @@ function setupChannelOrderPointerDrag(item, handle, container, updateAndSave) {
       } catch (_err) {}
 
       item.classList.remove("dragging");
-      await updateAndSave();
+      item.style.zIndex = "";
+      channelOrderVirtual.pinnedId = null;
+
+      if (hoverIdx !== fromIdx) {
+        await commitReorder(fromIdx, hoverIdx);
+      } else {
+        updateChannelOrderVirtualWindow();
+      }
     };
 
     document.addEventListener("pointermove", onPointerMove);
@@ -1420,7 +1676,91 @@ if (channelSearchInput) {
 });
 }
 
+let channelOrderVirtualRenderItemFn = null;
+
+function resolveChannelOrderScrollEl(container, contentArea) {
+  if (!container) return contentArea || null;
+  try {
+    const oy = window.getComputedStyle(container).overflowY;
+    if (oy === "auto" || oy === "scroll") {
+      return container;
+    }
+  } catch (_) {}
+  return contentArea || container;
+}
+
+function scheduleChannelOrderVirtualRefresh() {
+  if (channelOrderVirtual.rafId !== null) return;
+  channelOrderVirtual.rafId = requestAnimationFrame(() => {
+    channelOrderVirtual.rafId = null;
+    updateChannelOrderVirtualWindow();
+  });
+}
+
+function updateChannelOrderVirtualWindow() {
+  const vs = channelOrderVirtual;
+  if (!vs.canvas || !channelOrderVirtualRenderItemFn) return;
+  const total = vs.filtered.length;
+  if (total === 0) return;
+
+  const scrollEl =
+    resolveChannelOrderScrollEl(vs.container, vs.contentArea) || vs.scrollEl;
+  if (!scrollEl) return;
+  vs.scrollEl = scrollEl;
+
+  const containerRect = vs.canvas.getBoundingClientRect();
+  const scrollRect = scrollEl.getBoundingClientRect();
+  const relTop = Math.max(0, scrollRect.top - containerRect.top);
+  const viewH = scrollEl.clientHeight || 600;
+  const rowH = vs.rowHeight;
+  const OVERSCAN = 6;
+
+  const startIdx = Math.max(0, Math.floor(relTop / rowH) - OVERSCAN);
+  const endIdx = Math.min(total - 1, Math.floor((relTop + viewH) / rowH) + OVERSCAN);
+
+  const keepIdxById = new Map();
+  for (let i = startIdx; i <= endIdx; i++) {
+    keepIdxById.set(vs.filtered[i].id, i);
+  }
+  if (vs.pinnedId) {
+    const pIdx = vs.filtered.findIndex((c) => c.id === vs.pinnedId);
+    if (pIdx !== -1 && !keepIdxById.has(vs.pinnedId)) {
+      keepIdxById.set(vs.pinnedId, pIdx);
+    }
+  }
+
+  for (const [id, el] of vs.mounted.entries()) {
+    if (!keepIdxById.has(id)) {
+      el.remove();
+      vs.mounted.delete(id);
+    }
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const [id, idx] of keepIdxById.entries()) {
+    let el = vs.mounted.get(id);
+    if (!el) {
+      el = channelOrderVirtualRenderItemFn(vs.filtered[idx], idx);
+      el.style.position = "absolute";
+      el.style.left = "0";
+      el.style.right = "0";
+      el.style.marginBottom = "0";
+      el.style.top = `${idx * rowH}px`;
+      vs.mounted.set(id, el);
+      frag.appendChild(el);
+    } else if (vs.pinnedId !== id) {
+      el.style.top = `${idx * rowH}px`;
+      const idxEl = el.querySelector(".order-index");
+      if (idxEl) idxEl.textContent = idx + 1;
+    }
+  }
+  if (frag.childNodes.length > 0) {
+    vs.canvas.appendChild(frag);
+  }
+}
+
 export async function renderChannelOrderList() {
+  const seq = ++channelOrderRenderSeq;
   const select = document.getElementById("channelOrderSourceSelect");
   const targetSourceId =
     select?.value ||
@@ -1434,9 +1774,20 @@ export async function renderChannelOrderList() {
   if (!container) return;
 
   if (!targetSourceId) {
+    channelOrderVirtual.filtered = [];
+    channelOrderVirtual.canvas = null;
+    channelOrderVirtual.mounted.clear();
     container.innerHTML = `<p class="empty-list-message">${t("no_sources_available")}</p>`;
     return;
   }
+
+  const isSameView =
+    targetSourceId === channelOrderVirtual.targetSourceId &&
+    channelFilterMode === channelOrderVirtual.filterMode &&
+    channelSearchQuery === channelOrderVirtual.searchQuery;
+  const savedContainerScroll = isSameView ? container.scrollTop : 0;
+  const savedContentAreaScroll =
+    isSameView && contentArea ? contentArea.scrollTop : 0;
 
   let sourceChannels = [];
   if (
@@ -1449,23 +1800,39 @@ export async function renderChannelOrderList() {
   } else if (channelOrderSourceCache.has(targetSourceId)) {
     sourceChannels = channelOrderSourceCache.get(targetSourceId);
   } else {
+    channelOrderVirtual.filtered = [];
+    channelOrderVirtual.canvas = null;
+    channelOrderVirtual.mounted.clear();
+    container.innerHTML = `<p class="empty-list-message"><span class="spinner-small"></span> ${escapeHtml(t("status_loading"))}</p>`;
     try {
       const channels = await invoke("get_source_channels", {
         sourceId: targetSourceId,
       });
+      if (seq !== channelOrderRenderSeq) return;
       sourceChannels = channels || [];
       channelOrderSourceCache.set(targetSourceId, sourceChannels);
     } catch (err) {
+      if (seq !== channelOrderRenderSeq) return;
       console.error("Failed to load channels for order list:", err);
       sourceChannels = [];
     }
   }
 
-  const savedContainerScroll = container.scrollTop;
-  const savedContentAreaScroll = contentArea ? contentArea.scrollTop : 0;
+  if (seq !== channelOrderRenderSeq) return;
+
+  if (SearchUtils) {
+    for (const ch of sourceChannels) {
+      if (ch._normName === undefined) {
+        ch._normName = SearchUtils.normalizeText(ch.name || "");
+        ch._normOrig = ch.originalName ? SearchUtils.normalizeText(ch.originalName) : "";
+        ch._normSrc = ch.sourceName ? SearchUtils.normalizeText(ch.sourceName) : "";
+      }
+    }
+  }
+
   currentChannelOrderList = sourceChannels;
-  channelLogoPreviewQueue.length = 0;
-  ensureChannelLogoObserver(container);
+  channelOrderVirtual.mounted.clear();
+  channelOrderVirtual.canvas = null;
   container.innerHTML = "";
 
   if (sourceChannels.length === 0) {
@@ -1484,11 +1851,11 @@ export async function renderChannelOrderList() {
     if (channelFilterMode === "hidden" && !ch.isHidden) return false;
     if (channelSearchQuery) {
       const nameMatch = channelOrderQuery
-        ? SearchUtils.matchPrepared(ch.name, channelOrderQuery) ||
+        ? SearchUtils.matchPrepared(ch._normName || ch.name || "", channelOrderQuery) ||
           (ch.originalName &&
-            SearchUtils.matchPrepared(ch.originalName, channelOrderQuery)) ||
+            SearchUtils.matchPrepared(ch._normOrig || ch.originalName, channelOrderQuery)) ||
           (ch.sourceName &&
-            SearchUtils.matchPrepared(ch.sourceName, channelOrderQuery))
+            SearchUtils.matchPrepared(ch._normSrc || ch.sourceName, channelOrderQuery))
         : fuzzySearchMatch(ch.name, channelSearchQuery);
       const idMatch = String(ch.id || "")
         .toLowerCase()
@@ -1503,22 +1870,26 @@ export async function renderChannelOrderList() {
     return;
   }
 
-  const updateAndSave = async () => {
-    const reorderedItems = Array.from(
-      container.querySelectorAll(".channel-order-item"),
-    );
-    const reorderedIds = reorderedItems.map((el, i) => {
-      const idxEl = el.querySelector(".order-index");
-      if (idxEl) idxEl.textContent = i + 1;
-      return el.dataset.channelId;
-    });
+  const commitReorder = async (fromFilteredIdx, toFilteredIdx) => {
+    if (
+      fromFilteredIdx < 0 ||
+      toFilteredIdx < 0 ||
+      fromFilteredIdx >= filteredChannels.length ||
+      toFilteredIdx >= filteredChannels.length ||
+      fromFilteredIdx === toFilteredIdx
+    ) {
+      return;
+    }
+    const visibleBefore = filteredChannels.map((c) => c.id);
+    const [moved] = filteredChannels.splice(fromFilteredIdx, 1);
+    filteredChannels.splice(toFilteredIdx, 0, moved);
+    const reorderedIds = filteredChannels.map((c) => c.id);
 
     let newOrder = [];
     if (channelFilterMode === "all" && !channelSearchQuery) {
       newOrder = reorderedIds;
     } else {
-      // Preserve filtered-out channels in their existing slots and reorder only the visible items
-      const visibleSet = new Set(reorderedIds);
+      const visibleSet = new Set(visibleBefore);
       let visCursor = 0;
       newOrder = sourceChannels.map((c) =>
         visibleSet.has(c.id) ? reorderedIds[visCursor++] : c.id,
@@ -1526,12 +1897,10 @@ export async function renderChannelOrderList() {
     }
 
     await applyFullChannelOrder(targetSourceId, newOrder);
+    renderChannelOrderList();
   };
 
-  const listFrag = document.createDocumentFragment();
-  const logoPreviewsToRender = [];
-
-  filteredChannels.forEach((ch, idx) => {
+  const buildOrderRowItem = (ch, idx) => {
     const actualSourceId =
       ch.sourceId ||
       (ch.id.includes("::") ? ch.id.split("::")[0] : targetSourceId);
@@ -1590,7 +1959,8 @@ export async function renderChannelOrderList() {
             </div>
           `;
 
-    // Kedvenc kapcsoló
+    renderChannelLogoPreview(item.querySelector(".channel-order-logo-preview"), ch);
+
     item.querySelector(".btn-channel-fav").onclick = async (e) => {
       e.stopPropagation();
       const newFav = await invoke("toggle_channel_favorite", {
@@ -1619,14 +1989,13 @@ export async function renderChannelOrderList() {
           }
         }
         applyActiveSortToEpgChannels();
-        renderEPG();
+        renderEPG({ preserveScroll: true });
       } else if (state.currentSourceId === "__ALL_FAVORITES__") {
         state.settingsEpgDirty = true;
       }
       renderChannelOrderList();
     };
 
-    // Rejtés kapcsoló
     item.querySelector(".btn-channel-hide").onclick = async (e) => {
       e.stopPropagation();
       const newHidden = await invoke("toggle_channel_hidden", {
@@ -1643,36 +2012,16 @@ export async function renderChannelOrderList() {
           if (rawCh) rawCh.isHidden = newHidden;
         }
         applyActiveSortToEpgChannels();
-        renderEPG();
+        renderEPG({ preserveScroll: true });
       } else if (state.currentSourceId === "__ALL_FAVORITES__") {
         state.settingsEpgDirty = true;
       }
       renderChannelOrderList();
     };
 
-    // Együttes mentés (Név és Logó egyszerre)
     const logoInput = item.querySelector(".channel-logo-input");
     const renameInput = item.querySelector(".channel-rename-input");
     const logoSearchBtn = item.querySelector(".btn-channel-logo-search");
-
-    if (logoSearchBtn) {
-      logoSearchBtn.onclick = async (e) => {
-        e.stopPropagation();
-        const queryName =
-          renameInput.value.trim() ||
-          ch.customName ||
-          ch.originalName ||
-          ch.name;
-        const srcObj = state.sources.find((s) => s.id === actualSourceId);
-        const country =
-          ch.countryCode || (srcObj ? srcObj.countryCode : null) || "HU";
-        const selectedUrl = await openLogoSearchModal(queryName, country);
-        if (selectedUrl) {
-          logoInput.value = selectedUrl;
-          saveBoth();
-        }
-      };
-    }
 
     const saveBoth = async () => {
       const newName = renameInput.value.trim();
@@ -1693,6 +2042,9 @@ export async function renderChannelOrderList() {
       ch.customIcon = newLogo || null;
       ch.cachedIcon = null;
       ch.iconFailed = false;
+      ch._normName = SearchUtils
+        ? SearchUtils.normalizeText(ch.customName || ch.originalName || ch.name || "")
+        : (ch.customName || ch.originalName || ch.name || "").toLowerCase();
       invalidateEpgSourceCache(actualSourceId);
 
       if (targetSourceId === state.currentSourceId) {
@@ -1713,12 +2065,11 @@ export async function renderChannelOrderList() {
           rawCh.cachedIcon = null;
         }
         applyActiveSortToEpgChannels();
-        renderEPG();
+        renderEPG({ preserveScroll: true });
       } else if (state.currentSourceId === "__ALL_FAVORITES__") {
         state.settingsEpgDirty = true;
       }
 
-      // Frissítsük közvetlenül a DOM elemet újrarajzolás nélkül, így megmarad a fókusz és a görgetési pozíció
       const nameSpan = item.querySelector(".channel-order-name");
       if (nameSpan) {
         nameSpan.textContent = ch.customName || ch.originalName || ch.name;
@@ -1735,7 +2086,7 @@ export async function renderChannelOrderList() {
       if (actionsWrap) {
         actionsWrap.innerHTML = `
                 <button class="btn-logo-action btn-channel-data-save btn btn-green">${t("btn_rename_save")}</button>
-                ${ch.customName || ch.customIcon ? `<button class="btn-logo-action btn-channel-data-reset btn btn-red btn-icon-only" title="${t("btn_rename_reset")}">${iconHtml("x", 13)}</button>` : ""}
+                ${ch.customName || ch.customIcon ? `<button class="btn-logo-action btn-channel-data-reset btn btn-red btn-icon-only" title="${escapeHtml(t("btn_rename_reset"))}">${iconHtml("x", 13)}</button>` : ""}
               `;
         const newSaveBtn = actionsWrap.querySelector(".btn-channel-data-save");
         if (newSaveBtn)
@@ -1743,9 +2094,7 @@ export async function renderChannelOrderList() {
             e.stopPropagation();
             saveBoth();
           };
-        const newResetBtn = actionsWrap.querySelector(
-          ".btn-channel-data-reset",
-        );
+        const newResetBtn = actionsWrap.querySelector(".btn-channel-data-reset");
         if (newResetBtn)
           newResetBtn.onclick = (e) => {
             e.stopPropagation();
@@ -1770,6 +2119,9 @@ export async function renderChannelOrderList() {
       ch.customIcon = null;
       ch.cachedIcon = null;
       ch.iconFailed = false;
+      ch._normName = SearchUtils
+        ? SearchUtils.normalizeText(ch.originalName || ch.name || "")
+        : (ch.originalName || ch.name || "").toLowerCase();
       invalidateEpgSourceCache(actualSourceId);
 
       if (targetSourceId === state.currentSourceId) {
@@ -1790,7 +2142,7 @@ export async function renderChannelOrderList() {
           }
         }
         applyActiveSortToEpgChannels();
-        renderEPG();
+        renderEPG({ preserveScroll: true });
       } else if (state.currentSourceId === "__ALL_FAVORITES__") {
         state.settingsEpgDirty = true;
       }
@@ -1823,6 +2175,25 @@ export async function renderChannelOrderList() {
       }
     };
 
+    if (logoSearchBtn) {
+      logoSearchBtn.onclick = async (e) => {
+        e.stopPropagation();
+        const queryName =
+          renameInput.value.trim() ||
+          ch.customName ||
+          ch.originalName ||
+          ch.name;
+        const srcObj = state.sources.find((s) => s.id === actualSourceId);
+        const country =
+          ch.countryCode || (srcObj ? srcObj.countryCode : null) || "HU";
+        const selectedUrl = await openLogoSearchModal(queryName, country);
+        if (selectedUrl) {
+          logoInput.value = selectedUrl;
+          saveBoth();
+        }
+      };
+    }
+
     const saveBtn = item.querySelector(".btn-channel-data-save");
     if (saveBtn)
       saveBtn.onclick = (e) => {
@@ -1851,45 +2222,99 @@ export async function renderChannelOrderList() {
       }
     };
 
-    // Nyilakkal mozgatás
     item.querySelector(".btn-up").onclick = (e) => {
       e.stopPropagation();
-      const prev = item.previousElementSibling;
-      if (prev) {
-        container.insertBefore(item, prev);
-        updateAndSave();
+      const curIdx = filteredChannels.findIndex((c) => c.id === ch.id);
+      if (curIdx > 0) {
+        commitReorder(curIdx, curIdx - 1);
       }
     };
 
     item.querySelector(".btn-down").onclick = (e) => {
       e.stopPropagation();
-      const next = item.nextElementSibling;
-      if (next) {
-        container.insertBefore(next, item);
-        updateAndSave();
+      const curIdx = filteredChannels.findIndex((c) => c.id === ch.id);
+      if (curIdx !== -1 && curIdx < filteredChannels.length - 1) {
+        commitReorder(curIdx, curIdx + 1);
       }
     };
 
     const handle = item.querySelector(".drag-handle");
-    setupChannelOrderPointerDrag(item, handle, container, updateAndSave);
-
-    listFrag.appendChild(item);
-    logoPreviewsToRender.push([
-      item.querySelector(".channel-order-logo-preview"),
+    setupChannelOrderPointerDrag(
+      item,
+      handle,
       ch,
-    ]);
+      () => filteredChannels.findIndex((c) => c.id === ch.id),
+      commitReorder,
+    );
+
+    return item;
+  };
+
+  const scrollEl = resolveChannelOrderScrollEl(container, contentArea);
+  const canvas = document.createElement("div");
+  canvas.className = "virtual-order-canvas";
+  canvas.style.position = "relative";
+  canvas.style.height = `${filteredChannels.length * channelOrderVirtual.rowHeight}px`;
+  container.appendChild(canvas);
+
+  channelOrderVirtual.filtered = filteredChannels;
+  channelOrderVirtual.sourceChannels = sourceChannels;
+  channelOrderVirtual.targetSourceId = targetSourceId;
+  channelOrderVirtual.filterMode = channelFilterMode;
+  channelOrderVirtual.searchQuery = channelSearchQuery;
+  channelOrderVirtual.container = container;
+  channelOrderVirtual.contentArea = contentArea;
+  channelOrderVirtual.canvas = canvas;
+  channelOrderVirtual.scrollEl = scrollEl;
+  channelOrderVirtualRenderItemFn = buildOrderRowItem;
+
+  [container, contentArea].forEach((el) => {
+    if (el && !channelOrderBoundScrollEls.has(el)) {
+      channelOrderBoundScrollEls.add(el);
+      el.addEventListener("scroll", scheduleChannelOrderVirtualRefresh, {
+        passive: true,
+      });
+    }
   });
-
-  container.appendChild(listFrag);
-  for (const [previewEl, ch] of logoPreviewsToRender) {
-    renderChannelLogoPreview(previewEl, ch);
+  if (!channelOrderResizeBound) {
+    channelOrderResizeBound = true;
+    window.addEventListener(
+      "resize",
+      () => {
+        if (document.querySelector("#tabPaneChannels.active")) {
+          scheduleChannelOrderVirtualRefresh();
+        }
+      },
+      { passive: true },
+    );
   }
 
-  if (savedContainerScroll > 0) {
-    container.scrollTop = savedContainerScroll;
+  if (isSameView) {
+    if (savedContainerScroll > 0) container.scrollTop = savedContainerScroll;
+    if (savedContentAreaScroll > 0 && contentArea) {
+      contentArea.scrollTop = savedContentAreaScroll;
+    }
+  } else {
+    container.scrollTop = 0;
+    if (scrollEl === contentArea && contentArea) {
+      contentArea.scrollTop = 0;
+    }
   }
-  if (savedContentAreaScroll > 0 && contentArea) {
-    contentArea.scrollTop = savedContentAreaScroll;
+
+  updateChannelOrderVirtualWindow();
+
+  const firstMounted = canvas.querySelector(".channel-order-item");
+  if (firstMounted) {
+    const measured = Math.ceil(firstMounted.offsetHeight) + 8;
+    if (measured > 60 && Math.abs(measured - channelOrderVirtual.rowHeight) >= 2) {
+      channelOrderVirtual.rowHeight = measured;
+      canvas.style.height = `${filteredChannels.length * measured}px`;
+      updateChannelOrderVirtualWindow();
+    }
+  }
+
+  if (scrollEl && scrollEl.clientHeight === 0) {
+    requestAnimationFrame(() => updateChannelOrderVirtualWindow());
   }
 }
 

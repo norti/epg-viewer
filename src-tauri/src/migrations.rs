@@ -23,6 +23,7 @@ pub const MIGRATIONS: &[MigFn] = &[
     migrate_v14,
     migrate_v15,
     migrate_v16,
+    migrate_v17,
 ];
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
@@ -85,6 +86,7 @@ pub fn run_migrations(conn: &Connection, db_path: Option<&Path>) -> Result<(), S
         if let Some(suffix) = backup_suffix {
             if let Some(path) = db_path {
                 if path.exists() {
+                    let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", []);
                     backup_path = Some(backup_db_file(path, suffix)?);
                 }
             }
@@ -836,6 +838,34 @@ fn migrate_v16(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// v17 optimizes indexes for large EPG sources:
+///  * `idx_channels_source` on `channels(source_id, id)` for fast source lookups, counts, and covering EXISTS checks
+///  * `idx_prog_viewport` on `programmes(source_id, channel_id, start_ts, stop_ts)` for windowing and per-channel day queries
+///  * `idx_prog_src_ts` on `programmes(source_id, start_ts, stop_ts)` for date bounds, search, and now-playing queries
+///  * Drops unused/redundant indexes (`idx_prog_time`, `idx_prog_src_ch`, `idx_cus_src_ch`, `idx_ext_logo_key`, `idx_tmdb_cache`)
+///  * Preserves `idx_prog_title` and `idx_prog_norm` for Favorites and Trakt queries.
+fn migrate_v17(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_channels_source
+         ON channels (source_id, id);
+
+         CREATE INDEX IF NOT EXISTS idx_prog_viewport
+         ON programmes (source_id, channel_id, start_ts, stop_ts);
+
+         CREATE INDEX IF NOT EXISTS idx_prog_src_ts
+         ON programmes (source_id, start_ts, stop_ts);
+
+         DROP INDEX IF EXISTS idx_prog_time;
+         DROP INDEX IF EXISTS idx_prog_src_ch;
+         DROP INDEX IF EXISTS idx_cus_src_ch;
+         DROP INDEX IF EXISTS idx_ext_logo_key;
+         DROP INDEX IF EXISTS idx_tmdb_cache;
+
+         ANALYZE;",
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,6 +935,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx_exists, 1, "Missing index idx_prog_title");
+
+        for idx_name in ["idx_channels_source", "idx_prog_viewport", "idx_prog_src_ts"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    params![idx_name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "Missing index {}", idx_name);
+        }
         assert_eq!(ver2, MIGRATIONS.len() as i64);
     }
 

@@ -234,44 +234,84 @@ pub fn check_title_against_index(
     find_matching_watchlist_ref(conn, index, raw_title).is_some()
 }
 
-pub async fn match_titles(state: &AppState, raw_titles: Vec<String>) -> Result<Vec<String>, String> {
-    let current_ver = state.trakt.watchlist_version.load(Ordering::SeqCst);
+pub async fn match_titles_for_state(
+    state: &AppState,
+    raw_titles: &[String],
+) -> HashSet<String> {
+    if raw_titles.is_empty() {
+        return HashSet::new();
+    }
 
+    {
+        let idx = state.trakt.title_index.read().await;
+        if idx.is_empty() {
+            return HashSet::new();
+        }
+    }
+
+    let enabled = state
+        .run_ro(|conn| Ok(crate::trakt::is_trakt_enabled(conn)))
+        .await
+        .unwrap_or(false);
+    if !enabled {
+        return HashSet::new();
+    }
+
+    let current_ver = state.trakt.watchlist_version.load(Ordering::SeqCst);
     let mut uncached: Vec<String> = Vec::new();
-    let mut matched: Vec<String> = Vec::new();
+    let mut matched: HashSet<String> = HashSet::new();
 
     {
         let mc = state.trakt.match_cache.read().await;
         if mc.0 == current_ver {
-            for t in &raw_titles {
+            for t in raw_titles {
                 match mc.1.get(t) {
-                    Some(true) => matched.push(t.clone()),
+                    Some(true) => {
+                        matched.insert(t.clone());
+                    }
                     Some(false) => {}
                     None => uncached.push(t.clone()),
                 }
             }
         } else {
-            uncached = raw_titles.clone();
+            uncached = raw_titles.to_vec();
         }
     }
 
     if uncached.is_empty() {
-        return Ok(matched);
+        return matched;
     }
 
     let mut computed: Vec<(String, bool)> = Vec::with_capacity(uncached.len());
     {
         let idx = state.trakt.title_index.read().await;
-        let conn = state.db.lock().await;
-        if !crate::trakt::is_trakt_enabled(&conn) {
-            return Ok(Vec::new());
+        if idx.is_empty() {
+            return HashSet::new();
         }
-        for t in uncached {
-            let is_match = check_title_against_index(&conn, &idx, &t);
-            if is_match {
-                matched.push(t.clone());
+        let mut used_ro = false;
+        if let Some(ro_arc) = &state.epg_ro_db {
+            if let Ok(guard) = ro_arc.lock() {
+                if let Some(conn) = guard.as_ref() {
+                    for t in &uncached {
+                        let is_match = check_title_against_index(conn, &idx, t);
+                        if is_match {
+                            matched.insert(t.clone());
+                        }
+                        computed.push((t.clone(), is_match));
+                    }
+                    used_ro = true;
+                }
             }
-            computed.push((t, is_match));
+        }
+        if !used_ro {
+            let conn = state.db.lock().await;
+            for t in &uncached {
+                let is_match = check_title_against_index(&conn, &idx, t);
+                if is_match {
+                    matched.insert(t.clone());
+                }
+                computed.push((t.clone(), is_match));
+            }
         }
     }
 
@@ -286,7 +326,7 @@ pub async fn match_titles(state: &AppState, raw_titles: Vec<String>) -> Result<V
         }
     }
 
-    Ok(matched)
+    matched
 }
 
 #[cfg(test)]

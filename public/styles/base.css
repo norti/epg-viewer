@@ -188,7 +188,29 @@ header {
 .search-input-wrap input[type="text"] {
   width: 180px;
   box-sizing: border-box;
-  padding-right: 28px;
+  padding-right: 48px;
+}
+.search-spinner {
+  position: absolute;
+  right: 26px;
+  top: 50%;
+  width: 13px;
+  height: 13px;
+  margin-top: -6.5px;
+  border: 2px solid var(--border-subtle);
+  border-top-color: var(--accent-blue-light);
+  border-radius: 50%;
+  animation: epg-spin 0.7s linear infinite;
+  pointer-events: none;
+  display: none;
+}
+.search-spinner.visible {
+  display: block;
+}
+@keyframes epg-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 .search-input-clear-btn {
   position: absolute;
@@ -2327,12 +2349,57 @@ input[type="text"].channel-rename-input:focus {
   font-weight: bold;
 }
 
-/* Channels container in horizontal layout: stacked channel rows */
+/* Channels container in horizontal layout: 2D virtualized rows positioned via top (NOT transform) */
 .epg-grid.layout-horizontal .channels-container {
-  display: flex;
-  flex-direction: column;
+  display: block;
   position: relative;
   width: 100%;
+}
+.epg-grid:not(.layout-horizontal) .channels-container {
+  display: block;
+  position: relative;
+}
+.epg-grid:not(.layout-horizontal) .virtual-channels-canvas {
+  position: relative;
+  height: calc(var(--header-height) + 1440 * var(--minute-height));
+  min-height: 100%;
+}
+.epg-grid:not(.layout-horizontal) .channel-column-wrapper.virtual-col {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.epg-grid.layout-horizontal .virtual-channels-canvas {
+  position: relative;
+  width: calc(var(--channel-col-width) + 1440 * var(--minute-scale));
+  min-width: calc(var(--channel-col-width) + 1440 * var(--minute-scale));
+}
+.epg-grid.layout-horizontal .channel-row-wrapper.virtual-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
+.channel-loading-skeleton {
+  position: absolute;
+  inset: 8px 16px;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.03) 25%,
+    rgba(255, 255, 255, 0.08) 50%,
+    rgba(255, 255, 255, 0.03) 75%
+  );
+  background-size: 200% 100%;
+  animation: epg-skeleton-pulse 1.4s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes epg-skeleton-pulse {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
 }
 
 /* Single channel row */
@@ -2991,6 +3058,15 @@ input[type="text"].channel-edit-input:focus {
   flex-wrap: wrap;
 }
 
+.cache-clear-actions .cache-clear-all-btn {
+  margin-left: auto;
+}
+
+.cache-clear-status {
+  margin-left: 0;
+  margin-top: 8px;
+}
+
 .cache-stats-row {
   display: flex;
   gap: 20px;
@@ -3059,6 +3135,7 @@ input[type="text"].channel-edit-input:focus {
 #saveChannelSortPresetBtn,
 #renameChannelSortPresetBtn,
 #deleteChannelSortPresetBtn,
+#cacheSourceLogosBtn,
 #autoMatchLogosBtn,
 #findDuplicateLogosBtn,
 #deduplicateLogosBtn,
@@ -3169,10 +3246,16 @@ input[type="text"].channel-edit-input:focus {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
   margin-left: auto;
 }
 
 .logos-options-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
   margin-bottom: 16px;
   padding-top: 10px;
   border-top: 1px solid var(--border-subtle-alpha);
@@ -3202,7 +3285,7 @@ input[type="text"].channel-edit-input:focus {
 
 .logo-stats-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   gap: 12px;
 }
 
@@ -3223,6 +3306,10 @@ input[type="text"].channel-edit-input:focus {
 
 .logo-stat-number.stat-has-logo {
   color: var(--accent-green);
+}
+
+.logo-stat-number.stat-uncached {
+  color: var(--accent-blue-light);
 }
 
 .logo-stat-number.stat-missing {
@@ -3840,19 +3927,6 @@ body.trakt-mode #epgViewport {
   height: 18px;
   border-radius: 4px;
   display: block;
-}
-.trakt-wl-count-badge {
-  display: inline-block;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 4px;
-  border-radius: 9px;
-  background-color: var(--trakt-red);
-  color: var(--text-on-solid);
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 18px;
-  text-align: center;
 }
 
 .trakt-header-controls {

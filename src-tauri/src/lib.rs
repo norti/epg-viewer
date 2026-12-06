@@ -1,5 +1,6 @@
 mod google;
 mod migrations;
+mod search;
 mod trakt;
 mod updater;
 #[cfg(test)]
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
 use tokio::sync::Mutex;
 use std::fs;
+#[cfg(test)]
 use std::io::Read;
 use std::path::PathBuf;
 use flate2::read::GzDecoder;
@@ -97,6 +99,8 @@ async fn reset_request_stats(state: tauri::State<'_, AppState>) -> Result<(), St
 pub struct AppState {
     pub data_dir: PathBuf,
     pub db: Mutex<Connection>,
+    pub epg_ro_db: Option<std::sync::Arc<std::sync::Mutex<Option<Connection>>>>,
+    pub images_ro_db: Option<std::sync::Arc<std::sync::Mutex<Option<Connection>>>>,
     pub http: reqwest::Client,
     pub http_epg: reqwest::Client,
     pub trakt: trakt::TraktState,
@@ -106,6 +110,154 @@ pub struct AppState {
     pub image_inflight: trakt::client::SharedInflightMap<Result<String, String>>,
     pub updater: updater::UpdaterState,
     pub google: google::GoogleState,
+}
+
+fn main_mmap_size_bytes() -> i64 {
+    #[cfg(target_os = "android")]
+    {
+        67_108_864
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        268_435_456
+    }
+}
+
+fn open_images_ro_connection(data_dir: &std::path::Path) -> Option<Connection> {
+    let c = rusqlite::Connection::open_with_flags(
+        data_dir.join("images.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    #[cfg(target_os = "android")]
+    let ro_pragma = "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -8000; PRAGMA mmap_size = 0;";
+    #[cfg(not(target_os = "android"))]
+    let ro_pragma = "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -16000; PRAGMA mmap_size = 0;";
+    let _ = c.execute_batch(ro_pragma);
+    Some(c)
+}
+
+fn open_epg_ro_connection(data_dir: &std::path::Path) -> Option<Connection> {
+    match rusqlite::Connection::open_with_flags(
+        data_dir.join("epg.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    ) {
+        Ok(c) => {
+            let img_uri = format!(
+                "file:{}?mode=ro",
+                data_dir
+                    .join("images.db")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .replace('%', "%25")
+                    .replace('?', "%3F")
+                    .replace('#', "%23")
+            );
+            if let Err(e) = c.execute("ATTACH DATABASE ?1 AS images_db", params![img_uri]) {
+                eprintln!("RO DB images.db csatolási hiba: {}", e);
+                None
+            } else {
+                #[cfg(target_os = "android")]
+                let ro_pragma = "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -8000; PRAGMA temp_store = MEMORY; PRAGMA main.mmap_size = 67108864; PRAGMA images_db.mmap_size = 0;";
+                #[cfg(not(target_os = "android"))]
+                let ro_pragma = "PRAGMA query_only = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -32000; PRAGMA temp_store = MEMORY; PRAGMA main.mmap_size = 268435456; PRAGMA images_db.mmap_size = 0;";
+                let _ = c.execute_batch(ro_pragma);
+                Some(c)
+            }
+        }
+        Err(e) => {
+            eprintln!("RO DB megnyitási hiba: {}", e);
+            None
+        }
+    }
+}
+
+/// Temporarily closes read-only DB connections and disables SQLite mmap so WAL truncation and
+/// `VACUUM` can shrink `epg.db` / `images.db` on Windows, then reopens them on drop.
+struct RoDbPauseGuard<'a> {
+    state: &'a AppState,
+    conn: &'a Connection,
+    epg_guard: Option<std::sync::MutexGuard<'a, Option<Connection>>>,
+    images_guard: Option<std::sync::MutexGuard<'a, Option<Connection>>>,
+}
+
+impl<'a> RoDbPauseGuard<'a> {
+    fn acquire(state: &'a AppState, conn: &'a Connection) -> Self {
+        let mut epg_guard = state.epg_ro_db.as_ref().and_then(|arc| arc.lock().ok());
+        if let Some(ref mut g) = epg_guard {
+            let _ = g.take();
+        }
+        let mut images_guard = state.images_ro_db.as_ref().and_then(|arc| arc.lock().ok());
+        if let Some(ref mut g) = images_guard {
+            let _ = g.take();
+        }
+        let _ = conn.execute_batch("PRAGMA main.mmap_size = 0; PRAGMA images_db.mmap_size = 0;");
+        Self {
+            state,
+            conn,
+            epg_guard,
+            images_guard,
+        }
+    }
+}
+
+impl Drop for RoDbPauseGuard<'_> {
+    fn drop(&mut self) {
+        let pragma = format!(
+            "PRAGMA main.mmap_size = {}; PRAGMA images_db.mmap_size = 0;",
+            main_mmap_size_bytes()
+        );
+        let _ = self.conn.execute_batch(&pragma);
+        if let Some(ref mut g) = self.epg_guard {
+            **g = open_epg_ro_connection(&self.state.data_dir);
+        }
+        if let Some(ref mut g) = self.images_guard {
+            **g = open_images_ro_connection(&self.state.data_dir);
+        }
+    }
+}
+
+impl AppState {
+    pub async fn run_ro<T, F>(&self, f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, String> + Send + 'static,
+    {
+        if let Some(ro_arc) = &self.epg_ro_db {
+            let ro = std::sync::Arc::clone(ro_arc);
+            let ro_res = tokio::task::spawn_blocking(
+                move || -> std::result::Result<Result<T, String>, Option<F>> {
+                    match ro.lock() {
+                        Ok(guard) => {
+                            if let Some(conn) = guard.as_ref() {
+                                Ok(f(conn))
+                            } else {
+                                Err(Some(f))
+                            }
+                        }
+                        Err(_) => Err(None),
+                    }
+                },
+            )
+            .await
+            .map_err(|e| format!("RO task hiba: {}", e))?;
+
+            match ro_res {
+                Ok(res) => res,
+                Err(Some(f_fallback)) => {
+                    let conn = self.db.lock().await;
+                    f_fallback(&conn)
+                }
+                Err(None) => Err("RO DB lock hiba".to_string()),
+            }
+        } else {
+            let conn = self.db.lock().await;
+            f(&conn)
+        }
+    }
 }
 
 /// Runtime settings of the TMDB layer. The base URL is injectable so tests can point it at a mock server.
@@ -183,6 +335,8 @@ struct Programme {
     source_id: Option<String>,
     #[serde(default)]
     time_offset: Option<i32>,
+    #[serde(default)]
+    is_trakt_watchlist: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -218,6 +372,52 @@ struct EpgSearchHit {
     stop_ts: i64,
     title: String,
     desc: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SourceEpgMetaResponse {
+    channels: Vec<Channel>,
+    dates: Vec<String>,
+    active_channel_ids: Vec<String>,
+    earliest_actual_start_ts: Option<i64>,
+    time_offset: i32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct DayActiveChannelsResponse {
+    active_channel_ids: Vec<String>,
+    earliest_actual_start_ts: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct WindowProgramme {
+    id: i64,
+    source_id: String,
+    channel_id: String,
+    start_ts: i64,
+    stop_ts: i64,
+    title: String,
+    desc: String,
+    is_trakt_watchlist: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct EpgGridFirstHit {
+    channel_id: String,
+    start_ts: i64,
+    title: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct EpgGridSearchResult {
+    matched_channel_ids: Vec<String>,
+    matched_titles: Vec<String>,
+    first_hit: Option<EpgGridFirstHit>,
 }
 
 use crate::migrations::{EMBEDDED_ENGLISH_LNG, EMBEDDED_HUNGARIAN_LNG};
@@ -383,22 +583,22 @@ fn open_and_init_db(data_dir: &std::path::Path) -> Result<Connection, String> {
     let _ = conn.execute("DROP VIEW IF EXISTS images_db.logo_cache", []);
     let _ = conn.execute("DROP VIEW IF EXISTS main.logo_cache", []);
 
-    // 1. Minden korábbi WAL naplóbejegyzés azonnali beépítése az alap adatbázisfájlokba (checkpoint)
-    let _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", []);
-    let _ = conn.execute("PRAGMA images_db.wal_checkpoint(TRUNCATE)", []);
+    // 1. WAL naplózási mód bekapcsolása mindkét adatbázison a párhuzamos read-only lekérdezésekhez
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA images_db.journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 1000;
+         PRAGMA images_db.wal_autocheckpoint = 1000;",
+    );
 
-    // 2. Visszaállítjuk a szabványos DELETE naplózási módot, amely automatikusan
-    // beépíti az adatokat és törli a .db-wal és .db-shm fájlokat a lemezről.
-    // Ezentúl minden adat közvetlenül és kizárólag az epg.db és images.db fájlokba kerül.
-    let _ = conn.execute("PRAGMA journal_mode = DELETE", []);
-    let _ = conn.execute("PRAGMA images_db.journal_mode = DELETE", []);
-
-    // 3. Teljesítmény-optimalizáló PRAGMA beállítások (gyors memóriagyorsítótár + busy timeout)
+    // 2. Teljesítmény-optimalizáló PRAGMA beállítások (gyors memóriagyorsítótár + mmap + busy timeout)
     #[cfg(target_os = "android")]
     let pragma_sql = "PRAGMA busy_timeout = 5000;
          PRAGMA synchronous = NORMAL;
          PRAGMA cache_size = -16000;
          PRAGMA temp_store = MEMORY;
+         PRAGMA main.mmap_size = 67108864;
+         PRAGMA images_db.mmap_size = 0;
          PRAGMA images_db.busy_timeout = 5000;
          PRAGMA images_db.synchronous = NORMAL;
          PRAGMA images_db.cache_size = -8000;";
@@ -407,9 +607,11 @@ fn open_and_init_db(data_dir: &std::path::Path) -> Result<Connection, String> {
          PRAGMA synchronous = NORMAL;
          PRAGMA cache_size = -64000;
          PRAGMA temp_store = MEMORY;
+         PRAGMA main.mmap_size = 268435456;
+         PRAGMA images_db.mmap_size = 0;
          PRAGMA images_db.busy_timeout = 5000;
          PRAGMA images_db.synchronous = NORMAL;
-         PRAGMA images_db.cache_size = -64000;";
+         PRAGMA images_db.cache_size = -32000;";
     let _ = conn.execute_batch(pragma_sql);
 
     if let Err(err) = migrations::run_migrations(&conn, Some(&db_path)) {
@@ -430,7 +632,6 @@ fn open_and_init_db(data_dir: &std::path::Path) -> Result<Connection, String> {
 }
 
 fn query_all_favorites_channels(conn: &Connection) -> Result<Vec<Channel>, String> {
-    let now_ts = trakt::now_epoch_secs();
     let mut stmt = conn.prepare(
         "SELECT c.id,
                 c.source_id,
@@ -443,8 +644,7 @@ fn query_all_favorites_channels(conn: &Connection) -> Result<Vec<Channel>, Strin
                 img.sha256 AS cached_sha,
                 COALESCE(cus.is_favorite, 0),
                 COALESCE(cus.is_hidden, 0),
-                COALESCE(s.country_code, 'HU') AS country_code,
-                CASE WHEN flc.url IS NOT NULL THEN 1 ELSE 0 END AS icon_failed
+                COALESCE(s.country_code, 'HU') AS country_code
          FROM channels c
          JOIN sources s ON s.id = c.source_id
          JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
@@ -452,9 +652,6 @@ fn query_all_favorites_channels(conn: &Connection) -> Result<Vec<Channel>, Strin
          LEFT JOIN channel_orders co_fav ON co_fav.source_id = '__ALL_FAVORITES__' AND co_fav.channel_id = (c.source_id || '::' || c.id)
          LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
          LEFT JOIN images_db.images img ON img.id = iu.image_id
-         LEFT JOIN images_db.failed_logo_cache flc
-           ON flc.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
-          AND flc.expires_at > ?1
          WHERE cus.is_favorite = 1 AND COALESCE(cus.is_hidden, 0) = 0
          ORDER BY
             CASE WHEN co_fav.position IS NOT NULL THEN 0 ELSE 1 END,
@@ -465,7 +662,7 @@ fn query_all_favorites_channels(conn: &Connection) -> Result<Vec<Channel>, Strin
             display_name ASC"
     ).map_err(|e| e.to_string())?;
 
-    let channel_iter = stmt.query_map(params![now_ts], |row| {
+    let channel_iter = stmt.query_map([], |row| {
         let raw_id: String = row.get(0)?;
         let src_id: String = row.get(1)?;
         let src_name: String = row.get(2)?;
@@ -474,7 +671,6 @@ fn query_all_favorites_channels(conn: &Connection) -> Result<Vec<Channel>, Strin
         let is_fav: i32 = row.get(9)?;
         let is_hid: i32 = row.get(10)?;
         let country_code: String = row.get(11)?;
-        let icon_failed: i32 = row.get(12)?;
         let cached_icon = cached_sha
             .filter(|s| !s.trim().is_empty())
             .map(|sha| image_protocol_url(&sha));
@@ -485,8 +681,8 @@ fn query_all_favorites_channels(conn: &Connection) -> Result<Vec<Channel>, Strin
             custom_name: row.get(5)?,
             icon: row.get(6)?,
             custom_icon: row.get(7)?,
-            cached_icon: cached_icon.clone(),
-            icon_failed: cached_icon.is_none() && icon_failed == 1,
+            cached_icon,
+            icon_failed: false,
             is_favorite: is_fav == 1,
             is_hidden: is_hid == 1,
             source_id: Some(src_id),
@@ -499,7 +695,6 @@ fn query_all_favorites_channels(conn: &Connection) -> Result<Vec<Channel>, Strin
 }
 
 fn query_source_channels(conn: &Connection, source_id: &str) -> Result<Vec<Channel>, String> {
-    let now_ts = trakt::now_epoch_secs();
     let mut stmt = conn.prepare(
         "SELECT c.id,
                 COALESCE(NULLIF(cus.custom_name, ''), c.name) AS display_name,
@@ -511,17 +706,13 @@ fn query_source_channels(conn: &Connection, source_id: &str) -> Result<Vec<Chann
                 COALESCE(cus.is_favorite, 0),
                 COALESCE(cus.is_hidden, 0),
                 COALESCE(s.country_code, 'HU') AS country_code,
-                COALESCE(s.name, '') AS source_name,
-                CASE WHEN flc.url IS NOT NULL THEN 1 ELSE 0 END AS icon_failed
+                COALESCE(s.name, '') AS source_name
          FROM channels c
          JOIN sources s ON s.id = c.source_id
          LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
          LEFT JOIN channel_orders co ON co.source_id = c.source_id AND co.channel_id = c.id
          LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
          LEFT JOIN images_db.images img ON img.id = iu.image_id
-         LEFT JOIN images_db.failed_logo_cache flc
-           ON flc.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
-          AND flc.expires_at > ?2
          WHERE c.source_id = ?1
          ORDER BY
             COALESCE(cus.is_favorite, 0) DESC,
@@ -530,13 +721,12 @@ fn query_source_channels(conn: &Connection, source_id: &str) -> Result<Vec<Chann
             display_name ASC"
     ).map_err(|e| e.to_string())?;
 
-    let channel_iter = stmt.query_map(params![source_id, now_ts], |row| {
+    let channel_iter = stmt.query_map(params![source_id], |row| {
         let cached_sha: Option<String> = row.get(6)?;
         let is_fav: i32 = row.get(7)?;
         let is_hid: i32 = row.get(8)?;
         let country_code: String = row.get(9)?;
         let src_name: String = row.get(10)?;
-        let icon_failed: i32 = row.get(11)?;
         let cached_icon = cached_sha
             .filter(|s| !s.trim().is_empty())
             .map(|sha| image_protocol_url(&sha));
@@ -547,8 +737,8 @@ fn query_source_channels(conn: &Connection, source_id: &str) -> Result<Vec<Chann
             custom_name: row.get(3)?,
             icon: row.get(4)?,
             custom_icon: row.get(5)?,
-            cached_icon: cached_icon.clone(),
-            icon_failed: cached_icon.is_none() && icon_failed == 1,
+            cached_icon,
+            icon_failed: false,
             is_favorite: is_fav == 1,
             is_hidden: is_hid == 1,
             source_id: Some(source_id.to_string()),
@@ -565,12 +755,15 @@ async fn get_source_channels(state: tauri::State<'_, AppState>, source_id: Strin
     if source_id.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let conn = state.db.lock().await;
-    if source_id == "__ALL_FAVORITES__" {
-        query_all_favorites_channels(&conn)
-    } else {
-        query_source_channels(&conn, &source_id)
-    }
+    state
+        .run_ro(move |conn| {
+            if source_id == "__ALL_FAVORITES__" {
+                query_all_favorites_channels(conn)
+            } else {
+                query_source_channels(conn, &source_id)
+            }
+        })
+        .await
 }
 
 async fn get_all_favorites_epg_data(state: &AppState) -> Result<EpgResponse, String> {
@@ -598,6 +791,7 @@ async fn get_all_favorites_epg_data(state: &AppState) -> Result<EpgResponse, Str
             desc: row.get(5)?,
             source_id: Some(src_id),
             time_offset: Some(offset),
+            is_trakt_watchlist: None,
         })
     }).map_err(|e| e.to_string())?;
 
@@ -630,6 +824,7 @@ async fn get_epg_data(state: tauri::State<'_, AppState>, source_id: String) -> R
             desc: row.get(4)?,
             source_id: Some(source_id.clone()),
             time_offset: None,
+            is_trakt_watchlist: None,
         })
     }).map_err(|e| e.to_string())?;
 
@@ -732,6 +927,7 @@ fn query_channel_programmes_inner(
                     desc: row.get(3)?,
                     source_id: Some(real_src.clone()),
                     time_offset: if include_offset { Some(offset) } else { None },
+                    is_trakt_watchlist: None,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -750,6 +946,7 @@ fn query_channel_programmes_inner(
                     desc: row.get(3)?,
                     source_id: Some(real_src.clone()),
                     time_offset: if include_offset { Some(offset) } else { None },
+                    is_trakt_watchlist: None,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -768,8 +965,25 @@ async fn get_channel_programmes(
     channel_id: String,
     date_str: Option<String>,
 ) -> Result<Vec<Programme>, String> {
-    let conn = state.db.lock().await;
-    query_channel_programmes_inner(&conn, &source_id, &channel_id, date_str.as_deref())
+    let mut programmes = state
+        .run_ro(move |conn| {
+            query_channel_programmes_inner(conn, &source_id, &channel_id, date_str.as_deref())
+        })
+        .await?;
+    if !programmes.is_empty() {
+        let mut seen = std::collections::HashSet::with_capacity(programmes.len());
+        let mut unique_titles = Vec::with_capacity(programmes.len());
+        for p in &programmes {
+            if seen.insert(p.title.as_str()) {
+                unique_titles.push(p.title.clone());
+            }
+        }
+        let matched = trakt::matcher::match_titles_for_state(state.inner(), &unique_titles).await;
+        for p in &mut programmes {
+            p.is_trakt_watchlist = Some(matched.contains(&p.title));
+        }
+    }
+    Ok(programmes)
 }
 
 fn query_source_channels_with_now_inner(
@@ -801,12 +1015,13 @@ fn query_source_channels_with_now_inner(
         let mut stmt = conn
             .prepare(
                 "SELECT p.source_id || '::' || p.channel_id AS key_id,
-                        p.title, p.start, p.stop, p.start_ts, p.stop_ts
+                        p.title, p.start, p.stop, p.start_ts, COALESCE(p.stop_ts, p.start_ts + 1800)
                  FROM channel_user_settings cus
                  JOIN programmes p ON p.source_id = cus.source_id AND p.channel_id = cus.channel_id
                  WHERE cus.is_favorite = 1 AND COALESCE(cus.is_hidden, 0) = 0
-                   AND p.start_ts IS NOT NULL AND p.stop_ts IS NOT NULL
-                   AND p.start_ts <= ?1 AND p.stop_ts > ?1
+                   AND p.start_ts >= (?1 - 86400)
+                   AND p.start_ts <= ?1
+                   AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?1
                  ORDER BY p.start_ts DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -830,11 +1045,12 @@ fn query_source_channels_with_now_inner(
     } else {
         let mut stmt = conn
             .prepare(
-                "SELECT p.channel_id, p.title, p.start, p.stop, p.start_ts, p.stop_ts
+                "SELECT p.channel_id, p.title, p.start, p.stop, p.start_ts, COALESCE(p.stop_ts, p.start_ts + 1800)
                  FROM programmes p
                  WHERE p.source_id = ?1
-                   AND p.start_ts IS NOT NULL AND p.stop_ts IS NOT NULL
-                   AND p.start_ts <= ?2 AND p.stop_ts > ?2
+                   AND p.start_ts >= (?2 - 86400)
+                   AND p.start_ts <= ?2
+                   AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?2
                  ORDER BY p.start_ts DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -880,8 +1096,9 @@ async fn get_source_channels_with_now(
     now_ts: Option<i64>,
 ) -> Result<Vec<ChannelWithNow>, String> {
     let ts = now_ts.unwrap_or_else(trakt::now_epoch_secs);
-    let conn = state.db.lock().await;
-    query_source_channels_with_now_inner(&conn, &source_id, ts)
+    state
+        .run_ro(move |conn| query_source_channels_with_now_inner(conn, &source_id, ts))
+        .await
 }
 
 fn search_epg_programmes_inner(
@@ -894,9 +1111,8 @@ fn search_epg_programmes_inner(
     if source_id.trim().is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let norm_query = normalise_for_match(query);
-    let tokens: Vec<&str> = norm_query.split_whitespace().collect();
-    if tokens.is_empty() {
+    let prepared = crate::search::PreparedQuery::new(query, crate::search::SearchOptions::default());
+    if prepared.is_empty || prepared.tokens.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -909,21 +1125,17 @@ fn search_epg_programmes_inner(
                 COALESCE(s.name, '') AS source_name,
                 COALESCE(NULLIF(cus.custom_name, ''), c.name) AS channel_name,
                 COALESCE(NULLIF(cus.custom_icon, ''), c.icon) AS raw_icon,
-                img.sha256 AS cached_sha,
                 COALESCE(s.time_offset, 0) AS time_offset,
                 p.start,
                 p.stop,
                 COALESCE(p.start_ts, 0) AS start_ts,
-                COALESCE(p.stop_ts, 0) AS stop_ts,
+                COALESCE(p.stop_ts, p.start_ts + 1800, 0) AS stop_ts,
                 p.title,
-                p.desc,
-                p.title_norm
+                p.desc
          FROM programmes p
          JOIN channels c ON c.source_id = p.source_id AND c.id = p.channel_id
          JOIN sources s ON s.id = p.source_id
          LEFT JOIN channel_user_settings cus ON cus.source_id = p.source_id AND cus.channel_id = p.channel_id
-         LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
-         LEFT JOIN images_db.images img ON img.id = iu.image_id
          WHERE COALESCE(cus.is_hidden, 0) = 0",
     );
 
@@ -942,19 +1154,18 @@ fn search_epg_programmes_inner(
 
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let mut matches: Vec<(u8, EpgSearchHit)> = Vec::new();
+    let mut title_cache: HashMap<String, bool> = HashMap::new();
 
     let mut process_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-        let title: String = row.get(11)?;
-        let desc: String = row.get(12)?;
-        let stored_title_norm: Option<String> = row.get(13)?;
-        let title_norm = stored_title_norm.unwrap_or_else(|| normalise_for_match(&title));
-
-        let title_matched = tokens.iter().all(|t| title_norm.contains(t));
+        let title: String = row.get(10)?;
+        let title_matched = *title_cache
+            .entry(title.clone())
+            .or_insert_with(|| prepared.matches(&title));
+        let desc: String = row.get(11)?;
         let desc_matched = if title_matched {
             false
         } else {
-            let desc_norm = normalise_for_match(&desc);
-            tokens.iter().all(|t| desc_norm.contains(t))
+            prepared.matches(&desc)
         };
         if !title_matched && !desc_matched {
             return Ok(());
@@ -963,18 +1174,12 @@ fn search_epg_programmes_inner(
         let raw_ch_id: String = row.get(0)?;
         let src_id: String = row.get(1)?;
         let raw_icon: String = row.get(4)?;
-        let cached_sha: Option<String> = row.get(5)?;
-        let channel_icon = cached_sha
-            .filter(|s| !s.trim().is_empty())
-            .map(|sha| image_protocol_url(&sha))
-            .or_else(|| {
-                let t = raw_icon.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t.to_string())
-                }
-            });
+        let trimmed_icon = raw_icon.trim();
+        let raw_icon_opt = if trimmed_icon.is_empty() {
+            None
+        } else {
+            Some(trimmed_icon.to_string())
+        };
 
         let out_ch_id = if is_all_fav {
             format!("{}::{}", src_id, raw_ch_id)
@@ -985,14 +1190,14 @@ fn search_epg_programmes_inner(
         let hit = EpgSearchHit {
             channel_id: out_ch_id,
             channel_name: row.get(3)?,
-            channel_icon,
+            channel_icon: raw_icon_opt,
             source_id: src_id,
             source_name: row.get(2)?,
-            time_offset: row.get(6)?,
-            start: row.get(7)?,
-            stop: row.get(8)?,
-            start_ts: row.get(9)?,
-            stop_ts: row.get(10)?,
+            time_offset: row.get(5)?,
+            start: row.get(6)?,
+            stop: row.get(7)?,
+            start_ts: row.get(8)?,
+            stop_ts: row.get(9)?,
             title,
             desc,
         };
@@ -1030,7 +1235,25 @@ fn search_epg_programmes_inner(
 
     matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.start_ts.cmp(&b.1.start_ts)));
     matches.truncate(limit);
-    Ok(matches.into_iter().map(|(_, h)| h).collect())
+
+    let mut result: Vec<EpgSearchHit> = matches.into_iter().map(|(_, h)| h).collect();
+    if let Ok(mut logo_stmt) = conn.prepare(
+        "SELECT img.sha256
+         FROM images_db.image_urls iu
+         JOIN images_db.images img ON img.id = iu.image_id
+         WHERE iu.url = ?1",
+    ) {
+        for hit in &mut result {
+            if let Some(raw_url) = hit.channel_icon.as_deref() {
+                if let Ok(sha) = logo_stmt.query_row(params![raw_url], |r| r.get::<_, String>(0)) {
+                    if !sha.trim().is_empty() {
+                        hit.channel_icon = Some(image_protocol_url(&sha));
+                    }
+                }
+            }
+        }
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1042,8 +1265,753 @@ async fn search_epg_programmes(
     limit: Option<usize>,
 ) -> Result<Vec<EpgSearchHit>, String> {
     let capped_limit = limit.unwrap_or(150).clamp(1, 500);
-    let conn = state.db.lock().await;
-    search_epg_programmes_inner(&conn, &source_id, &query, date_str.as_deref(), capped_limit)
+    state
+        .run_ro(move |conn| {
+            search_epg_programmes_inner(conn, &source_id, &query, date_str.as_deref(), capped_limit)
+        })
+        .await
+}
+
+fn get_source_time_offset(conn: &Connection, source_id: &str) -> i32 {
+    conn.query_row(
+        "SELECT COALESCE(time_offset, 0) FROM sources WHERE id = ?1",
+        params![source_id],
+        |r| r.get::<_, i32>(0),
+    )
+    .unwrap_or(0)
+}
+
+fn source_has_programmes_in_range(
+    conn: &Connection,
+    source_id: &str,
+    raw_start: i64,
+    raw_end: i64,
+) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM channels c
+            WHERE c.source_id = ?1
+              AND EXISTS (
+                  SELECT 1 FROM programmes p
+                  WHERE p.source_id = c.source_id
+                    AND p.channel_id = c.id
+                    AND p.start_ts >= (?2 - 86400)
+                    AND p.start_ts < ?3
+                    AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?2
+                  LIMIT 1
+              )
+            LIMIT 1
+        )",
+        params![source_id, raw_start, raw_end],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn query_source_epg_dates_inner(
+    conn: &Connection,
+    source_id: &str,
+    tz_offset_secs: i64,
+) -> Result<Vec<String>, String> {
+    use std::collections::{BTreeSet, HashMap};
+
+    if source_id == "__ALL_FAVORITES__" {
+        let mut fav_stmt = conn
+            .prepare(
+                "SELECT c.source_id, c.id, COALESCE(s.time_offset, 0)
+                 FROM channels c
+                 JOIN sources s ON s.id = c.source_id
+                 JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+                 WHERE cus.is_favorite = 1 AND COALESCE(cus.is_hidden, 0) = 0",
+            )
+            .map_err(|e| e.to_string())?;
+        let fav_channels: Vec<(String, String, i64)> = fav_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)? as i64 * 3600,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        if fav_channels.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut source_offsets: HashMap<String, i64> = HashMap::new();
+        for (src, _, off) in &fav_channels {
+            source_offsets.insert(src.clone(), *off);
+        }
+
+        let mut candidate_days: BTreeSet<i64> = BTreeSet::new();
+        for (src, off) in &source_offsets {
+            let (min_raw, max_raw): (Option<i64>, Option<i64>) = conn
+                .query_row(
+                    "SELECT MIN(start_ts), MAX(start_ts) FROM programmes WHERE source_id = ?1 AND start_ts IS NOT NULL",
+                    params![src],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((None, None));
+            if let (Some(min_r), Some(max_r)) = (min_raw, max_raw) {
+                let d_min = (min_r + *off + tz_offset_secs).div_euclid(86400);
+                let d_max = (max_r + *off + tz_offset_secs).div_euclid(86400) + 1;
+                if d_max - d_min <= 90 {
+                    for d in d_min..=d_max {
+                        candidate_days.insert(d);
+                    }
+                } else {
+                    for d in (d_max - 90).max(d_min)..=d_max {
+                        candidate_days.insert(d);
+                    }
+                }
+            }
+        }
+
+        let mut exists_stmt = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM programmes p
+                    WHERE p.source_id = ?1
+                      AND p.channel_id = ?2
+                      AND p.start_ts >= (?3 - 86400)
+                      AND p.start_ts < ?4
+                      AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?3
+                    LIMIT 1
+                )",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut dates = Vec::new();
+        for day in candidate_days {
+            let d_start = day * 86400 - tz_offset_secs;
+            let d_end = d_start + 86400;
+            let any_hit = fav_channels.iter().any(|(src, ch, off)| {
+                exists_stmt
+                    .query_row(params![src, ch, d_start - *off, d_end - *off], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .unwrap_or(false)
+            });
+            if any_hit {
+                let (y, m, d) = ymd_from_civil_days(day);
+                dates.push(format!("{:04}-{:02}-{:02}", y, m, d));
+            }
+        }
+        return Ok(dates);
+    }
+
+    let offset_secs = get_source_time_offset(conn, source_id) as i64 * 3600;
+    let (min_raw, max_raw): (Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT MIN(start_ts), MAX(start_ts) FROM programmes WHERE source_id = ?1 AND start_ts IS NOT NULL",
+            params![source_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((None, None));
+
+    let (Some(min_r), Some(max_r)) = (min_raw, max_raw) else {
+        return Ok(Vec::new());
+    };
+
+    let min_day = (min_r + offset_secs + tz_offset_secs).div_euclid(86400);
+    let max_day = (max_r + offset_secs + tz_offset_secs).div_euclid(86400) + 1;
+
+    let mut dates = Vec::new();
+    if max_day - min_day <= 90 {
+        for day in min_day..=max_day {
+            let d_start = day * 86400 - tz_offset_secs;
+            let d_end = d_start + 86400;
+            if source_has_programmes_in_range(conn, source_id, d_start - offset_secs, d_end - offset_secs) {
+                let (y, m, d) = ymd_from_civil_days(day);
+                dates.push(format!("{:04}-{:02}-{:02}", y, m, d));
+            }
+        }
+    } else {
+        let mut bucket_stmt = conn
+            .prepare(
+                "SELECT DISTINCT
+                    CASE WHEN (start_ts + ?2) >= 0 THEN (start_ts + ?2) / 86400
+                         ELSE ((start_ts + ?2) - 86399) / 86400 END AS d
+                 FROM programmes
+                 WHERE source_id = ?1 AND start_ts IS NOT NULL
+                 ORDER BY d ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let shift = offset_secs + tz_offset_secs;
+        let days: Vec<i64> = bucket_stmt
+            .query_map(params![source_id, shift], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        for day in days {
+            let (y, m, d) = ymd_from_civil_days(day);
+            dates.push(format!("{:04}-{:02}-{:02}", y, m, d));
+        }
+    }
+    Ok(dates)
+}
+
+fn query_day_active_channels_inner(
+    conn: &Connection,
+    source_id: &str,
+    day_start_ts: i64,
+    day_end_ts: i64,
+) -> Result<DayActiveChannelsResponse, String> {
+    if source_id.trim().is_empty() || day_end_ts <= day_start_ts {
+        return Ok(DayActiveChannelsResponse {
+            active_channel_ids: Vec::new(),
+            earliest_actual_start_ts: None,
+        });
+    }
+
+    if source_id == "__ALL_FAVORITES__" {
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.source_id, c.id, COALESCE(s.time_offset, 0)
+                 FROM channels c
+                 JOIN sources s ON s.id = c.source_id
+                 JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+                 WHERE cus.is_favorite = 1 AND COALESCE(cus.is_hidden, 0) = 0",
+            )
+            .map_err(|e| e.to_string())?;
+        let fav_channels: Vec<(String, String, i64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)? as i64 * 3600,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        let mut check_stmt = conn
+            .prepare_cached(
+                "SELECT MIN(p.start_ts)
+                 FROM programmes p
+                 WHERE p.source_id = ?1
+                   AND p.channel_id = ?2
+                   AND p.start_ts >= (?3 - 86400)
+                   AND p.start_ts < ?4
+                   AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?3",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut active_channel_ids = Vec::new();
+        let mut earliest_actual_start_ts: Option<i64> = None;
+
+        for (src, ch, offset_secs) in fav_channels {
+            let raw_start = day_start_ts - offset_secs;
+            let raw_end = day_end_ts - offset_secs;
+            let min_raw: Option<i64> = check_stmt
+                .query_row(params![src, ch, raw_start, raw_end], |r| r.get(0))
+                .unwrap_or(None);
+            if let Some(raw_min) = min_raw {
+                active_channel_ids.push(format!("{}::{}", src, ch));
+                let eff_min = raw_min + offset_secs;
+                earliest_actual_start_ts = Some(match earliest_actual_start_ts {
+                    Some(prev) => prev.min(eff_min),
+                    None => eff_min,
+                });
+            }
+        }
+
+        return Ok(DayActiveChannelsResponse {
+            active_channel_ids,
+            earliest_actual_start_ts,
+        });
+    }
+
+    let offset_secs = get_source_time_offset(conn, source_id) as i64 * 3600;
+    let raw_start = day_start_ts - offset_secs;
+    let raw_end = day_end_ts - offset_secs;
+
+    let mut active_stmt = conn
+        .prepare(
+            "SELECT c.id
+             FROM channels c
+             WHERE c.source_id = ?1
+               AND EXISTS (
+                   SELECT 1 FROM programmes p
+                   WHERE p.source_id = c.source_id
+                     AND p.channel_id = c.id
+                     AND p.start_ts >= (?2 - 86400)
+                     AND p.start_ts < ?3
+                     AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?2
+               )",
+        )
+        .map_err(|e| e.to_string())?;
+    let active_channel_ids: Vec<String> = active_stmt
+        .query_map(params![source_id, raw_start, raw_end], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+
+    let min_raw: Option<i64> = if active_channel_ids.is_empty() {
+        None
+    } else {
+        conn.query_row(
+            "SELECT MIN(p.start_ts)
+             FROM programmes p
+             WHERE p.source_id = ?1
+               AND p.start_ts >= (?2 - 86400)
+               AND p.start_ts < ?3
+               AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?2",
+            params![source_id, raw_start, raw_end],
+            |r| r.get(0),
+        )
+        .unwrap_or(None)
+    };
+
+    Ok(DayActiveChannelsResponse {
+        active_channel_ids,
+        earliest_actual_start_ts: min_raw.map(|v| v + offset_secs),
+    })
+}
+
+fn query_source_epg_meta_inner(
+    conn: &Connection,
+    source_id: &str,
+    day_start_ts: i64,
+    day_end_ts: i64,
+    tz_offset_secs: i64,
+) -> Result<SourceEpgMetaResponse, String> {
+    if source_id.trim().is_empty() {
+        return Ok(SourceEpgMetaResponse {
+            channels: Vec::new(),
+            dates: Vec::new(),
+            active_channel_ids: Vec::new(),
+            earliest_actual_start_ts: None,
+            time_offset: 0,
+        });
+    }
+
+    let is_all_fav = source_id == "__ALL_FAVORITES__";
+    let channels = if is_all_fav {
+        query_all_favorites_channels(conn)?
+    } else {
+        query_source_channels(conn, source_id)?
+    };
+    let time_offset = if is_all_fav {
+        0
+    } else {
+        get_source_time_offset(conn, source_id)
+    };
+    let dates = query_source_epg_dates_inner(conn, source_id, tz_offset_secs)?;
+    let day_active = query_day_active_channels_inner(conn, source_id, day_start_ts, day_end_ts)?;
+
+    Ok(SourceEpgMetaResponse {
+        channels,
+        dates,
+        active_channel_ids: day_active.active_channel_ids,
+        earliest_actual_start_ts: day_active.earliest_actual_start_ts,
+        time_offset,
+    })
+}
+
+#[tauri::command]
+async fn get_source_epg_meta(
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+    day_start_ts: i64,
+    day_end_ts: i64,
+    tz_offset_secs: i64,
+) -> Result<SourceEpgMetaResponse, String> {
+    state
+        .run_ro(move |conn| {
+            query_source_epg_meta_inner(conn, &source_id, day_start_ts, day_end_ts, tz_offset_secs)
+        })
+        .await
+}
+
+#[tauri::command]
+async fn get_day_active_channels(
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+    day_start_ts: i64,
+    day_end_ts: i64,
+) -> Result<DayActiveChannelsResponse, String> {
+    state
+        .run_ro(move |conn| {
+            query_day_active_channels_inner(conn, &source_id, day_start_ts, day_end_ts)
+        })
+        .await
+}
+
+fn query_epg_window_inner(
+    conn: &Connection,
+    source_id: &str,
+    channel_ids: &[String],
+    window_start_ts: i64,
+    window_end_ts: i64,
+) -> Result<Vec<WindowProgramme>, String> {
+    if source_id.trim().is_empty() || channel_ids.is_empty() || window_end_ts <= window_start_ts {
+        return Ok(Vec::new());
+    }
+
+    let mut items: Vec<WindowProgramme> = Vec::new();
+    if source_id == "__ALL_FAVORITES__" {
+        let mut by_src: HashMap<String, Vec<String>> = HashMap::new();
+        for cid in channel_ids {
+            if let Some((src, ch)) = cid.split_once("::") {
+                by_src.entry(src.to_string()).or_default().push(ch.to_string());
+            }
+        }
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT p.id, p.channel_id, p.start_ts, COALESCE(p.stop_ts, p.start_ts + 1800) AS eff_stop, p.title, p.desc
+                 FROM json_each(?2) j
+                 JOIN programmes p
+                   ON p.source_id = ?1
+                  AND p.channel_id = j.value
+                  AND p.start_ts >= (?3 - 86400)
+                  AND p.start_ts < ?4
+                  AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?3
+                 ORDER BY p.channel_id ASC, p.start_ts ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        for (src, ch_list) in by_src {
+            let offset_secs = get_source_time_offset(conn, &src) as i64 * 3600;
+            let raw_start = window_start_ts - offset_secs;
+            let raw_end = window_end_ts - offset_secs;
+            let json_ids = serde_json::to_string(&ch_list).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![src, json_ids, raw_start, raw_end], |r| {
+                    let raw_ch: String = r.get(1)?;
+                    let s_ts: i64 = r.get(2)?;
+                    let e_ts: i64 = r.get(3)?;
+                    Ok(WindowProgramme {
+                        id: r.get(0)?,
+                        source_id: src.clone(),
+                        channel_id: format!("{}::{}", src, raw_ch),
+                        start_ts: s_ts + offset_secs,
+                        stop_ts: e_ts + offset_secs,
+                        title: r.get(4)?,
+                        desc: r.get(5)?,
+                        is_trakt_watchlist: false,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for item in rows.flatten() {
+                items.push(item);
+            }
+        }
+        return Ok(items);
+    }
+
+    let offset_secs = get_source_time_offset(conn, source_id) as i64 * 3600;
+    let raw_start = window_start_ts - offset_secs;
+    let raw_end = window_end_ts - offset_secs;
+    let json_ids = serde_json::to_string(channel_ids).map_err(|e| e.to_string())?;
+
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT p.id, p.channel_id, p.start_ts, COALESCE(p.stop_ts, p.start_ts + 1800) AS eff_stop, p.title, p.desc
+             FROM json_each(?2) j
+             JOIN programmes p
+               ON p.source_id = ?1
+              AND p.channel_id = j.value
+              AND p.start_ts >= (?3 - 86400)
+              AND p.start_ts < ?4
+              AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?3
+             ORDER BY p.channel_id ASC, p.start_ts ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map(params![source_id, json_ids, raw_start, raw_end], |r| {
+            let s_ts: i64 = r.get(2)?;
+            let e_ts: i64 = r.get(3)?;
+            Ok(WindowProgramme {
+                id: r.get(0)?,
+                source_id: source_id.to_string(),
+                channel_id: r.get(1)?,
+                start_ts: s_ts + offset_secs,
+                stop_ts: e_ts + offset_secs,
+                title: r.get(4)?,
+                desc: r.get(5)?,
+                is_trakt_watchlist: false,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    for item in rows.flatten() {
+        items.push(item);
+    }
+    Ok(items)
+}
+
+#[tauri::command]
+async fn get_epg_window(
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+    channel_ids: Vec<String>,
+    window_start_ts: i64,
+    window_end_ts: i64,
+) -> Result<Vec<WindowProgramme>, String> {
+    let mut items = state
+        .run_ro(move |conn| {
+            query_epg_window_inner(conn, &source_id, &channel_ids, window_start_ts, window_end_ts)
+        })
+        .await?;
+
+    if !items.is_empty() {
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
+        let mut unique_titles = Vec::with_capacity(items.len());
+        for w in &items {
+            if seen.insert(w.title.as_str()) {
+                unique_titles.push(w.title.clone());
+            }
+        }
+        let matched = trakt::matcher::match_titles_for_state(state.inner(), &unique_titles).await;
+        if !matched.is_empty() {
+            for w in &mut items {
+                w.is_trakt_watchlist = matched.contains(&w.title);
+            }
+        }
+    }
+    Ok(items)
+}
+
+fn search_epg_grid_inner(
+    conn: &Connection,
+    source_id: &str,
+    query: &str,
+    day_start_ts: i64,
+    day_end_ts: i64,
+    include_desc: bool,
+) -> Result<EpgGridSearchResult, String> {
+    use std::collections::{HashMap, HashSet};
+
+    if source_id.trim().is_empty() || day_end_ts <= day_start_ts {
+        return Ok(EpgGridSearchResult {
+            matched_channel_ids: Vec::new(),
+            matched_titles: Vec::new(),
+            first_hit: None,
+        });
+    }
+
+    let prepared = crate::search::PreparedQuery::new(query, crate::search::SearchOptions::default());
+    if prepared.is_empty || prepared.tokens.is_empty() {
+        return Ok(EpgGridSearchResult {
+            matched_channel_ids: Vec::new(),
+            matched_titles: Vec::new(),
+            first_hit: None,
+        });
+    }
+
+    let mut matched_ch_set: HashSet<String> = HashSet::new();
+    let mut matched_channel_ids: Vec<String> = Vec::new();
+    let mut matched_title_set: HashSet<String> = HashSet::new();
+    let mut matched_titles: Vec<String> = Vec::new();
+    let mut first_title_hit: Option<EpgGridFirstHit> = None;
+    let mut first_any_hit: Option<EpgGridFirstHit> = None;
+    let mut title_cache: HashMap<String, bool> = HashMap::new();
+
+    if source_id == "__ALL_FAVORITES__" {
+        let mut fav_stmt = conn
+            .prepare(
+                "SELECT c.source_id, c.id, COALESCE(s.time_offset, 0)
+                 FROM channels c
+                 JOIN sources s ON s.id = c.source_id
+                 JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+                 WHERE cus.is_favorite = 1 AND COALESCE(cus.is_hidden, 0) = 0",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut by_src: HashMap<String, (i64, HashSet<String>)> = HashMap::new();
+        for row in fav_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)? as i64 * 3600,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            by_src
+                .entry(row.0)
+                .or_insert_with(|| (row.2, HashSet::new()))
+                .1
+                .insert(row.1);
+        }
+
+        let mut scan_stmt = conn
+            .prepare_cached(
+                "SELECT p.channel_id, p.start_ts, p.title, p.desc
+                 FROM programmes p
+                 WHERE p.source_id = ?1
+                   AND p.start_ts >= (?2 - 86400)
+                   AND p.start_ts < ?3
+                   AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?2
+                 ORDER BY p.start_ts ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        for (src, (offset_secs, allowed_chs)) in by_src {
+            let raw_start = day_start_ts - offset_secs;
+            let raw_end = day_end_ts - offset_secs;
+            let mut rows = scan_stmt
+                .query(params![src, raw_start, raw_end])
+                .map_err(|e| e.to_string())?;
+            while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                let raw_ch: String = r.get(0).map_err(|e| e.to_string())?;
+                if !allowed_chs.contains(&raw_ch) {
+                    continue;
+                }
+                let start_ts: i64 = r.get(1).map_err(|e| e.to_string())?;
+                let title: String = r.get(2).map_err(|e| e.to_string())?;
+                let title_matched = *title_cache
+                    .entry(title.clone())
+                    .or_insert_with(|| prepared.matches(&title));
+                let desc_matched = if !title_matched && include_desc {
+                    let desc: String = r.get(3).map_err(|e| e.to_string())?;
+                    prepared.matches(&desc)
+                } else {
+                    false
+                };
+                if !title_matched && !desc_matched {
+                    continue;
+                }
+
+                let comp_ch = format!("{}::{}", src, raw_ch);
+                let adj_ts = start_ts + offset_secs;
+                if matched_ch_set.insert(comp_ch.clone()) {
+                    matched_channel_ids.push(comp_ch.clone());
+                }
+                if matched_title_set.insert(title.clone()) {
+                    matched_titles.push(title.clone());
+                }
+                if title_matched
+                    && first_title_hit
+                        .as_ref()
+                        .is_none_or(|h| adj_ts < h.start_ts)
+                {
+                    first_title_hit = Some(EpgGridFirstHit {
+                        channel_id: comp_ch.clone(),
+                        start_ts: adj_ts,
+                        title: title.clone(),
+                    });
+                }
+                if first_any_hit
+                    .as_ref()
+                    .is_none_or(|h| adj_ts < h.start_ts)
+                {
+                    first_any_hit = Some(EpgGridFirstHit {
+                        channel_id: comp_ch,
+                        start_ts: adj_ts,
+                        title,
+                    });
+                }
+            }
+        }
+
+        return Ok(EpgGridSearchResult {
+            matched_channel_ids,
+            matched_titles,
+            first_hit: first_title_hit.or(first_any_hit),
+        });
+    }
+
+    let mut hidden_stmt = conn
+        .prepare("SELECT channel_id FROM channel_user_settings WHERE source_id = ?1 AND is_hidden = 1")
+        .map_err(|e| e.to_string())?;
+    let hidden_channels: HashSet<String> = hidden_stmt
+        .query_map(params![source_id], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+
+    let offset_secs = get_source_time_offset(conn, source_id) as i64 * 3600;
+    let raw_start = day_start_ts - offset_secs;
+    let raw_end = day_end_ts - offset_secs;
+
+    let mut scan_stmt = conn
+        .prepare(
+            "SELECT p.channel_id, p.start_ts, p.title, p.desc
+             FROM programmes p
+             WHERE p.source_id = ?1
+               AND p.start_ts >= (?2 - 86400)
+               AND p.start_ts < ?3
+               AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?2
+             ORDER BY p.start_ts ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut rows = scan_stmt
+        .query(params![source_id, raw_start, raw_end])
+        .map_err(|e| e.to_string())?;
+    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+        let ch_id: String = r.get(0).map_err(|e| e.to_string())?;
+        if hidden_channels.contains(&ch_id) {
+            continue;
+        }
+        let start_ts: i64 = r.get(1).map_err(|e| e.to_string())?;
+        let title: String = r.get(2).map_err(|e| e.to_string())?;
+        let title_matched = *title_cache
+            .entry(title.clone())
+            .or_insert_with(|| prepared.matches(&title));
+        let desc_matched = if !title_matched && include_desc {
+            let desc: String = r.get(3).map_err(|e| e.to_string())?;
+            prepared.matches(&desc)
+        } else {
+            false
+        };
+        if !title_matched && !desc_matched {
+            continue;
+        }
+
+        let adj_ts = start_ts + offset_secs;
+        if matched_ch_set.insert(ch_id.clone()) {
+            matched_channel_ids.push(ch_id.clone());
+        }
+        if matched_title_set.insert(title.clone()) {
+            matched_titles.push(title.clone());
+        }
+        if title_matched && first_title_hit.is_none() {
+            first_title_hit = Some(EpgGridFirstHit {
+                channel_id: ch_id.clone(),
+                start_ts: adj_ts,
+                title: title.clone(),
+            });
+        }
+        if first_any_hit.is_none() {
+            first_any_hit = Some(EpgGridFirstHit {
+                channel_id: ch_id,
+                start_ts: adj_ts,
+                title,
+            });
+        }
+    }
+
+    Ok(EpgGridSearchResult {
+        matched_channel_ids,
+        matched_titles,
+        first_hit: first_title_hit.or(first_any_hit),
+    })
+}
+
+#[tauri::command]
+async fn search_epg_grid(
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+    query: String,
+    day_start_ts: i64,
+    day_end_ts: i64,
+    include_desc: Option<bool>,
+) -> Result<EpgGridSearchResult, String> {
+    let inc_desc = include_desc.unwrap_or(true);
+    state
+        .run_ro(move |conn| {
+            search_epg_grid_inner(conn, &source_id, &query, day_start_ts, day_end_ts, inc_desc)
+        })
+        .await
 }
 
 #[tauri::command]
@@ -1111,6 +2079,7 @@ fn delete_source_in_conn(conn: &mut Connection, source_id: &str) -> Result<(), S
     tx.execute("DELETE FROM channel_user_settings WHERE source_id = ?1", params![source_id]).ok();
 
     tx.commit().map_err(|e| format!("Törlési mentési hiba: {}", e))?;
+    checkpoint_wal_truncate(conn);
     Ok(())
 }
 
@@ -1138,14 +2107,18 @@ async fn save_source_order(state: tauri::State<'_, AppState>, order: Vec<String>
 #[tauri::command]
 async fn clear_entire_database(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let mut conn = state.db.lock().await;
-    let tx = conn.transaction().map_err(|e| format!("DB tranzakció hiba: {}", e))?;
+    {
+        let tx = conn.transaction().map_err(|e| format!("DB tranzakció hiba: {}", e))?;
 
-    tx.execute("DELETE FROM channels", []).ok();
-    tx.execute("DELETE FROM programmes", []).ok();
-    tx.execute("DELETE FROM tmdb_cache", []).ok();
-    tx.execute("UPDATE sources SET last_downloaded = NULL, etag = NULL, last_modified = NULL", []).ok();
+        tx.execute("DELETE FROM channels", []).ok();
+        tx.execute("DELETE FROM programmes", []).ok();
+        tx.execute("DELETE FROM tmdb_cache", []).ok();
+        tx.execute("UPDATE sources SET last_downloaded = NULL, etag = NULL, last_modified = NULL", []).ok();
 
-    tx.commit().map_err(|e| format!("Törlési mentési hiba: {}", e))?;
+        tx.commit().map_err(|e| format!("Törlési mentési hiba: {}", e))?;
+    }
+    let _ro_pause = RoDbPauseGuard::acquire(state.inner(), &conn);
+    checkpoint_wal_truncate(&conn);
     Ok(())
 }
 
@@ -2275,7 +3248,11 @@ async fn find_duplicate_logos(state: tauri::State<'_, AppState>) -> Result<Dupli
 #[tauri::command]
 async fn deduplicate_logos(state: tauri::State<'_, AppState>) -> Result<DeduplicationResult, String> {
     let conn = state.db.lock().await;
-    deduplicate_logos_inner(&conn)
+    let _ro_pause = RoDbPauseGuard::acquire(state.inner(), &conn);
+    checkpoint_wal_truncate(&conn);
+    let res = deduplicate_logos_inner(&conn);
+    checkpoint_wal_truncate(&conn);
+    res
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -2348,54 +3325,89 @@ async fn get_image_cache_stats(state: tauri::State<'_, AppState>) -> Result<Cach
     Ok(get_image_cache_stats_from_conn(&conn))
 }
 
+pub(crate) fn clear_logo_cache_in_conn(conn: &Connection) -> Result<usize, String> {
+    let count = conn
+        .execute(
+            "DELETE FROM images_db.image_urls WHERE image_type = 'logo' AND url NOT LIKE '%image.tmdb.org%'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+    conn.execute(
+        "DELETE FROM images_db.failed_logo_cache WHERE url NOT LIKE '%image.tmdb.org%'",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM images_db.images WHERE NOT EXISTS (SELECT 1 FROM images_db.image_urls iu WHERE iu.image_id = images_db.images.id)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    checkpoint_wal_truncate(conn);
+    conn.execute("VACUUM images_db", [])
+        .map_err(|e| format!("images.db VACUUM hiba: {}", e))?;
+    checkpoint_wal_truncate(conn);
+    Ok(count)
+}
+
+pub(crate) fn clear_poster_cache_in_conn(conn: &Connection) -> Result<usize, String> {
+    let count = conn
+        .execute(
+            "DELETE FROM images_db.image_urls WHERE image_type = 'poster' OR url LIKE '%image.tmdb.org%'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+    conn.execute(
+        "DELETE FROM images_db.failed_logo_cache WHERE url LIKE '%image.tmdb.org%'",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM images_db.images WHERE NOT EXISTS (SELECT 1 FROM images_db.image_urls iu WHERE iu.image_id = images_db.images.id)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    checkpoint_wal_truncate(conn);
+    conn.execute("VACUUM images_db", [])
+        .map_err(|e| format!("images.db VACUUM hiba: {}", e))?;
+    checkpoint_wal_truncate(conn);
+    Ok(count)
+}
+
+pub(crate) fn clear_all_image_cache_in_conn(conn: &Connection) -> Result<(), String> {
+    conn.execute("DELETE FROM images_db.image_urls", [])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM images_db.images", [])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM images_db.failed_logo_cache", [])
+        .map_err(|e| e.to_string())?;
+    checkpoint_wal_truncate(conn);
+    conn.execute("VACUUM images_db", [])
+        .map_err(|e| format!("images.db VACUUM hiba: {}", e))?;
+    checkpoint_wal_truncate(conn);
+    Ok(())
+}
+
 #[tauri::command]
 async fn clear_logo_cache(state: tauri::State<'_, AppState>) -> Result<usize, String> {
     let conn = state.db.lock().await;
-    let count = conn.execute(
-        "DELETE FROM images_db.image_urls WHERE image_type = 'logo' AND url NOT LIKE '%image.tmdb.org%'",
-        [],
-    ).map_err(|e| e.to_string())?;
-
-    let _ = conn.execute(
-        "DELETE FROM images_db.failed_logo_cache WHERE url NOT LIKE '%image.tmdb.org%'",
-        [],
-    );
-    let _ = conn.execute(
-        "DELETE FROM images_db.images WHERE id NOT IN (SELECT DISTINCT image_id FROM images_db.image_urls)",
-        [],
-    );
-    let _ = conn.execute("VACUUM images_db", []);
-    Ok(count)
+    let _ro_pause = RoDbPauseGuard::acquire(state.inner(), &conn);
+    clear_logo_cache_in_conn(&conn)
 }
 
 #[tauri::command]
 async fn clear_poster_cache(state: tauri::State<'_, AppState>) -> Result<usize, String> {
     let conn = state.db.lock().await;
-    let count = conn.execute(
-        "DELETE FROM images_db.image_urls WHERE image_type = 'poster' OR url LIKE '%image.tmdb.org%'",
-        [],
-    ).map_err(|e| e.to_string())?;
-
-    let _ = conn.execute(
-        "DELETE FROM images_db.failed_logo_cache WHERE url LIKE '%image.tmdb.org%'",
-        [],
-    );
-    let _ = conn.execute(
-        "DELETE FROM images_db.images WHERE id NOT IN (SELECT DISTINCT image_id FROM images_db.image_urls)",
-        [],
-    );
-    let _ = conn.execute("VACUUM images_db", []);
-    Ok(count)
+    let _ro_pause = RoDbPauseGuard::acquire(state.inner(), &conn);
+    clear_poster_cache_in_conn(&conn)
 }
 
 #[tauri::command]
 async fn clear_all_image_cache(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let conn = state.db.lock().await;
-    let _ = conn.execute("DELETE FROM images_db.image_urls", []);
-    let _ = conn.execute("DELETE FROM images_db.images", []);
-    let _ = conn.execute("DELETE FROM images_db.failed_logo_cache", []);
-    let _ = conn.execute("VACUUM images_db", []);
-    Ok(())
+    let _ro_pause = RoDbPauseGuard::acquire(state.inner(), &conn);
+    clear_all_image_cache_in_conn(&conn)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -2437,10 +3449,23 @@ fn is_images_db_attached(conn: &Connection) -> bool {
     false
 }
 
+fn checkpoint_wal_truncate(conn: &Connection) {
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    if is_images_db_attached(conn) {
+        let _ = conn.execute_batch("PRAGMA images_db.wal_checkpoint(TRUNCATE);");
+    }
+}
+
 fn sqlite_db_bytes(conn: &Connection, schema: &str, file_path: Option<&std::path::Path>) -> u64 {
     if let Some(p) = file_path {
         if let Ok(meta) = fs::metadata(p) {
-            return meta.len();
+            let mut total = meta.len();
+            let mut wal_name = p.as_os_str().to_os_string();
+            wal_name.push("-wal");
+            if let Ok(wal_meta) = fs::metadata(std::path::PathBuf::from(wal_name)) {
+                total = total.saturating_add(wal_meta.len());
+            }
+            return total;
         }
     }
     let page_count: u64 = conn
@@ -2572,12 +3597,14 @@ pub(crate) fn maintain_database_inner(
     };
 
     let _ = conn.execute("PRAGMA optimize", []);
+    checkpoint_wal_truncate(conn);
     conn.execute("VACUUM", [])
         .map_err(|e| format!("epg.db VACUUM hiba: {}", e))?;
     if has_images {
         conn.execute("VACUUM images_db", [])
             .map_err(|e| format!("images.db VACUUM hiba: {}", e))?;
     }
+    checkpoint_wal_truncate(conn);
 
     let after_bytes = sqlite_db_bytes(conn, "main", epg_path).saturating_add(if has_images {
         sqlite_db_bytes(conn, "images_db", images_path)
@@ -2618,6 +3645,7 @@ async fn maintain_database(state: tauri::State<'_, AppState>) -> Result<Maintena
     let epg_path = state.data_dir.join("epg.db");
     let images_path = state.data_dir.join("images.db");
     let conn = state.db.lock().await;
+    let _ro_pause = RoDbPauseGuard::acquire(state.inner(), &conn);
     maintain_database_inner(&conn, Some(epg_path.as_path()), Some(images_path.as_path()))
 }
 
@@ -2647,6 +3675,16 @@ struct ChannelLogoStats {
     total_channels: usize,
     with_logo_count: usize,
     missing_logo_count: usize,
+    uncached_logo_count: usize,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct UncachedLogoChannel {
+    id: String,
+    source_id: String,
+    name: String,
+    logo_url: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -3765,45 +4803,189 @@ async fn find_channel_logo_wikimedia(state: tauri::State<'_, AppState>, source_i
     find_channel_logo_wikimedia_inner(state.inner(), source_id, channel_id, channel_name, country_code).await
 }
 
-#[tauri::command]
-async fn get_channel_logo_stats(state: tauri::State<'_, AppState>, source_id: Option<String>) -> Result<ChannelLogoStats, String> {
-    let conn = state.db.lock().await;
-    let filter_source = source_id.as_deref().filter(|s| !s.is_empty() && *s != "__ALL_SOURCES__");
-
-    let (total, with_logo): (i64, i64) = if let Some(sid) = filter_source {
-        let sql = "SELECT 
+pub(crate) fn get_channel_logo_stats_inner(
+    conn: &Connection,
+    source_id: Option<&str>,
+) -> Result<ChannelLogoStats, String> {
+    let filter_source = source_id.filter(|s| !s.is_empty() && *s != "__ALL_SOURCES__");
+    let now_ts = trakt::now_epoch_secs();
+    let where_clause = if filter_source.is_some() {
+        "WHERE c.source_id = ?2"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT
                 COUNT(*) as total,
-                SUM(CASE WHEN (cus.custom_icon IS NOT NULL AND cus.custom_icon != '') OR (c.icon IS NOT NULL AND c.icon != '') THEN 1 ELSE 0 END) as with_logo
+                SUM(CASE WHEN COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) IS NOT NULL
+                          AND (img.id IS NOT NULL
+                               OR (COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) NOT LIKE 'http://%'
+                                   AND COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) NOT LIKE 'https://%'))
+                         THEN 1 ELSE 0 END) as with_logo,
+                SUM(CASE WHEN COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) IS NULL
+                         THEN 1 ELSE 0 END) as missing,
+                SUM(CASE WHEN COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) IS NOT NULL
+                          AND (COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) LIKE 'http://%'
+                               OR COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) LIKE 'https://%')
+                          AND img.id IS NULL
+                          AND flc.url IS NULL
+                         THEN 1 ELSE 0 END) as uncached
              FROM channels c
              LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
-             WHERE c.source_id = ?1";
-        conn.query_row(sql, params![sid], |r| {
-            let tot: i64 = r.get(0).unwrap_or(0);
-            let wl: i64 = r.get(1).unwrap_or(0);
-            Ok((tot, wl))
-        }).unwrap_or((0, 0))
-    } else {
-        let sql = "SELECT 
-                COUNT(*) as total,
-                SUM(CASE WHEN (cus.custom_icon IS NOT NULL AND cus.custom_icon != '') OR (c.icon IS NOT NULL AND c.icon != '') THEN 1 ELSE 0 END) as with_logo
-             FROM channels c
-             LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id";
-        conn.query_row(sql, [], |r| {
-            let tot: i64 = r.get(0).unwrap_or(0);
-            let wl: i64 = r.get(1).unwrap_or(0);
-            Ok((tot, wl))
-        }).unwrap_or((0, 0))
+             LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
+             LEFT JOIN images_db.images img ON img.id = iu.image_id
+             LEFT JOIN images_db.failed_logo_cache flc ON flc.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon) AND flc.expires_at > ?1
+             {where_clause}"
+    );
+
+    let map_row = |r: &rusqlite::Row| {
+        Ok((
+            r.get::<_, i64>(0).unwrap_or(0),
+            r.get::<_, i64>(1).unwrap_or(0),
+            r.get::<_, i64>(2).unwrap_or(0),
+            r.get::<_, i64>(3).unwrap_or(0),
+        ))
     };
 
-    let total_usize = total.max(0) as usize;
-    let with_logo_usize = with_logo.max(0) as usize;
-    let missing = total_usize.saturating_sub(with_logo_usize);
+    let (total, with_logo, missing, uncached) = if let Some(sid) = filter_source {
+        conn.query_row(&sql, params![now_ts, sid], map_row)
+            .unwrap_or((0, 0, 0, 0))
+    } else {
+        conn.query_row(&sql, params![now_ts], map_row)
+            .unwrap_or((0, 0, 0, 0))
+    };
 
     Ok(ChannelLogoStats {
-        total_channels: total_usize,
-        with_logo_count: with_logo_usize,
-        missing_logo_count: missing,
+        total_channels: total.max(0) as usize,
+        with_logo_count: with_logo.max(0) as usize,
+        missing_logo_count: missing.max(0) as usize,
+        uncached_logo_count: uncached.max(0) as usize,
     })
+}
+
+#[tauri::command]
+async fn get_channel_logo_stats(state: tauri::State<'_, AppState>, source_id: Option<String>) -> Result<ChannelLogoStats, String> {
+    state
+        .run_ro(move |conn| get_channel_logo_stats_inner(conn, source_id.as_deref()))
+        .await
+}
+
+#[tauri::command]
+async fn get_uncached_logo_channels(state: tauri::State<'_, AppState>, source_id: Option<String>) -> Result<Vec<UncachedLogoChannel>, String> {
+    state.run_ro(move |conn| {
+        let filter_source = source_id.as_deref().filter(|s| !s.is_empty() && *s != "__ALL_SOURCES__").map(|s| s.to_string());
+        let now_ts = trakt::now_epoch_secs();
+        let source_filter = if filter_source.is_some() {
+            "c.source_id = ?2 AND "
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT c.id,
+                    c.source_id,
+                    COALESCE(NULLIF(cus.custom_name, ''), c.name) AS display_name,
+                    COALESCE(NULLIF(cus.custom_icon, ''), c.icon) AS effective_url
+             FROM channels c
+             LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+             LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
+             LEFT JOIN images_db.images img ON img.id = iu.image_id
+             LEFT JOIN images_db.failed_logo_cache flc ON flc.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon) AND flc.expires_at > ?1
+             WHERE {source_filter}COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) IS NOT NULL
+               AND (COALESCE(NULLIF(cus.custom_icon, ''), c.icon) LIKE 'http://%'
+                    OR COALESCE(NULLIF(cus.custom_icon, ''), c.icon) LIKE 'https://%')
+               AND img.id IS NULL
+               AND flc.url IS NULL
+             ORDER BY display_name ASC"
+        );
+
+        let mut items = Vec::new();
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let map_row = |r: &rusqlite::Row| {
+            Ok(UncachedLogoChannel {
+                id: r.get(0)?,
+                source_id: r.get(1)?,
+                name: r.get(2)?,
+                logo_url: r.get(3)?,
+            })
+        };
+        if let Some(sid) = filter_source {
+            let rows = stmt.query_map(params![now_ts, sid], map_row).map_err(|e| e.to_string())?;
+            for item in rows.flatten() {
+                items.push(item);
+            }
+        } else {
+            let rows = stmt.query_map(params![now_ts], map_row).map_err(|e| e.to_string())?;
+            for item in rows.flatten() {
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }).await
+}
+
+pub(crate) fn clear_channel_logo_urls_in_conn(
+    conn: &Connection,
+    source_id: Option<&str>,
+) -> Result<usize, String> {
+    let filter_source = source_id.filter(|s| !s.is_empty() && *s != "__ALL_SOURCES__");
+
+    let count: i64 = if let Some(sid) = filter_source {
+        conn.query_row(
+            "SELECT COUNT(*)
+             FROM channels c
+             LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+             WHERE c.source_id = ?1
+               AND COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) IS NOT NULL",
+            params![sid],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        conn.query_row(
+            "SELECT COUNT(*)
+             FROM channels c
+             LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+             WHERE COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    if let Some(sid) = filter_source {
+        conn.execute(
+            "UPDATE channel_user_settings SET custom_icon = NULL WHERE source_id = ?1 AND custom_icon IS NOT NULL",
+            params![sid],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE channels SET icon = '' WHERE source_id = ?1 AND icon IS NOT NULL AND icon != ''",
+            params![sid],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.execute(
+            "UPDATE channel_user_settings SET custom_icon = NULL WHERE custom_icon IS NOT NULL",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE channels SET icon = '' WHERE icon IS NOT NULL AND icon != ''",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    Ok(count.max(0) as usize)
+}
+
+#[tauri::command]
+async fn clear_channel_logo_urls(
+    state: tauri::State<'_, AppState>,
+    source_id: Option<String>,
+) -> Result<usize, String> {
+    let conn = state.db.lock().await;
+    clear_channel_logo_urls_in_conn(&conn, source_id.as_deref())
 }
 
 #[tauri::command]
@@ -5986,6 +7168,209 @@ fn extract_xml_encoding_label(raw: &[u8]) -> Option<String> {
     }
 }
 
+struct TempFileGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+enum DecodeMode {
+    Utf8Passthrough,
+    Transcode(encoding_rs::Decoder),
+}
+
+struct EncodingDecodeReader<R: std::io::Read> {
+    inner: R,
+    raw_buf: Vec<u8>,
+    raw_pos: usize,
+    raw_eof: bool,
+    flushed: bool,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    out_len: usize,
+    mode: DecodeMode,
+}
+
+impl<R: std::io::Read> EncodingDecodeReader<R> {
+    fn new(mut inner: R) -> Result<Self, String> {
+        let mut init = vec![0u8; 8192];
+        let mut total = 0usize;
+        while total < 4096 {
+            let n = inner
+                .read(&mut init[total..])
+                .map_err(|e| format!("EPG adatfolyam olvasási hiba: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        let raw_eof = total < 4096;
+        init.truncate(total);
+
+        let (skip, mode) = if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(&init) {
+            if enc == encoding_rs::UTF_8 {
+                (bom_len, DecodeMode::Utf8Passthrough)
+            } else {
+                (bom_len, DecodeMode::Transcode(enc.new_decoder()))
+            }
+        } else if std::str::from_utf8(&init)
+            .err()
+            .is_none_or(|e| e.error_len().is_none())
+        {
+            if let Some(label) = extract_xml_encoding_label(&init) {
+                if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+                    if enc == encoding_rs::UTF_8 {
+                        (0, DecodeMode::Utf8Passthrough)
+                    } else {
+                        (0, DecodeMode::Transcode(enc.new_decoder()))
+                    }
+                } else {
+                    return Err(format!("Nem támogatott XML karakterkódolás: {}", label));
+                }
+            } else {
+                (0, DecodeMode::Utf8Passthrough)
+            }
+        } else if let Some(label) = extract_xml_encoding_label(&init) {
+            if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+                if enc == encoding_rs::UTF_8 {
+                    (0, DecodeMode::Utf8Passthrough)
+                } else {
+                    (0, DecodeMode::Transcode(enc.new_decoder()))
+                }
+            } else {
+                return Err(format!("Nem támogatott XML karakterkódolás: {}", label));
+            }
+        } else {
+            return Err(
+                "UTF8 konverziós hiba: a fájl nem érvényes UTF-8 és nincs felismerhető XML encoding fejléc"
+                    .to_string(),
+            );
+        };
+
+        Ok(Self {
+            inner,
+            raw_buf: init,
+            raw_pos: skip,
+            raw_eof,
+            flushed: false,
+            out_buf: Vec::new(),
+            out_pos: 0,
+            out_len: 0,
+            mode,
+        })
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for EncodingDecodeReader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+
+        match &mut self.mode {
+            DecodeMode::Utf8Passthrough => {
+                if self.raw_pos < self.raw_buf.len() {
+                    let avail = self.raw_buf.len() - self.raw_pos;
+                    let n = avail.min(dst.len());
+                    dst[..n].copy_from_slice(&self.raw_buf[self.raw_pos..self.raw_pos + n]);
+                    self.raw_pos += n;
+                    return Ok(n);
+                }
+                if self.raw_eof {
+                    return Ok(0);
+                }
+                let n = self.inner.read(dst)?;
+                if n == 0 {
+                    self.raw_eof = true;
+                }
+                Ok(n)
+            }
+            DecodeMode::Transcode(decoder) => loop {
+                if self.out_pos < self.out_len {
+                    let avail = self.out_len - self.out_pos;
+                    let n = avail.min(dst.len());
+                    dst[..n].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + n]);
+                    self.out_pos += n;
+                    return Ok(n);
+                }
+
+                if self.flushed {
+                    return Ok(0);
+                }
+
+                if self.raw_pos >= self.raw_buf.len() {
+                    if self.raw_eof {
+                        if self.out_buf.len() < 32 {
+                            self.out_buf.resize(32, 0);
+                        }
+                        let (res, _read, written, _err) =
+                            decoder.decode_to_utf8(b"", &mut self.out_buf, true);
+                        if res == encoding_rs::CoderResult::InputEmpty {
+                            self.flushed = true;
+                        }
+                        self.out_pos = 0;
+                        self.out_len = written;
+                        if written > 0 {
+                            continue;
+                        }
+                        if self.flushed {
+                            return Ok(0);
+                        }
+                        continue;
+                    }
+                    if self.raw_buf.len() < 16384 {
+                        self.raw_buf.resize(16384, 0);
+                    }
+                    let n = self.inner.read(&mut self.raw_buf)?;
+                    if n == 0 {
+                        self.raw_eof = true;
+                    }
+                    self.raw_pos = 0;
+                    self.raw_buf.truncate(n);
+                    continue;
+                }
+
+                let rem = self.raw_buf.len() - self.raw_pos;
+                let needed = rem * 4 + 32;
+                if self.out_buf.len() < needed {
+                    self.out_buf.resize(needed, 0);
+                }
+                let (result, read_bytes, written_bytes, _had_errors) = decoder.decode_to_utf8(
+                    &self.raw_buf[self.raw_pos..],
+                    &mut self.out_buf,
+                    self.raw_eof,
+                );
+                if read_bytes == 0 && written_bytes == 0 && !self.raw_eof {
+                    self.raw_buf.copy_within(self.raw_pos.., 0);
+                    let target_len = 16384.max(rem + 4096);
+                    self.raw_buf.resize(target_len, 0);
+                    let n = self.inner.read(&mut self.raw_buf[rem..])?;
+                    if n == 0 {
+                        self.raw_eof = true;
+                    }
+                    self.raw_pos = 0;
+                    self.raw_buf.truncate(rem + n);
+                    continue;
+                }
+                self.raw_pos += read_bytes;
+                if self.raw_eof && result == encoding_rs::CoderResult::InputEmpty {
+                    self.flushed = true;
+                }
+                self.out_pos = 0;
+                self.out_len = written_bytes;
+                if self.out_len > 0 || self.flushed {
+                    continue;
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
 fn decode_xmltv_bytes(bytes: &[u8]) -> Result<String, String> {
     let owned_raw: Vec<u8>;
     let raw: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
@@ -6026,8 +7411,41 @@ fn decode_xmltv_bytes(bytes: &[u8]) -> Result<String, String> {
     Err("UTF8 konverziós hiba: a fájl nem érvényes UTF-8 és nincs felismerhető XML encoding fejléc".to_string())
 }
 
+#[cfg(test)]
 pub(crate) async fn update_source_epg_inner(
     state: &AppState,
+    source_id: &str,
+    url: &str,
+) -> Result<(), String> {
+    update_source_epg_with_app(state, None, source_id, url).await
+}
+
+fn emit_epg_import_progress(
+    app: Option<&tauri::AppHandle>,
+    source_id: &str,
+    phase: &str,
+    bytes_downloaded: u64,
+    bytes_total: Option<u64>,
+    programmes_parsed: usize,
+) {
+    if let Some(handle) = app {
+        use tauri::Emitter;
+        let _ = handle.emit(
+            "epg-import-progress",
+            serde_json::json!({
+                "sourceId": source_id,
+                "phase": phase,
+                "bytesDownloaded": bytes_downloaded,
+                "bytesTotal": bytes_total,
+                "programmesParsed": programmes_parsed,
+            }),
+        );
+    }
+}
+
+async fn update_source_epg_with_app(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
     source_id: &str,
     url: &str,
 ) -> Result<(), String> {
@@ -6036,15 +7454,10 @@ pub(crate) async fn update_source_epg_inner(
     }
 
     // Rewrite github.com raw view URLs to raw.githubusercontent.com to avoid 504 errors.
-    // github.com/owner/repo/raw/refs/heads/branch/path
-    //   -> raw.githubusercontent.com/owner/repo/refs/heads/branch/path
-    // github.com/owner/repo/raw/branch/path  (legacy form, no refs/heads)
-    //   -> raw.githubusercontent.com/owner/repo/branch/path
     let url = {
         let trimmed = url.trim();
         if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
             let parts: Vec<&str> = rest.splitn(4, '/').collect();
-            // parts: [owner, repo, "raw", "refs/heads/branch/path" or "branch/path"]
             if parts.len() == 4 && parts[2] == "raw" {
                 format!("https://raw.githubusercontent.com/{}/{}/{}", parts[0], parts[1], parts[3])
             } else {
@@ -6089,7 +7502,7 @@ pub(crate) async fn update_source_epg_inner(
         }
     }
 
-    let response = req
+    let mut response = req
         .send()
         .await
         .map_err(|e| format!("Hálózati hiba: {}", e))?;
@@ -6120,17 +7533,122 @@ pub(crate) async fn update_source_epg_inner(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let bytes_total = response.content_length();
 
-    let bytes = response.bytes().await.map_err(|e| format!("Adatolvasási hiba: {}", e))?;
+    // Stream response chunks into a temp file on disk (bounded RAM usage for large EPG feeds)
+    let tmp_dir = if state.data_dir.as_os_str().is_empty() {
+        std::env::temp_dir()
+    } else {
+        state.data_dir.clone()
+    };
+    let tmp_path = tmp_dir.join(format!(
+        "epg_import_{}_{}_{}.tmp",
+        std::process::id(),
+        source_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>(),
+        trakt::now_epoch_secs()
+    ));
+    let _tmp_guard = TempFileGuard {
+        path: tmp_path.clone(),
+    };
 
-    // Offload gzip decompression, XML parsing, deduplication and stop-time repair off the async runtime
-    // and without holding the SQLite mutex.
+    let mut is_gzip = false;
+    let mut bytes_downloaded: u64 = 0;
+    {
+        use std::io::Write;
+        let file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("Átmeneti fájl létrehozási hiba: {}", e))?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut magic = [0u8; 2];
+        let mut magic_filled = 0usize;
+        let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
+
+        loop {
+            let chunk_res = tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                response.chunk(),
+            )
+            .await
+            .map_err(|_| "Adatfolyam időtúllépés letöltés közben (45s)".to_string())?;
+
+            let Some(chunk) = chunk_res.map_err(|e| format!("Adatolvasási hiba: {}", e))? else {
+                break;
+            };
+
+            if magic_filled < 2 {
+                let take = (2 - magic_filled).min(chunk.len());
+                magic[magic_filled..magic_filled + take].copy_from_slice(&chunk[..take]);
+                magic_filled += take;
+                if magic_filled == 2 {
+                    is_gzip = magic == [0x1f, 0x8b];
+                }
+            }
+
+            writer
+                .write_all(&chunk)
+                .map_err(|e| format!("Átmeneti fájl írási hiba: {}", e))?;
+            bytes_downloaded += chunk.len() as u64;
+
+            if last_emit.elapsed() >= std::time::Duration::from_millis(150) {
+                emit_epg_import_progress(
+                    app,
+                    source_id,
+                    "downloading",
+                    bytes_downloaded,
+                    bytes_total,
+                    0,
+                );
+                last_emit = std::time::Instant::now();
+            }
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Átmeneti fájl mentési hiba: {}", e))?;
+    }
+
+    emit_epg_import_progress(app, source_id, "parsing", bytes_downloaded, bytes_total, 0);
+
+    let parse_path = tmp_path.clone();
+    let app_for_parse = app.cloned();
+    let source_id_owned = source_id.to_string();
     let (parsed_channels, programmes) = tokio::task::spawn_blocking(move || {
-        let xml_string = decode_xmltv_bytes(&bytes)?;
-        parse_xmltv_str(&xml_string)
+        let file = std::fs::File::open(&parse_path)
+            .map_err(|e| format!("Átmeneti fájl megnyitási hiba: {}", e))?;
+        let buf_file = std::io::BufReader::with_capacity(64 * 1024, file);
+        let mut progress_cb = |count: usize| {
+            emit_epg_import_progress(
+                app_for_parse.as_ref(),
+                &source_id_owned,
+                "parsing",
+                bytes_downloaded,
+                bytes_total,
+                count,
+            );
+        };
+        if is_gzip {
+            let gz = GzDecoder::new(buf_file);
+            let dec = EncodingDecodeReader::new(gz)?;
+            let buf_reader = std::io::BufReader::with_capacity(64 * 1024, dec);
+            parse_xmltv_reader(buf_reader, Some(&mut progress_cb))
+        } else {
+            let dec = EncodingDecodeReader::new(buf_file)?;
+            let buf_reader = std::io::BufReader::with_capacity(64 * 1024, dec);
+            parse_xmltv_reader(buf_reader, Some(&mut progress_cb))
+        }
     })
     .await
     .map_err(|e| format!("Háttérszál hiba: {}", e))??;
+
+    // Temp file no longer needed once parsing finishes
+    drop(_tmp_guard);
+
+    emit_epg_import_progress(
+        app,
+        source_id,
+        "saving",
+        bytes_downloaded,
+        bytes_total,
+        programmes.len(),
+    );
 
     let mut conn = state.db.lock().await;
     let tx = conn.transaction().map_err(|e| format!("DB tranzakció hiba: {}", e))?;
@@ -6143,12 +7661,18 @@ pub(crate) async fn update_source_epg_inner(
     ).ok();
 
     tx.commit().map_err(|e| format!("Mentési hiba: {}", e))?;
+    checkpoint_wal_truncate(&conn);
     Ok(())
 }
 
 #[tauri::command]
-async fn update_source_epg(state: tauri::State<'_, AppState>, source_id: String, url: String) -> Result<(), String> {
-    update_source_epg_inner(state.inner(), &source_id, &url).await
+async fn update_source_epg(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    source_id: String,
+    url: String,
+) -> Result<(), String> {
+    update_source_epg_with_app(state.inner(), Some(&app), &source_id, &url).await
 }
 
 pub(crate) const DUMMY_STOP_SECS: i64 = 1800;
@@ -6273,12 +7797,12 @@ pub(crate) fn repair_source_programmes<T: RepairableProgramme>(programmes: &mut 
 }
 
 struct ParsedProgramme {
-    channel_id: String,
-    start: String,
-    stop: String,
-    title: String,
-    desc: String,
-    title_norm: String,
+    channel_id: std::sync::Arc<str>,
+    start: Box<str>,
+    stop: Box<str>,
+    title: Box<str>,
+    desc: Box<str>,
+    title_norm: Box<str>,
     start_ts: Option<i64>,
     stop_ts: Option<i64>,
 }
@@ -6297,34 +7821,54 @@ impl RepairableProgramme for ParsedProgramme {
         self.stop_ts
     }
     fn set_stop(&mut self, stop: String, stop_ts: i64) {
-        self.stop = stop;
+        self.stop = stop.into_boxed_str();
         self.stop_ts = Some(stop_ts);
     }
 }
 
-#[derive(Hash, Eq, PartialEq)]
-enum StartDedupKey {
-    Epoch(i64),
-    Raw(String),
+enum DedupBucket {
+    One(usize),
+    Many(Vec<usize>),
 }
 
-#[derive(Hash, Eq, PartialEq)]
-struct ProgrammeDedupKey {
-    channel_id: String,
-    start: StartDedupKey,
-    title_key: String,
+fn compute_prog_dedup_hash(
+    channel_id: &str,
+    start_ts: Option<i64>,
+    start_str: &str,
+    title_key: &str,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    channel_id.hash(&mut hasher);
+    if let Some(ts) = start_ts {
+        1u8.hash(&mut hasher);
+        ts.hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+        start_str.hash(&mut hasher);
+    }
+    title_key.hash(&mut hasher);
+    hasher.finish()
 }
 
 type ParsedXmltvResult = (Vec<(String, String, String)>, Vec<ParsedProgramme>);
 
+#[cfg(test)]
 fn parse_xmltv_str(xml_string: &str) -> Result<ParsedXmltvResult, String> {
+    parse_xmltv_reader(std::io::Cursor::new(xml_string.as_bytes()), None)
+}
+
+fn parse_xmltv_reader<R: std::io::BufRead>(
+    buf_read: R,
+    mut progress_cb: Option<&mut dyn FnMut(usize)>,
+) -> Result<ParsedXmltvResult, String> {
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
 
-    let mut reader = Reader::from_str(xml_string);
+    let mut reader = Reader::from_reader(buf_read);
     reader.trim_text(true);
 
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
     let mut current_tag = String::new();
     let mut tag_buf = String::new();
     let mut in_channel = false;
@@ -6340,29 +7884,37 @@ fn parse_xmltv_str(xml_string: &str) -> Result<ParsedXmltvResult, String> {
     let mut curr_prog_desc = String::new();
 
     let mut parsed_channels: Vec<(String, String, String)> = Vec::new();
+    let mut ch_interner: HashMap<String, std::sync::Arc<str>> = HashMap::new();
     let mut programmes: Vec<ParsedProgramme> = Vec::new();
-    let mut seen_programmes: std::collections::HashMap<ProgrammeDedupKey, usize> =
-        std::collections::HashMap::new();
+    let mut dedup_buckets: HashMap<u64, DedupBucket> = HashMap::new();
+    let mut last_progress_report = std::time::Instant::now();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                current_tag = name.clone();
+                let name_bytes = e.name();
+                let name_str = String::from_utf8_lossy(name_bytes.as_ref());
+                current_tag.clear();
+                current_tag.push_str(&name_str);
                 tag_buf.clear();
 
-                if name == "channel" {
+                if current_tag == "channel" {
                     in_channel = true;
-                    curr_ch_id.clear(); curr_ch_name.clear(); curr_ch_icon.clear();
+                    curr_ch_id.clear();
+                    curr_ch_name.clear();
+                    curr_ch_icon.clear();
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"id" {
                             curr_ch_id = String::from_utf8_lossy(&attr.value).to_string();
                         }
                     }
-                } else if name == "programme" {
+                } else if current_tag == "programme" {
                     in_programme = true;
-                    curr_prog_ch.clear(); curr_prog_start.clear(); curr_prog_stop.clear();
-                    curr_prog_title.clear(); curr_prog_desc.clear();
+                    curr_prog_ch.clear();
+                    curr_prog_start.clear();
+                    curr_prog_stop.clear();
+                    curr_prog_title.clear();
+                    curr_prog_desc.clear();
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"channel" {
                             curr_prog_ch = String::from_utf8_lossy(&attr.value).to_string();
@@ -6372,7 +7924,7 @@ fn parse_xmltv_str(xml_string: &str) -> Result<ParsedXmltvResult, String> {
                             curr_prog_stop = String::from_utf8_lossy(&attr.value).to_string();
                         }
                     }
-                } else if name == "icon" && in_channel {
+                } else if current_tag == "icon" && in_channel {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"src" {
                             curr_ch_icon = attr
@@ -6408,7 +7960,8 @@ fn parse_xmltv_str(xml_string: &str) -> Result<ParsedXmltvResult, String> {
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let end_name_bytes = e.name();
+                let name = String::from_utf8_lossy(end_name_bytes.as_ref());
                 if name == "display-name" && in_channel {
                     let val = tag_buf.trim();
                     if curr_ch_name.is_empty() && !val.is_empty() {
@@ -6442,35 +7995,84 @@ fn parse_xmltv_str(xml_string: &str) -> Result<ParsedXmltvResult, String> {
                         buf.clear();
                         continue;
                     }
-                    let title_norm = normalise_for_match(&clean_title(&curr_prog_title));
+                    let title_norm_str = normalise_for_match(&clean_title(&curr_prog_title));
                     let start_ts = xmltv_to_epoch(&curr_prog_start);
                     let stop_ts = xmltv_to_epoch(&curr_prog_stop);
+                    let ch_arc = if let Some(existing_arc) = ch_interner.get(&curr_prog_ch) {
+                        std::sync::Arc::clone(existing_arc)
+                    } else {
+                        let arc: std::sync::Arc<str> = std::sync::Arc::from(curr_prog_ch.as_str());
+                        ch_interner.insert(curr_prog_ch.clone(), std::sync::Arc::clone(&arc));
+                        arc
+                    };
 
-                    let dedup_key = ProgrammeDedupKey {
-                        channel_id: curr_prog_ch.clone(),
-                        start: match start_ts {
-                            Some(ts) => StartDedupKey::Epoch(ts),
-                            None => StartDedupKey::Raw(curr_prog_start.clone()),
-                        },
-                        title_key: if !title_norm.is_empty() {
-                            title_norm.clone()
+                    let dedup_hash = {
+                        let fallback_title_key;
+                        let title_key: &str = if !title_norm_str.is_empty() {
+                            &title_norm_str
                         } else {
-                            curr_prog_title.trim().to_lowercase()
-                        },
+                            fallback_title_key = curr_prog_title.trim().to_lowercase();
+                            &fallback_title_key
+                        };
+                        compute_prog_dedup_hash(&ch_arc, start_ts, &curr_prog_start, title_key)
                     };
 
                     let mut cand = ParsedProgramme {
-                        channel_id: curr_prog_ch.clone(),
-                        start: curr_prog_start.clone(),
-                        stop: curr_prog_stop.clone(),
-                        title: curr_prog_title.clone(),
-                        desc: curr_prog_desc.clone(),
-                        title_norm,
+                        channel_id: std::sync::Arc::clone(&ch_arc),
+                        start: curr_prog_start.clone().into_boxed_str(),
+                        stop: curr_prog_stop.clone().into_boxed_str(),
+                        title: curr_prog_title.clone().into_boxed_str(),
+                        desc: curr_prog_desc.clone().into_boxed_str(),
+                        title_norm: title_norm_str.into_boxed_str(),
                         start_ts,
                         stop_ts,
                     };
 
-                    if let Some(&idx) = seen_programmes.get(&dedup_key) {
+                    let matched_idx = {
+                        let cand_key_fallback;
+                        let cand_title_key: &str = if !cand.title_norm.is_empty() {
+                            &cand.title_norm
+                        } else {
+                            cand_key_fallback = cand.title.trim().to_lowercase();
+                            &cand_key_fallback
+                        };
+                        dedup_buckets.get(&dedup_hash).and_then(|bucket| {
+                            let is_same = |&idx: &usize| -> bool {
+                                let p = &programmes[idx];
+                                if !std::sync::Arc::ptr_eq(&p.channel_id, &cand.channel_id) {
+                                    return false;
+                                }
+                                let start_eq = match (p.start_ts, cand.start_ts) {
+                                    (Some(a), Some(b)) => a == b,
+                                    (None, None) => p.start == cand.start,
+                                    _ => false,
+                                };
+                                if !start_eq {
+                                    return false;
+                                }
+                                let p_title_key;
+                                let p_key: &str = if !p.title_norm.is_empty() {
+                                    &p.title_norm
+                                } else {
+                                    p_title_key = p.title.trim().to_lowercase();
+                                    &p_title_key
+                                };
+                                p_key == cand_title_key
+                            };
+                            match bucket {
+                                DedupBucket::One(idx) => {
+                                    if is_same(idx) {
+                                        Some(*idx)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                DedupBucket::Many(vec) => vec.iter().copied().find(|i| is_same(i)),
+                            }
+                        })
+                    };
+
+                    if let Some(idx) = matched_idx {
                         let existing = &mut programmes[idx];
                         let existing_valid = existing
                             .stop_ts
@@ -6483,7 +8085,7 @@ fn parse_xmltv_str(xml_string: &str) -> Result<ParsedXmltvResult, String> {
 
                         if !existing_valid && cand_valid {
                             if cand.desc.is_empty() && !existing.desc.is_empty() {
-                                cand.desc = std::mem::take(&mut existing.desc);
+                                cand.desc = std::mem::replace(&mut existing.desc, Box::from(""));
                             }
                             *existing = cand;
                         } else if existing_valid && !cand_valid {
@@ -6517,8 +8119,32 @@ fn parse_xmltv_str(xml_string: &str) -> Result<ParsedXmltvResult, String> {
                         }
                     } else {
                         let idx = programmes.len();
-                        seen_programmes.insert(dedup_key, idx);
                         programmes.push(cand);
+                        match dedup_buckets.entry(dedup_hash) {
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(DedupBucket::One(idx));
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut e) => match e.get_mut()
+                            {
+                                DedupBucket::One(first_idx) => {
+                                    let old = *first_idx;
+                                    *e.get_mut() = DedupBucket::Many(vec![old, idx]);
+                                }
+                                DedupBucket::Many(vec) => {
+                                    vec.push(idx);
+                                }
+                            },
+                        }
+                        if programmes.len() % 10000 == 0 {
+                            if let Some(ref mut cb) = progress_cb {
+                                if last_progress_report.elapsed()
+                                    >= std::time::Duration::from_millis(150)
+                                {
+                                    cb(programmes.len());
+                                    last_progress_report = std::time::Instant::now();
+                                }
+                            }
+                        }
                     }
                 }
                 current_tag.clear();
@@ -6531,6 +8157,8 @@ fn parse_xmltv_str(xml_string: &str) -> Result<ParsedXmltvResult, String> {
         buf.clear();
     }
 
+    drop(dedup_buckets);
+    drop(ch_interner);
     repair_source_programmes(&mut programmes);
     Ok((parsed_channels, programmes))
 }
@@ -6546,34 +8174,38 @@ fn write_parsed_xmltv_into_tx(
     tx.execute("DELETE FROM programmes WHERE source_id = ?1", params![source_id])
         .map_err(|e| format!("Műsorok törlési hiba: {}", e))?;
 
-    let mut ch_stmt = tx
-        .prepare("INSERT OR REPLACE INTO channels (id, source_id, name, icon) VALUES (?1, ?2, ?3, ?4)")
-        .map_err(|e| format!("DB előkészítési hiba: {}", e))?;
+    {
+        let mut ch_stmt = tx
+            .prepare_cached("INSERT OR REPLACE INTO channels (id, source_id, name, icon) VALUES (?1, ?2, ?3, ?4)")
+            .map_err(|e| format!("DB előkészítési hiba: {}", e))?;
 
-    for (ch_id, ch_name, ch_icon) in parsed_channels {
-        ch_stmt.execute(params![ch_id, source_id, ch_name, ch_icon]).ok();
+        for (ch_id, ch_name, ch_icon) in parsed_channels {
+            ch_stmt.execute(params![ch_id, source_id, ch_name, ch_icon]).ok();
+        }
     }
 
-    let mut prog_stmt = tx
-        .prepare(
-            "INSERT INTO programmes (channel_id, source_id, start, stop, title, desc, title_norm, start_ts, stop_ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )
-        .map_err(|e| format!("DB előkészítési hiba: {}", e))?;
+    {
+        let mut prog_stmt = tx
+            .prepare_cached(
+                "INSERT INTO programmes (channel_id, source_id, start, stop, title, desc, title_norm, start_ts, stop_ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .map_err(|e| format!("DB előkészítési hiba: {}", e))?;
 
-    for p in programmes {
-        prog_stmt
-            .execute(params![
-                p.channel_id,
-                source_id,
-                p.start,
-                p.stop,
-                p.title,
-                p.desc,
-                p.title_norm,
-                p.start_ts,
-                p.stop_ts,
-            ])
-            .ok();
+        for p in programmes {
+            prog_stmt
+                .execute(params![
+                    p.channel_id.as_ref(),
+                    source_id,
+                    p.start.as_ref(),
+                    p.stop.as_ref(),
+                    p.title.as_ref(),
+                    p.desc.as_ref(),
+                    p.title_norm.as_ref(),
+                    p.start_ts,
+                    p.stop_ts,
+                ])
+                .ok();
+        }
     }
 
     Ok(())
@@ -6776,12 +8408,13 @@ pub fn run() {
     // with gzip transport compression enabled for plain .xml feeds (while decode_xmltv_bytes still
     // transparently handles .xml.gz files via magic bytes) and a 60s timeout for large XML/GZ downloads.
     let http_epg_client = base_http_builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .expect("EPG HTTP kliens létrehozási hiba");
 
     let images_ro_slot: std::sync::Arc<
-        std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Connection>>>,
+        std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Option<Connection>>>>,
     > = std::sync::Arc::new(std::sync::OnceLock::new());
     let images_ro_for_proto = std::sync::Arc::clone(&images_ro_slot);
     let images_ro_for_setup = std::sync::Arc::clone(&images_ro_slot);
@@ -6813,8 +8446,9 @@ pub fn run() {
                 }
 
                 let found = conn_opt.and_then(|arc| {
-                    let conn = arc.lock().ok()?;
-                    read_image_bytes_by_sha256(&conn, &sha)
+                    let guard = arc.lock().ok()?;
+                    let conn = guard.as_ref()?;
+                    read_image_bytes_by_sha256(conn, &sha)
                 });
 
                 match found {
@@ -6854,22 +8488,24 @@ pub fn run() {
 
             // Dedicated read-only connection to images.db for serving cached logos/posters via epgimg://
             // without ever blocking behind epg.db write transactions.
-            if let Ok(c) = rusqlite::Connection::open_with_flags(
-                data_dir.join("images.db"),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            ) {
-                #[cfg(target_os = "android")]
-                let ro_pragma = "PRAGMA busy_timeout = 5000; PRAGMA cache_size = -8000;";
-                #[cfg(not(target_os = "android"))]
-                let ro_pragma = "PRAGMA busy_timeout = 5000; PRAGMA cache_size = -16000;";
-                let _ = c.execute_batch(ro_pragma);
-                let _ = images_ro_for_setup.set(std::sync::Arc::new(std::sync::Mutex::new(c)));
-            }
+            let images_ro_arc = if let Some(c) = open_images_ro_connection(&data_dir) {
+                let arc = std::sync::Arc::new(std::sync::Mutex::new(Some(c)));
+                let _ = images_ro_for_setup.set(std::sync::Arc::clone(&arc));
+                Some(arc)
+            } else {
+                None
+            };
+
+            // Dedicated read-only connection to epg.db (with read-only images.db attached) for
+            // non-blocking EPG grid windowing, channel listing, and search queries.
+            let epg_ro_arc = open_epg_ro_connection(&data_dir)
+                .map(|c| std::sync::Arc::new(std::sync::Mutex::new(Some(c))));
 
             app.manage(AppState {
                 data_dir,
                 db: Mutex::new(db_conn),
+                epg_ro_db: epg_ro_arc,
+                images_ro_db: images_ro_arc,
                 http: http_client,
                 http_epg: http_epg_client,
                 trakt: trakt_state,
@@ -6995,6 +8631,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_epg_data,
+            get_source_epg_meta,
+            get_day_active_channels,
+            get_epg_window,
+            search_epg_grid,
             get_source_channels,
             get_channel_programmes,
             get_source_channels_with_now,
@@ -7028,6 +8668,8 @@ pub fn run() {
             get_database_stats,
             maintain_database,
             get_channel_logo_stats,
+            get_uncached_logo_channels,
+            clear_channel_logo_urls,
             get_missing_logo_channels,
             preload_logo_sources,
             find_channel_logo_github,
@@ -7078,7 +8720,6 @@ pub fn run() {
             trakt::commands::trakt_get_calendar_global,
             trakt::commands::trakt_get_global_calendar_filters,
             trakt::commands::trakt_set_global_calendar_filters,
-            trakt::commands::trakt_match_titles,
             trakt::commands::trakt_find_epg_airings,
             trakt::commands::trakt_get_watchlist_epg_airings,
             trakt::commands::trakt_get_stats,
@@ -7106,8 +8747,18 @@ pub fn run() {
             google::commands::google_set_target_calendar,
             google::commands::google_get_sync_state
         ])
-        .run(tauri::generate_context!())
-        .expect("Hiba a Tauri indításakor");
+        .build(tauri::generate_context!())
+        .expect("Hiba a Tauri indításakor")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                use tauri::Manager;
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    if let Ok(conn) = st.db.try_lock() {
+                        checkpoint_wal_truncate(&conn);
+                    }
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -8756,6 +10407,506 @@ mod tests {
         let desc_hits = search_epg_programmes_inner(&conn, "__ALL_FAVORITES__", "thriller", None, 1).unwrap();
         assert_eq!(desc_hits.len(), 1);
         assert_eq!(desc_hits[0].channel_id, "s1::c1");
+    }
+
+    #[test]
+    fn test_wal_mode_concurrent_ro_and_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "epg_test_wal_{}_{}",
+            std::process::id(),
+            trakt::now_epoch_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut rw = open_and_init_db(&dir).unwrap();
+        let mode: String = rw
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+
+        let ro = rusqlite::Connection::open_with_flags(
+            dir.join("epg.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        let img_uri = format!(
+            "file:{}?mode=ro",
+            dir.join("images.db")
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace('%', "%25")
+                .replace('?', "%3F")
+                .replace('#', "%23")
+        );
+        ro.execute("ATTACH DATABASE ?1 AS images_db", params![img_uri])
+            .unwrap();
+        ro.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
+            .unwrap();
+
+        // Concurrent RO read succeeds even while RW holds an active write transaction
+        {
+            let tx = rw.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO sources (id, name, url, country_code, time_offset) VALUES ('s1', 'Src', 'https://x', 'HU', 0)",
+                [],
+            )
+            .unwrap();
+            let ro_count_during_tx: i64 = ro
+                .query_row("SELECT COUNT(*) FROM sources", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ro_count_during_tx, 0);
+            tx.commit().unwrap();
+        }
+
+        let ro_count_after: i64 = ro
+            .query_row("SELECT COUNT(*) FROM sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ro_count_after, 1);
+
+        checkpoint_wal_truncate(&rw);
+        drop(ro);
+        drop(rw);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_epg_window_meta_active_channels_and_search_grid() {
+        let state = trakt::tests::make_test_state(
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+        );
+        {
+            let conn = state.db.lock().await;
+            conn.execute("ATTACH DATABASE ':memory:' AS images_db", []).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE images_db.images (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE, mime_type TEXT NOT NULL, byte_size INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
+                 CREATE TABLE images_db.image_urls (url TEXT PRIMARY KEY, image_id INTEGER NOT NULL, image_type TEXT NOT NULL, created_at TEXT NOT NULL);
+                 CREATE TABLE images_db.failed_logo_cache (url TEXT PRIMARY KEY, status_code INTEGER, error TEXT NOT NULL, failed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+
+            // 2026-12-06 00:00:00 UTC = 1796515200
+            // 2026-12-07 00:00:00 UTC = 1796601600
+            conn.execute_batch(
+                "INSERT INTO sources (id, name, url, country_code, time_offset, sort_position) VALUES
+                    ('s1', 'US Source', 'https://a', 'US', -2, 0),
+                    ('s2', 'HU Source', 'https://b', 'HU', 1, 1);
+                 INSERT INTO channels (id, source_id, name, icon) VALUES
+                    ('c1', 's1', 'HBO', ''),
+                    ('c2', 's1', 'Hidden Ch', ''),
+                    ('c3', 's1', 'Inactive Ch', ''),
+                    ('c4', 's2', 'M1', '');
+                 INSERT INTO channel_user_settings (source_id, channel_id, is_favorite, is_hidden) VALUES
+                    ('s1', 'c1', 1, 0),
+                    ('s1', 'c2', 0, 1);
+                 INSERT INTO programmes (channel_id, source_id, start, stop, title, desc, start_ts, stop_ts) VALUES
+                    ('c1', 's1', '20261206120000 +0000', '20261206130000 +0000', 'Stranger Things S01E01', 'Sci-fi', 1796558400, 1796562000),
+                    ('c1', 's1', '20261206200000 +0000', '', 'Esti Híradó', 'Hírek', 1796587200, NULL),
+                    ('c2', 's1', '20261206150000 +0000', '20261206160000 +0000', 'Hidden Show', 'Desc', 1796569200, 1796572800),
+                    ('c4', 's2', '20261206180000 +0000', '20261206190000 +0000', 'Sport Híradó', 'Meccs', 1796580000, 1796583600);
+                 INSERT OR REPLACE INTO settings (key, value) VALUES ('trakt_enabled', 'true');
+                 INSERT INTO trakt_watchlist_cache (trakt_id, media_type, title, title_hu, aliases_json, year, tmdb_id, poster_path, listed_at, updated_at)
+                 VALUES (104439, 'show', 'Stranger Things', 'Stranger Things', NULL, 2016, 66732, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let _ = trakt::matcher::rebuild_title_index(&state).await;
+
+        let day_start = 1796515200i64;
+        let day_end = 1796601600i64;
+
+        let meta = {
+            let conn = state.db.lock().await;
+            query_source_epg_meta_inner(&conn, "s1", day_start, day_end, 0).unwrap()
+        };
+        assert_eq!(meta.time_offset, -2);
+        assert_eq!(meta.dates, vec!["2026-12-06"]);
+        assert_eq!(meta.active_channel_ids.len(), 2); // c1 and c2
+        assert!(!meta.active_channel_ids.contains(&"c3".to_string()));
+        // 1796558400 + (-2 * 3600) = 1796551200
+        assert_eq!(meta.earliest_actual_start_ts, Some(1796558400 - 7200));
+
+        // Window query with stop_ts NULL fallback (+1800) and time_offset (-7200)
+        let mut win = {
+            let conn = state.db.lock().await;
+            query_epg_window_inner(&conn, "s1", &["c1".to_string()], day_start, day_end).unwrap()
+        };
+        let unique_titles: Vec<String> = win.iter().map(|w| w.title.clone()).collect();
+        let matched = trakt::matcher::match_titles_for_state(&state, &unique_titles).await;
+        for w in &mut win {
+            w.is_trakt_watchlist = matched.contains(&w.title);
+        }
+        assert_eq!(win.len(), 2);
+        assert_eq!(win[0].start_ts, 1796558400 - 7200);
+        assert!(win[0].is_trakt_watchlist);
+        assert_eq!(win[1].start_ts, 1796587200 - 7200);
+        assert_eq!(win[1].stop_ts, (1796587200 + 1800) - 7200);
+        assert!(!win[1].is_trakt_watchlist);
+
+        // Search grid accent-insensitive + fuzzy + excludes hidden c2
+        {
+            let conn = state.db.lock().await;
+            let res_accent = search_epg_grid_inner(&conn, "s1", "hirado", day_start, day_end, true).unwrap();
+            assert_eq!(res_accent.matched_channel_ids, vec!["c1"]);
+            assert_eq!(res_accent.first_hit.as_ref().unwrap().title, "Esti Híradó");
+
+            let res_hidden = search_epg_grid_inner(&conn, "s1", "Hidden Show", day_start, day_end, true).unwrap();
+            assert!(res_hidden.matched_channel_ids.is_empty());
+
+            // __ALL_FAVORITES__ composite channel IDs
+            let fav_win = query_epg_window_inner(&conn, "__ALL_FAVORITES__", &["s1::c1".to_string()], day_start, day_end).unwrap();
+            assert_eq!(fav_win.len(), 2);
+            assert_eq!(fav_win[0].channel_id, "s1::c1");
+
+            let fav_active = query_day_active_channels_inner(&conn, "__ALL_FAVORITES__", day_start, day_end).unwrap();
+            assert_eq!(fav_active.active_channel_ids, vec!["s1::c1"]);
+        }
+    }
+
+    #[test]
+    fn test_streaming_encoding_decode_reader_and_parse_xmltv_reader() {
+        struct TinyChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            max_chunk: usize,
+        }
+        impl std::io::Read for TinyChunkReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = (self.data.len() - self.pos).min(self.max_chunk).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        // Windows-1250 XMLTV read in 7-byte chunks -> tests streaming encoding conversion + parsing
+        let header = b"<?xml version=\"1.0\" encoding=\"windows-1250\"?><tv><channel id=\"ch1\"><display-name>M1</display-name></channel><programme channel=\"ch1\" start=\"20261206100000 +0100\" stop=\"20261206110000 +0100\"><title>H\xedrad\xf3 \xe9s \xfaj</title><desc>\xd5sz</desc></programme></tv>";
+        let tiny = TinyChunkReader {
+            data: header,
+            pos: 0,
+            max_chunk: 7,
+        };
+        let dec = EncodingDecodeReader::new(tiny).unwrap();
+        let (chs, progs) = parse_xmltv_reader(std::io::BufReader::new(dec), None).unwrap();
+        assert_eq!(chs.len(), 1);
+        assert_eq!(progs.len(), 1);
+        assert_eq!(progs[0].title.as_ref(), "Híradó és új");
+        assert_eq!(progs[0].desc.as_ref(), "Ősz");
+
+        // Gzip + UTF-8 with BOM
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let mut gz_buf = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut gz_buf, flate2::Compression::default());
+            enc.write_all(b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?><tv><channel id=\"c2\"><display-name>RTL</display-name></channel><programme channel=\"c2\" start=\"20261206120000 +0100\" stop=\"20261206123000 +0100\"><title>F\xc3\xb3kusz</title></programme></tv>").unwrap();
+            enc.finish().unwrap();
+        }
+        let gz_dec = GzDecoder::new(std::io::Cursor::new(&gz_buf));
+        let dec2 = EncodingDecodeReader::new(gz_dec).unwrap();
+        let (chs2, progs2) = parse_xmltv_reader(std::io::BufReader::new(dec2), None).unwrap();
+        assert_eq!(chs2[0].0, "c2");
+        assert_eq!(progs2[0].title.as_ref(), "Fókusz");
+    }
+
+    #[tokio::test]
+    async fn test_clear_image_caches_shrink_wal_db_with_active_ro_connections() {
+        let dir = std::env::temp_dir().join(format!(
+            "epg_test_clear_imgs_{}_{}",
+            std::process::id(),
+            trakt::now_epoch_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rw = open_and_init_db(&dir).unwrap();
+        let img_mmap: i64 = rw
+            .query_row("PRAGMA images_db.mmap_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(img_mmap, 0, "images_db mmap_size must stay disabled");
+
+        let trakt = trakt::TraktState::with_bases(&rw, "http://127.0.0.1:1".into(), "http://127.0.0.1:1".into());
+        let state = AppState {
+            data_dir: dir.clone(),
+            db: Mutex::new(rw),
+            epg_ro_db: open_epg_ro_connection(&dir)
+                .map(|c| std::sync::Arc::new(std::sync::Mutex::new(Some(c)))),
+            images_ro_db: open_images_ro_connection(&dir)
+                .map(|c| std::sync::Arc::new(std::sync::Mutex::new(Some(c)))),
+            http: reqwest::Client::new(),
+            http_epg: reqwest::Client::new(),
+            trakt,
+            tmdb: TmdbRuntime::new(),
+            stats: RequestStats::default(),
+            image_inflight: std::sync::Mutex::new(HashMap::new()),
+            updater: updater::UpdaterState::default(),
+            google: google::GoogleState::new(),
+        };
+
+        let big_logo = vec![0xABu8; 250_000];
+        let big_poster = vec![0xCDu8; 250_000];
+        {
+            let conn = state.db.lock().await;
+            conn.execute(
+                "INSERT INTO images_db.images (sha256, mime_type, byte_size, data, created_at)
+                 VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'image/png', ?1, ?2, datetime('now')),
+                        ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'image/jpeg', ?3, ?4, datetime('now'))",
+                params![big_logo.len() as i64, big_logo, big_poster.len() as i64, big_poster],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO images_db.image_urls (url, image_id, image_type, created_at)
+                 VALUES ('https://cdn.example.com/logo.png', 1, 'logo', datetime('now')),
+                        ('https://image.tmdb.org/t/p/w342/poster.jpg', 2, 'poster', datetime('now'))",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO images_db.failed_logo_cache (url, status_code, error, failed_at, expires_at)
+                 VALUES ('https://cdn.example.com/bad.png', 404, 'Not Found', 100, 9999999999)",
+                [],
+            )
+            .unwrap();
+            checkpoint_wal_truncate(&conn);
+        }
+
+        // Exercise both RO connections so WAL readers/shm handles are active before clearing
+        {
+            let ro_img = state.images_ro_db.as_ref().unwrap().lock().unwrap();
+            let got = read_image_bytes_by_sha256(
+                ro_img.as_ref().unwrap(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            );
+            assert!(got.is_some());
+        }
+        let ro_count_before: i64 = state
+            .run_ro(|c| {
+                c.query_row("SELECT COUNT(*) FROM images_db.images", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(ro_count_before, 2);
+
+        let img_path = dir.join("images.db");
+        let size_before = {
+            let conn = state.db.lock().await;
+            sqlite_db_bytes(&conn, "images_db", Some(&img_path))
+        };
+        assert!(size_before > 450_000);
+
+        // 1. Clear logos -> VACUUM shrinks images.db while poster remains
+        {
+            let conn = state.db.lock().await;
+            let _ro_pause = RoDbPauseGuard::acquire(&state, &conn);
+            let cleared = clear_logo_cache_in_conn(&conn).unwrap();
+            assert_eq!(cleared, 1);
+        }
+        let size_after_logos = {
+            let conn = state.db.lock().await;
+            let stats = get_image_cache_stats_from_conn(&conn);
+            assert_eq!(stats.logo_count, 0);
+            assert_eq!(stats.poster_count, 1);
+            assert_eq!(sqlite_freelist_bytes(&conn, "images_db"), 0);
+            sqlite_db_bytes(&conn, "images_db", Some(&img_path))
+        };
+        assert!(
+            size_after_logos < size_before - 150_000,
+            "images.db must shrink after clearing logos: before={size_before}, after={size_after_logos}"
+        );
+
+        // Reopened RO connections immediately reflect cleared logos
+        {
+            let ro_img = state.images_ro_db.as_ref().unwrap().lock().unwrap();
+            assert!(read_image_bytes_by_sha256(
+                ro_img.as_ref().unwrap(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
+            .is_none());
+        }
+
+        // 2. Clear posters -> VACUUM shrinks images.db down to empty schema size
+        {
+            let conn = state.db.lock().await;
+            let _ro_pause = RoDbPauseGuard::acquire(&state, &conn);
+            let cleared = clear_poster_cache_in_conn(&conn).unwrap();
+            assert_eq!(cleared, 1);
+        }
+        let size_after_posters = {
+            let conn = state.db.lock().await;
+            let stats = get_image_cache_stats_from_conn(&conn);
+            assert_eq!(stats.poster_count, 0);
+            assert_eq!(stats.total_bytes, 0);
+            assert_eq!(sqlite_freelist_bytes(&conn, "images_db"), 0);
+            sqlite_db_bytes(&conn, "images_db", Some(&img_path))
+        };
+        assert!(
+            size_after_posters < size_after_logos - 150_000,
+            "images.db must shrink after clearing posters: before={size_after_logos}, after={size_after_posters}"
+        );
+
+        // 3. Clear all image cache shrinks re-populated images.db as well
+        {
+            let conn = state.db.lock().await;
+            let blob = vec![0xEFu8; 250_000];
+            conn.execute(
+                "INSERT INTO images_db.images (sha256, mime_type, byte_size, data, created_at)
+                 VALUES ('cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'image/png', ?1, ?2, datetime('now'))",
+                params![blob.len() as i64, blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO images_db.image_urls (url, image_id, image_type, created_at)
+                 VALUES ('https://cdn.example.com/l2.png', last_insert_rowid(), 'logo', datetime('now'))",
+                [],
+            )
+            .unwrap();
+            let _ro_pause = RoDbPauseGuard::acquire(&state, &conn);
+            clear_all_image_cache_in_conn(&conn).unwrap();
+            assert_eq!(sqlite_freelist_bytes(&conn, "images_db"), 0);
+            let final_size = sqlite_db_bytes(&conn, "images_db", Some(&img_path));
+            assert!(final_size < 100_000, "images.db should be compacted after clear_all: {final_size}");
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_channel_logo_stats_reflects_cached_vs_uncached_vs_missing() {
+        let state = trakt::tests::make_test_state(
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+        );
+        let conn = state.db.lock().await;
+        conn.execute("ATTACH DATABASE ':memory:' AS images_db", [])
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE images_db.images (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE, mime_type TEXT NOT NULL, byte_size INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.image_urls (url TEXT PRIMARY KEY, image_id INTEGER NOT NULL, image_type TEXT NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.failed_logo_cache (url TEXT PRIMARY KEY, status_code INTEGER, error TEXT NOT NULL, failed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+
+             INSERT INTO sources (id, name, url, country_code, time_offset) VALUES ('s1', 'Src 1', 'https://s1', 'HU', 0);
+             INSERT INTO channels (id, source_id, name, icon) VALUES
+                ('c1', 's1', 'Cached Ch', 'https://cdn.example.com/c1.png'),
+                ('c2', 's1', 'Uncached Ch', 'https://cdn.example.com/c2.png'),
+                ('c3', 's1', 'Failed Ch', 'https://cdn.example.com/c3.png'),
+                ('c4', 's1', 'Data URI Ch', 'data:image/png;base64,AAAA'),
+                ('c5', 's1', 'Missing Ch', '');
+             INSERT INTO images_db.images (id, sha256, mime_type, byte_size, data, created_at)
+                VALUES (1, '1111111111111111111111111111111111111111111111111111111111111111', 'image/png', 16, X'89504E47', datetime('now'));
+             INSERT INTO images_db.image_urls (url, image_id, image_type, created_at)
+                VALUES ('https://cdn.example.com/c1.png', 1, 'logo', datetime('now'));",
+        )
+        .unwrap();
+        let future_ts = trakt::now_epoch_secs() + 3600;
+        conn.execute(
+            "INSERT INTO images_db.failed_logo_cache (url, status_code, error, failed_at, expires_at)
+             VALUES ('https://cdn.example.com/c3.png', 404, 'Not Found', 100, ?1)",
+            params![future_ts],
+        )
+        .unwrap();
+
+        let stats_before = get_channel_logo_stats_inner(&conn, Some("s1")).unwrap();
+        assert_eq!(stats_before.total_channels, 5);
+        assert_eq!(stats_before.with_logo_count, 2); // c1 (cached) + c4 (data URI)
+        assert_eq!(stats_before.missing_logo_count, 1); // c5 (no URL)
+        assert_eq!(stats_before.uncached_logo_count, 1); // c2 (uncached & not failed)
+
+        clear_logo_cache_in_conn(&conn).unwrap();
+
+        let stats_after = get_channel_logo_stats_inner(&conn, Some("s1")).unwrap();
+        assert_eq!(stats_after.total_channels, 5);
+        assert_eq!(stats_after.with_logo_count, 1); // only c4 (data URI) remains available
+        assert_eq!(stats_after.missing_logo_count, 1); // c5 still missing URL
+        assert_eq!(stats_after.uncached_logo_count, 3); // c1 + c2 + c3 now all uncached
+    }
+
+    #[tokio::test]
+    async fn test_clear_channel_logo_urls_single_source_and_all() {
+        let state = trakt::tests::make_test_state(
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+        );
+        let conn = state.db.lock().await;
+        conn.execute("ATTACH DATABASE ':memory:' AS images_db", [])
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE images_db.images (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE, mime_type TEXT NOT NULL, byte_size INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.image_urls (url TEXT PRIMARY KEY, image_id INTEGER NOT NULL, image_type TEXT NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.failed_logo_cache (url TEXT PRIMARY KEY, status_code INTEGER, error TEXT NOT NULL, failed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+
+             INSERT INTO sources (id, name, url, country_code, time_offset) VALUES
+                ('s1', 'Src 1', 'https://s1', 'HU', 0),
+                ('s2', 'Src 2', 'https://s2', 'HU', 0);
+             INSERT INTO channels (id, source_id, name, icon) VALUES
+                ('c1', 's1', 'XML Only Ch', 'https://cdn.example.com/s1_c1.png'),
+                ('c2', 's1', 'Both Icons Ch', 'https://cdn.example.com/s1_c2_xml.png'),
+                ('c3', 's1', 'Custom Only Ch', ''),
+                ('c4', 's1', 'No Logo Ch', ''),
+                ('c5', 's2', 'S2 XML Ch', 'https://cdn.example.com/s2_c5.png'),
+                ('c6', 's2', 'S2 Custom Ch', '');
+             INSERT INTO channel_user_settings (source_id, channel_id, is_favorite, is_hidden, custom_icon, custom_name) VALUES
+                ('s1', 'c2', 1, 1, 'https://cdn.example.com/s1_c2_custom.png', 'My Ch'),
+                ('s1', 'c3', 0, 0, 'https://cdn.example.com/s1_c3_custom.png', NULL),
+                ('s2', 'c6', 1, 0, 'https://cdn.example.com/s2_c6_custom.png', 'S2 My Ch');
+             INSERT INTO images_db.images (id, sha256, mime_type, byte_size, data, created_at)
+                VALUES (1, '2222222222222222222222222222222222222222222222222222222222222222', 'image/png', 16, X'89504E47', datetime('now'));
+             INSERT INTO images_db.image_urls (url, image_id, image_type, created_at) VALUES
+                ('https://cdn.example.com/s1_c1.png', 1, 'logo', datetime('now')),
+                ('https://cdn.example.com/s2_c5.png', 1, 'logo', datetime('now'));",
+        )
+        .unwrap();
+
+        let cleared_s1 = clear_channel_logo_urls_in_conn(&conn, Some("s1")).unwrap();
+        assert_eq!(cleared_s1, 3); // c1, c2 (counted once), c3
+
+        let stats_s1 = get_channel_logo_stats_inner(&conn, Some("s1")).unwrap();
+        assert_eq!(stats_s1.total_channels, 4);
+        assert_eq!(stats_s1.missing_logo_count, 4);
+        assert_eq!(stats_s1.with_logo_count, 0);
+        assert_eq!(stats_s1.uncached_logo_count, 0);
+
+        let (is_fav, is_hid, custom_icon, custom_name): (i64, i64, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT is_favorite, is_hidden, custom_icon, custom_name FROM channel_user_settings WHERE source_id = 's1' AND channel_id = 'c2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(is_fav, 1);
+        assert_eq!(is_hid, 1);
+        assert_eq!(custom_icon, None);
+        assert_eq!(custom_name.as_deref(), Some("My Ch"));
+
+        // s2 and image cache remain untouched
+        let stats_s2 = get_channel_logo_stats_inner(&conn, Some("s2")).unwrap();
+        assert_eq!(stats_s2.missing_logo_count, 0);
+        let cached_urls: i64 = conn
+            .query_row("SELECT COUNT(*) FROM images_db.image_urls", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cached_urls, 2);
+
+        // Clearing "__ALL_SOURCES__" clears remaining sources (s2)
+        let cleared_all = clear_channel_logo_urls_in_conn(&conn, Some("__ALL_SOURCES__")).unwrap();
+        assert_eq!(cleared_all, 2);
+
+        let stats_all = get_channel_logo_stats_inner(&conn, None).unwrap();
+        assert_eq!(stats_all.total_channels, 6);
+        assert_eq!(stats_all.missing_logo_count, 6);
+        assert_eq!(stats_all.with_logo_count, 0);
+        assert_eq!(stats_all.uncached_logo_count, 0);
+
+        let cached_imgs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM images_db.images", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cached_imgs, 1);
     }
 }
 

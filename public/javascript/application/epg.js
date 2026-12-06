@@ -11,6 +11,7 @@ import {
   scrollMobileToNow,
   jumpMobileToEpgAiring,
   syncMobileDateSelectFromDesktop,
+  refreshMobileEpgAfterWatchlistChange,
 } from "../mobile/mobile-epg.js";
 import { t, getCurrentLang } from "./i18n.js";
 import { SearchUtils } from "../utils/search.js";
@@ -34,8 +35,6 @@ import { hidePosterZoom, closeFixOverlay } from "../tmdb/tmdb.js";
 import { openModal } from "./modal.js";
 import { renderChannelOrderList } from "./channels.js";
 import {
-  prepareMatchesForEpg,
-  isOnWatchlist,
   detachFromModal,
   isTraktMode,
   exitTraktMode,
@@ -49,6 +48,12 @@ import {
   getGoogleCalendarIconSvg,
 } from "../google/google-calendar-utils.js";
 
+const OVERSCAN = 4;
+const CHUNK_SIZE = 25;
+const MAX_CACHED_EPG_SOURCES = 5;
+const MAX_WINDOW_CACHE_ENTRIES = 280;
+const MAX_SINGLE_CHANNEL_CACHE = 10;
+
 export function parseEPGDate(str, manualOffsetHours = 0) {
   if (!str || str.length < 12) return new Date();
 
@@ -60,7 +65,6 @@ export function parseEPGDate(str, manualOffsetHours = 0) {
   const sec = str.length >= 14 ? parseInt(str.substring(12, 14), 10) : 0;
 
   let tzOffsetMin = 0;
-  // Ha szerepel benne offset megadás (pl. "20260902200000 +0200")
   const spaceIdx = str.indexOf(" ");
   if (spaceIdx !== -1) {
     const tzStr = str.substring(spaceIdx + 1).trim();
@@ -72,10 +76,8 @@ export function parseEPGDate(str, manualOffsetHours = 0) {
     }
   }
 
-  // Kiszámítjuk a UTC időpontot milliszekundumban
   let utcMs = Date.UTC(y, m, d, h, min, sec) - tzOffsetMin * 60 * 1000;
 
-  // Manuális felhasználói offset alkalmazása (órában)
   if (manualOffsetHours) {
     utcMs += manualOffsetHours * 3600 * 1000;
   }
@@ -122,97 +124,160 @@ export function formatLocalDateStr(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-function buildEpgIndices(programmes) {
-  const progsByChannel = new Map();
-  const progsByChannelAndDate = new Map();
-  const dateSet = new Set();
-
-  for (const p of programmes) {
-    let chList = progsByChannel.get(p.channel);
-    if (!chList) {
-      chList = [];
-      progsByChannel.set(p.channel, chList);
-    }
-    chList.push(p);
-
-    if (!p.start || isNaN(p.start.getTime())) continue;
-    const startKey = formatLocalDateStr(p.start);
-    dateSet.add(startKey);
-
-    let chDates = progsByChannelAndDate.get(p.channel);
-    if (!chDates) {
-      chDates = new Map();
-      progsByChannelAndDate.set(p.channel, chDates);
-    }
-
-    // Index under every local calendar day overlapped by [p.start, p.stop)
-    const endValid = p.stop && !isNaN(p.stop.getTime()) && p.stop.getTime() > p.start.getTime();
-    const lastDayDate = endValid ? new Date(p.stop.getTime() - 1) : p.start;
-    const lastKey = formatLocalDateStr(lastDayDate);
-
-    if (lastKey === startKey) {
-      let dayList = chDates.get(startKey);
-      if (!dayList) {
-        dayList = [];
-        chDates.set(startKey, dayList);
-      }
-      dayList.push(p);
-    } else {
-      const cursor = new Date(
-        p.start.getFullYear(),
-        p.start.getMonth(),
-        p.start.getDate(),
-      );
-      for (let step = 0; step < 14; step++) {
-        const key = formatLocalDateStr(cursor);
-        let dayList = chDates.get(key);
-        if (!dayList) {
-          dayList = [];
-          chDates.set(key, dayList);
-        }
-        dayList.push(p);
-        if (key >= lastKey) break;
-        cursor.setDate(cursor.getDate() + 1);
-      }
-    }
-  }
-
+function getLocalDayBoundsTs(dateStr) {
+  const targetStr =
+    dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
+      ? dateStr
+      : formatLocalDateStr(new Date());
+  const dayStart = new Date(`${targetStr}T00:00:00`);
+  const dayEnd = new Date(dayStart);
+  dayEnd.setDate(dayEnd.getDate() + 1);
   return {
-    progsByChannel,
-    progsByChannelAndDate,
-    dates: Array.from(dateSet).sort(),
+    dateStr: targetStr,
+    dayStart,
+    dayEnd,
+    dayStartTs: Math.floor(dayStart.getTime() / 1000),
+    dayEndTs: Math.floor(dayEnd.getTime() / 1000),
+    tzOffsetSecs: -dayStart.getTimezoneOffset() * 60,
   };
 }
 
 let epgFetchGen = 0;
-const epgSourceCache = new Map();
-const MAX_CACHED_EPG_SOURCES = 3;
+let renderEpoch = 0;
+let searchSeq = 0;
+let phase2SearchTimer = null;
+let pinnedDragChannelId = null;
+
+const sourceMetaCache = new Map();
+const windowProgramCache = new Map();
+const singleChannelProgCache = new Map();
+const inflightChunks = new Map();
+
+let gridSearchState = {
+  query: "",
+  matchedChannelIds: null,
+  matchedTitleSet: null,
+  firstHit: null,
+};
+
+let virtualState = {
+  channels: [],
+  channelIdxById: new Map(),
+  canvasEl: null,
+  mountedWrappers: new Map(),
+  isHorizontal: false,
+  minuteScale: 2,
+  unitSize: 300,
+  totalMinutes: 1440,
+  dayStart: null,
+  dayEnd: null,
+  dayStartTs: 0,
+  dayEndTs: 0,
+  dateStr: "",
+  lastStartIdx: 0,
+  scrollRafId: null,
+  scrollListenerAttached: false,
+};
+
+function precomputeChannelSearchFields(channels) {
+  for (const ch of channels || []) {
+    ch._normName = SearchUtils ? SearchUtils.normalizeText(ch.name || "") : (ch.name || "").toLowerCase();
+  }
+}
+
+function setLruEntry(map, key, value, maxEntries) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function getLruEntry(map, key) {
+  if (!map.has(key)) return null;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
+}
 
 export function invalidateEpgSourceCache(sourceId = null) {
   if (!sourceId) {
-    epgSourceCache.clear();
+    sourceMetaCache.clear();
+    windowProgramCache.clear();
+    singleChannelProgCache.clear();
+    inflightChunks.clear();
     return;
   }
-  epgSourceCache.delete(sourceId);
-  epgSourceCache.delete("__ALL_FAVORITES__");
-}
 
-function getCachedEpgSource(sourceId) {
-  if (!epgSourceCache.has(sourceId)) return null;
-  const entry = epgSourceCache.get(sourceId);
-  epgSourceCache.delete(sourceId);
-  epgSourceCache.set(sourceId, entry);
-  return entry;
-}
+  sourceMetaCache.delete(sourceId);
+  sourceMetaCache.delete("__ALL_FAVORITES__");
 
-function setCachedEpgSource(sourceId, epgData) {
-  if (epgSourceCache.has(sourceId)) {
-    epgSourceCache.delete(sourceId);
-  } else if (epgSourceCache.size >= MAX_CACHED_EPG_SOURCES) {
-    const oldest = epgSourceCache.keys().next().value;
-    epgSourceCache.delete(oldest);
+  const prefix = `${sourceId}|`;
+  const favPrefix = "__ALL_FAVORITES__|";
+  for (const key of Array.from(windowProgramCache.keys())) {
+    if (key.startsWith(prefix) || key.startsWith(favPrefix)) {
+      windowProgramCache.delete(key);
+    }
   }
-  epgSourceCache.set(sourceId, epgData);
+  for (const key of Array.from(singleChannelProgCache.keys())) {
+    if (key.startsWith(prefix) || key.startsWith(favPrefix)) {
+      singleChannelProgCache.delete(key);
+    }
+  }
+  for (const key of Array.from(inflightChunks.keys())) {
+    if (key.startsWith(prefix) || key.startsWith(favPrefix)) {
+      inflightChunks.delete(key);
+    }
+  }
+}
+
+function applySourceMetaToState(metaEntry, dateStr) {
+  const dayInfo = metaEntry.dayActiveMap.get(dateStr) || {
+    activeChannelIds: new Set(),
+    earliestActualStartTs: null,
+  };
+  state.epgData = {
+    channels: [...metaEntry.rawChannels],
+    rawChannels: [...metaEntry.rawChannels],
+    programmes: [],
+    dates: metaEntry.dates,
+    activeChannelIds: dayInfo.activeChannelIds,
+    earliestActualStartTs: dayInfo.earliestActualStartTs,
+    timeOffset: metaEntry.timeOffset || 0,
+  };
+  applyActiveSortToEpgChannels();
+}
+
+async function ensureDayActiveChannels(sourceId, dateStr) {
+  if (!sourceId || !dateStr) return;
+  const metaEntry = getLruEntry(sourceMetaCache, sourceId);
+  if (metaEntry && metaEntry.dayActiveMap.has(dateStr)) {
+    const info = metaEntry.dayActiveMap.get(dateStr);
+    state.epgData.activeChannelIds = info.activeChannelIds;
+    state.epgData.earliestActualStartTs = info.earliestActualStartTs;
+    return;
+  }
+
+  const { dayStartTs, dayEndTs } = getLocalDayBoundsTs(dateStr);
+  const res = await invoke("get_day_active_channels", {
+    sourceId,
+    dayStartTs,
+    dayEndTs,
+  });
+  const info = {
+    activeChannelIds: new Set(res?.activeChannelIds || []),
+    earliestActualStartTs: res?.earliestActualStartTs ?? null,
+  };
+  if (metaEntry) {
+    metaEntry.dayActiveMap.set(dateStr, info);
+  }
+  if (state.currentSourceId === sourceId && state.selectedDateStr === dateStr) {
+    state.epgData.activeChannelIds = info.activeChannelIds;
+    state.epgData.earliestActualStartTs = info.earliestActualStartTs;
+  }
 }
 
 export async function fetchEPG(options = {}) {
@@ -229,29 +294,37 @@ export async function fetchEPG(options = {}) {
 
   updateAllFavBtnState();
 
-  // Fast path: serve from in-memory client-side LRU cache of recent sources (0 IPC, 0 parsing)
-  const cachedEntry = !options.forceReload
-    ? getCachedEpgSource(requestedSourceId)
+  const initialBounds = getLocalDayBoundsTs(
+    options.targetDateStr || state.selectedDateStr || formatLocalDateStr(new Date()),
+  );
+
+  // Fast path: serve metadata from client-side LRU cache
+  const cachedMeta = !options.forceReload
+    ? getLruEntry(sourceMetaCache, requestedSourceId)
     : null;
-  if (cachedEntry) {
-    state.epgData = cachedEntry;
-    applyActiveSortToEpgChannels();
+
+  if (cachedMeta) {
+    applySourceMetaToState(cachedMeta, initialBounds.dateStr);
     await Promise.all([
-      prepareMatchesForEpg(state.epgData.programmes),
+      updateHeaderSortDropdown(),
       prepareCalendarMatchesForEpg(),
     ]);
     if (gen !== epgFetchGen || state.currentSourceId !== requestedSourceId) {
       return;
     }
-    document.getElementById("status").textContent = t("status_ready");
     setupDateSelector(options.targetDateStr || null);
+    if (state.selectedDateStr) {
+      await ensureDayActiveChannels(requestedSourceId, state.selectedDateStr);
+      if (gen !== epgFetchGen || state.currentSourceId !== requestedSourceId) {
+        return;
+      }
+    }
+    document.getElementById("status").textContent = t("status_ready");
     renderEPG();
     if (!options.skipScrollToNow) {
       scrollToNow();
     }
-    if (
-      document.getElementById("settingsOverlay").classList.contains("active")
-    ) {
+    if (document.getElementById("settingsOverlay").classList.contains("active")) {
       renderChannelOrderList();
     }
     return;
@@ -259,27 +332,43 @@ export async function fetchEPG(options = {}) {
 
   document.getElementById("status").textContent = t("status_loading");
   try {
-    let epgData = await invoke("get_epg_data", { sourceId: requestedSourceId });
+    let meta = await invoke("get_source_epg_meta", {
+      sourceId: requestedSourceId,
+      dayStartTs: initialBounds.dayStartTs,
+      dayEndTs: initialBounds.dayEndTs,
+      tzOffsetSecs: initialBounds.tzOffsetSecs,
+    });
     if (gen !== epgFetchGen || state.currentSourceId !== requestedSourceId) {
       return;
     }
 
     if (requestedSourceId === "__ALL_FAVORITES__") {
-      if (!epgData.channels || epgData.channels.length === 0) {
-        state.epgData = epgData;
+      if (!meta.channels || meta.channels.length === 0) {
+        state.epgData = {
+          channels: [],
+          rawChannels: [],
+          programmes: [],
+          dates: [],
+          activeChannelIds: new Set(),
+          earliestActualStartTs: null,
+          timeOffset: 0,
+        };
         document.getElementById("status").textContent = t("status_ready");
         await updateHeaderSortDropdown();
         renderEmptyFavoritesState();
         return;
       }
-    } else if (!epgData.channels || epgData.channels.length === 0) {
+    } else if (!meta.channels || meta.channels.length === 0) {
       const ok = await downloadSource(requestedSourceId, { skipFetch: true });
       if (gen !== epgFetchGen || state.currentSourceId !== requestedSourceId) {
         return;
       }
       if (ok) {
-        epgData = await invoke("get_epg_data", {
+        meta = await invoke("get_source_epg_meta", {
           sourceId: requestedSourceId,
+          dayStartTs: initialBounds.dayStartTs,
+          dayEndTs: initialBounds.dayEndTs,
+          tzOffsetSecs: initialBounds.tzOffsetSecs,
         });
         if (gen !== epgFetchGen || state.currentSourceId !== requestedSourceId) {
           return;
@@ -287,89 +376,50 @@ export async function fetchEPG(options = {}) {
       }
     }
 
-    state.epgData = epgData;
-    state.epgData.rawChannels = [...(state.epgData.channels || [])];
-    await updateHeaderSortDropdown();
-    applyActiveSortToEpgChannels();
+    const channels = meta.channels || [];
+    precomputeChannelSearchFields(channels);
 
-    const currentSrcObj = state.sources.find((s) => s.id === requestedSourceId);
-    const defaultOffset = currentSrcObj ? currentSrcObj.timeOffset || 0 : 0;
-
-    state.epgData.programmes.forEach((p) => {
-      const offset =
-        requestedSourceId === "__ALL_FAVORITES__" &&
-        p.timeOffset !== undefined &&
-        p.timeOffset !== null
-          ? p.timeOffset
-          : defaultOffset;
-      p.start = parseEPGDate(p.start, offset);
-      p.stop = parseEPGDate(p.stop, offset);
+    const dayActiveMap = new Map();
+    dayActiveMap.set(initialBounds.dateStr, {
+      activeChannelIds: new Set(meta.activeChannelIds || []),
+      earliestActualStartTs: meta.earliestActualStartTs ?? null,
     });
 
-    const indices = buildEpgIndices(state.epgData.programmes);
-    state.epgData.progsByChannel = indices.progsByChannel;
-    state.epgData.progsByChannelAndDate = indices.progsByChannelAndDate;
-    state.epgData.dates = indices.dates;
+    const metaEntry = {
+      rawChannels: [...channels],
+      dates: meta.dates || [],
+      timeOffset: meta.timeOffset || 0,
+      dayActiveMap,
+    };
 
-    if (state.epgData.channels && state.epgData.channels.length > 0) {
-      setCachedEpgSource(requestedSourceId, state.epgData);
+    if (channels.length > 0) {
+      setLruEntry(sourceMetaCache, requestedSourceId, metaEntry, MAX_CACHED_EPG_SOURCES);
     }
 
+    applySourceMetaToState(metaEntry, initialBounds.dateStr);
     await Promise.all([
-      prepareMatchesForEpg(state.epgData.programmes),
+      updateHeaderSortDropdown(),
       prepareCalendarMatchesForEpg(),
     ]);
     if (gen !== epgFetchGen || state.currentSourceId !== requestedSourceId) {
       return;
     }
 
-    document.getElementById("status").textContent = t("status_ready");
     setupDateSelector(options.targetDateStr || null);
+    if (state.selectedDateStr && state.selectedDateStr !== initialBounds.dateStr) {
+      await ensureDayActiveChannels(requestedSourceId, state.selectedDateStr);
+      if (gen !== epgFetchGen || state.currentSourceId !== requestedSourceId) {
+        return;
+      }
+    }
+
+    document.getElementById("status").textContent = t("status_ready");
     renderEPG();
     if (!options.skipScrollToNow) {
       scrollToNow();
     }
 
-    // Cache logos in the background for channels that have a URL, no cached data, and aren't in negative cache
-    const uncachedChannels = state.epgData.channels.filter((c) => {
-      if (c.iconFailed) return false;
-      const logoUrl = c.customIcon || c.icon;
-      return (
-        logoUrl &&
-        !c.cachedIcon &&
-        (logoUrl.startsWith("http://") || logoUrl.startsWith("https://"))
-      );
-    });
-
-    if (uncachedChannels.length > 0) {
-      (async () => {
-        const batchSize = 3;
-        for (let i = 0; i < uncachedChannels.length; i += batchSize) {
-          if (gen !== epgFetchGen) break;
-          const batch = uncachedChannels.slice(i, i + batchSize);
-          await Promise.all(
-            batch.map(async (channel) => {
-              if (gen !== epgFetchGen) return;
-              const logoUrl = channel.customIcon || channel.icon;
-              try {
-                const dataUri = await invoke("cache_logo", { url: logoUrl });
-                if (gen === epgFetchGen) {
-                  channel.cachedIcon = dataUri;
-                  channel.iconFailed = false;
-                }
-              } catch (_) {
-                if (gen === epgFetchGen) {
-                  channel.iconFailed = true;
-                }
-              }
-            }),
-          );
-        }
-      })();
-    }
-    if (
-      document.getElementById("settingsOverlay").classList.contains("active")
-    ) {
+    if (document.getElementById("settingsOverlay").classList.contains("active")) {
       renderChannelOrderList();
     }
   } catch (err) {
@@ -390,7 +440,7 @@ function updateDateNavBtns() {
   if (nextBtn) nextBtn.disabled = idx < 0 || idx >= count - 1;
 }
 
-export function navigateDate(delta) {
+export async function navigateDate(delta) {
   const dateSelect = document.getElementById("dateSelect");
   if (!dateSelect || dateSelect.options.length === 0) return;
   const newIdx = dateSelect.selectedIndex + delta;
@@ -401,7 +451,12 @@ export function navigateDate(delta) {
     if (isAndroid()) {
       syncMobileDateSelectFromDesktop();
     }
+    await ensureDayActiveChannels(state.currentSourceId, state.selectedDateStr);
     renderEPG();
+    const activeSearch = document.getElementById("searchInput")?.value.trim();
+    if (activeSearch) {
+      schedulePhase2GridSearch(activeSearch);
+    }
   }
 }
 
@@ -409,18 +464,9 @@ export function setupDateSelector(preferredDateStr = null) {
   const dateSelect = document.getElementById("dateSelect");
   if (!dateSelect) return;
 
-  let sortedDates;
-  if (Array.isArray(state.epgData.dates)) {
-    sortedDates = state.epgData.dates;
-  } else {
-    const dates = new Set();
-    state.epgData.programmes.forEach((p) => {
-      if (p.start && !isNaN(p.start.getTime())) {
-        dates.add(formatLocalDateStr(p.start));
-      }
-    });
-    sortedDates = Array.from(dates).sort();
-  }
+  const sortedDates = Array.isArray(state.epgData.dates)
+    ? [...state.epgData.dates].sort()
+    : [];
   dateSelect.innerHTML = "";
 
   sortedDates.forEach((d) => {
@@ -430,23 +476,29 @@ export function setupDateSelector(preferredDateStr = null) {
     dateSelect.appendChild(opt);
   });
 
-  const now = new Date();
-  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const todayStr = formatLocalDateStr(new Date());
   if (preferredDateStr && sortedDates.includes(preferredDateStr)) {
     state.selectedDateStr = preferredDateStr;
   } else if (sortedDates.includes(todayStr)) {
     state.selectedDateStr = todayStr;
   } else if (sortedDates.length > 0) {
     state.selectedDateStr = sortedDates[0];
+  } else {
+    state.selectedDateStr = todayStr;
   }
   dateSelect.value = state.selectedDateStr;
 
   updateDateNavBtns();
 
-  dateSelect.onchange = (e) => {
+  dateSelect.onchange = async (e) => {
     state.selectedDateStr = e.target.value;
     updateDateNavBtns();
+    await ensureDayActiveChannels(state.currentSourceId, state.selectedDateStr);
     renderEPG();
+    const activeSearch = document.getElementById("searchInput")?.value.trim();
+    if (activeSearch) {
+      schedulePhase2GridSearch(activeSearch);
+    }
   };
 }
 
@@ -462,8 +514,9 @@ function setupMainHeaderPointerDrag(headerItem, columnWrapper, channelId) {
       e.target.closest(".channel-header-fav-btn") ||
       e.target.closest(".channel-header-rename-btn") ||
       e.target.closest(".channel-all-progs-badge")
-    )
+    ) {
       return;
+    }
     let isDraggingCol = false;
     const startX = e.clientX;
     const startY = e.clientY;
@@ -475,6 +528,7 @@ function setupMainHeaderPointerDrag(headerItem, columnWrapper, channelId) {
       );
       if (!isDraggingCol && dist > 5) {
         isDraggingCol = true;
+        pinnedDragChannelId = channelId;
         columnWrapper.classList.add("dragging");
         try {
           headerItem.setPointerCapture(e.pointerId);
@@ -508,8 +562,11 @@ function setupMainHeaderPointerDrag(headerItem, columnWrapper, channelId) {
         .querySelectorAll(itemSelector)
         .forEach((el) => el.classList.remove("drag-over"));
 
-      if (!isDraggingCol) return;
+      const wasDragging = isDraggingCol;
       isDraggingCol = false;
+      pinnedDragChannelId = null;
+
+      if (!wasDragging) return;
 
       const targetCol = document
         .elementFromPoint(upEvent.clientX, upEvent.clientY)
@@ -527,12 +584,16 @@ function setupMainHeaderPointerDrag(headerItem, columnWrapper, channelId) {
           const [moved] = state.epgData.channels.splice(fromIdx, 1);
           state.epgData.channels.splice(toIdx, 0, moved);
           state.epgData.rawChannels = [...state.epgData.channels];
+          const cachedMeta = sourceMetaCache.get(state.currentSourceId);
+          if (cachedMeta) {
+            cachedMeta.rawChannels = [...state.epgData.channels];
+          }
           const newOrder = state.epgData.channels.map((c) => c.id);
           await invoke("save_channel_order", {
             sourceId: state.currentSourceId,
             order: newOrder,
           });
-          renderEPG();
+          renderEPG({ preserveScroll: true });
           if (
             document
               .getElementById("settingsOverlay")
@@ -540,8 +601,10 @@ function setupMainHeaderPointerDrag(headerItem, columnWrapper, channelId) {
           ) {
             renderChannelOrderList();
           }
+          return;
         }
       }
+      updateVisibleChannels();
     };
 
     document.addEventListener("pointermove", onPointerMove);
@@ -550,49 +613,65 @@ function setupMainHeaderPointerDrag(headerItem, columnWrapper, channelId) {
   });
 }
 
-let programObserver = null;
+function createProgrammeCardElement(prog, channel, opts) {
+  const {
+    dayStart,
+    dayEnd,
+    totalMinutes,
+    isHorizontal,
+    minuteScale,
+    now,
+    isHighlight,
+  } = opts;
 
-function setupProgramObserver() {
-  if (programObserver) {
-    programObserver.disconnect();
+  const startDiffMin =
+    prog.start <= dayStart
+      ? 0
+      : Math.max(0, prog.start.getHours() * 60 + prog.start.getMinutes());
+  const endDiffMin =
+    prog.stop >= dayEnd
+      ? totalMinutes
+      : Math.min(
+          totalMinutes,
+          prog.stop.getHours() * 60 + prog.stop.getMinutes(),
+        );
+  const durationMin = endDiffMin - startDiffMin;
+  if (durationMin <= 0) return null;
+
+  const isFav = state.favoritesSet.has(prog.title);
+  const isTrakt = !!prog.isTraktWatchlist;
+  const progSourceId = prog.sourceId || channel?.sourceId || state.currentSourceId;
+  const progChannelId = channel?.id || prog.channel;
+  const isGoogleCal = isOnGoogleCalendar(
+    buildCalendarEpgKey(progSourceId, progChannelId, prog.start),
+  );
+  const isActual = prog.start <= now && prog.stop > now;
+
+  const progEl = document.createElement("div");
+  progEl.className = `programme ${isFav ? "favorite" : ""} ${isTrakt ? "trakt-watchlist" : ""} ${isHighlight ? "highlight" : ""} ${isActual ? "actual" : ""}`;
+  if (isHorizontal) {
+    progEl.style.left = `${startDiffMin * minuteScale}px`;
+    progEl.style.width = `${Math.max(20, durationMin * minuteScale - 1)}px`;
+  } else {
+    progEl.style.top = `${startDiffMin * state.currentMinuteHeight}px`;
+    progEl.style.height = `${Math.max(16, durationMin * state.currentMinuteHeight - 1)}px`;
   }
 
-  const viewport = document.getElementById("epgViewport");
-  if (!viewport) return;
+  const startStr = prog.start.toTimeString().substring(0, 5);
+  const stopStr = prog.stop.toTimeString().substring(0, 5);
 
-  const isHorizontal = state.currentLayout === "horizontal";
-  const rootMargin = isHorizontal
-    ? "300px 600px 300px 600px"
-    : "600px 300px 600px 300px";
+  progEl._progData = {
+    prog,
+    isFav,
+    isTrakt,
+    isGoogleCal,
+    isHighlight,
+    isActual,
+    startStr,
+    stopStr,
+    channel,
+  };
 
-  programObserver = new IntersectionObserver(
-    (entries) => {
-      entries.forEach((entry) => {
-        const el = entry.target;
-        if (entry.isIntersecting) {
-          if (!el.dataset.rendered) {
-            renderProgramDetails(el);
-          }
-        } else {
-          if (el.dataset.rendered === "true") {
-            unrenderProgramDetails(el);
-          }
-        }
-      });
-    },
-    {
-      root: viewport,
-      rootMargin,
-      threshold: 0.01,
-    },
-  );
-}
-
-function renderProgramDetails(el) {
-  const data = el._progData;
-  if (!data) return;
-
-  const { prog, isFav, isTrakt, isGoogleCal, startStr } = data;
   const cornerBadgesHtml =
     isGoogleCal || isTrakt
       ? `<div class="prog-corner-badges">${
@@ -606,17 +685,18 @@ function renderProgramDetails(el) {
         }</div>`
       : "";
 
-  el.innerHTML = `
-          <div class="prog-header">
-              <span class="start-badge">${startStr}</span>
-              <span class="prog-title" title="${escapeHtml(prog.title)}">${escapeHtml(prog.title)}</span>
-              <span class="fav-star ${isFav ? "active" : ""}">${iconHtml(isFav ? "star-filled" : "star", 15)}</span>
-          </div>
-          ${prog.desc ? `<div class="prog-desc">${escapeHtml(prog.desc)}</div>` : ""}
-          ${cornerBadgesHtml}
-        `;
+  progEl.innerHTML = `
+    <div class="prog-header">
+      <span class="start-badge">${startStr}</span>
+      <span class="prog-title" title="${escapeHtml(prog.title)}">${escapeHtml(prog.title)}</span>
+      <span class="fav-star ${isFav ? "active" : ""}">${iconHtml(isFav ? "star-filled" : "star", 15)}</span>
+    </div>
+    ${prog.desc ? `<div class="prog-desc">${escapeHtml(prog.desc)}</div>` : ""}
+    ${cornerBadgesHtml}
+  `;
+  progEl.dataset.rendered = "true";
 
-  const star = el.querySelector(".fav-star");
+  const star = progEl.querySelector(".fav-star");
   if (star) {
     star.onclick = (e) => {
       e.stopPropagation();
@@ -624,44 +704,258 @@ function renderProgramDetails(el) {
     };
   }
 
-  el.dataset.rendered = "true";
+  progEl.onclick = () => {
+    const srcObj = state.sources.find((s) => s.id === progSourceId);
+    openModal(prog.title, `${startStr} - ${stopStr}`, prog.desc, channel, {
+      airing: {
+        sourceId: progSourceId,
+        channelId: progChannelId,
+        startDate: prog.start,
+        stopDate: prog.stop,
+        channelName: channel?.name || "",
+        sourceName: channel?.sourceName || srcObj?.name || "",
+      },
+    });
+  };
+
+  return progEl;
 }
 
-function unrenderProgramDetails(el) {
-  el.innerHTML = '<div class="prog-placeholder"></div>';
-  delete el.dataset.rendered;
+function buildChannelHeaderElement(channel, isHorizontal) {
+  const headerItem = document.createElement("div");
+  headerItem.className = isHorizontal
+    ? "channel-row-header"
+    : "channel-header-item";
+  headerItem.dataset.channelId = channel.id;
+
+  const effectiveLogo = channel.cachedIcon || "";
+  const showSourceBadge =
+    state.currentSourceId === "__ALL_FAVORITES__" || !!channel.sourceName;
+  const sourceBadgeText = channel.sourceName || channel.countryCode || "";
+  const sourceBadgeHtml =
+    showSourceBadge && sourceBadgeText
+      ? `<span class="channel-source-badge" title="${escapeHtml(channel.sourceName || "")}">${escapeHtml(sourceBadgeText)}</span>`
+      : "";
+
+  const nameTextGroup = `<span>${escapeHtml(channel.name)}</span>`;
+
+  headerItem.innerHTML = `
+    <div class="channel-name-badge ${channel.isFavorite ? "favorite-channel" : ""}" title="${escapeHtml(channel.originalName || channel.name)}">
+        ${nameTextGroup}
+    </div>
+    <div class="channel-header-btns-row">
+        <button class="channel-header-rename-btn" title="${escapeHtml(t("channel_edit_title"))}">${iconHtml("dots", 16)}</button>
+        <button class="channel-header-fav-btn ${channel.isFavorite ? "active" : ""}" title="${escapeHtml(channel.isFavorite ? t("channel_fav_toggle_on") : t("channel_fav_toggle_off"))}">${iconHtml(channel.isFavorite ? "star-filled" : "star", 18)}</button>
+    </div>
+    <button class="channel-all-progs-badge" title="${escapeHtml(t("all_programs_badge_title"))}">
+        <span>${iconHtml("calendar", 12)} ${escapeHtml(t("all_programs_badge"))}</span>
+    </button>
+    <div class="channel-header-source-col">
+        ${sourceBadgeHtml}
+    </div>
+  `;
+
+  if (effectiveLogo) {
+    const nameBadge = headerItem.querySelector(".channel-name-badge");
+    appendSafeImage(nameBadge, effectiveLogo, {
+      className: "channel-header-logo",
+      prepend: true,
+    });
+  }
+
+  const allProgsBtn = headerItem.querySelector(".channel-all-progs-badge");
+  if (allProgsBtn) {
+    allProgsBtn.onclick = (e) => {
+      e.stopPropagation();
+      state.activeSingleChannelId = channel.id;
+      renderEPG();
+      scrollToNow();
+    };
+  }
+
+  const renameBtn = headerItem.querySelector(".channel-header-rename-btn");
+  if (renameBtn) {
+    renameBtn.onclick = async (e) => {
+      e.stopPropagation();
+      const result = await openChannelEditModal(channel);
+      if (!result) return;
+
+      const targetSrc = channel.sourceId || state.currentSourceId;
+      const targetChId = channel.id.includes("::")
+        ? channel.id.split("::").slice(1).join("::")
+        : channel.id;
+
+      if (result.action === "reset") {
+        await invoke("rename_channel", {
+          sourceId: targetSrc,
+          channelId: targetChId,
+          name: "",
+        });
+        channel.customName = null;
+        channel.name = channel.originalName || channel.name;
+      } else if (result.action === "save") {
+        await invoke("rename_channel", {
+          sourceId: targetSrc,
+          channelId: targetChId,
+          name: result.name,
+        });
+        await invoke("set_channel_logo", {
+          sourceId: targetSrc,
+          channelId: targetChId,
+          logoUrl: result.logo,
+        });
+        channel.customName = result.name || null;
+        channel.name = result.name || channel.originalName || channel.name;
+        channel.customIcon = result.logo || null;
+        channel.cachedIcon = null;
+        channel.iconFailed = false;
+        if (result.logo) {
+          invoke("cache_logo", { url: result.logo })
+            .then((dataUri) => {
+              channel.cachedIcon = dataUri;
+              channel.iconFailed = false;
+              renderEPG({ preserveScroll: true });
+            })
+            .catch(() => {
+              channel.iconFailed = true;
+            });
+        }
+      }
+      channel._normName = SearchUtils
+        ? SearchUtils.normalizeText(channel.name || "")
+        : (channel.name || "").toLowerCase();
+
+      invalidateEpgSourceCache(targetSrc);
+      renderEPG({ preserveScroll: true });
+      if (document.getElementById("settingsOverlay").classList.contains("active")) {
+        renderChannelOrderList();
+      }
+    };
+  }
+
+  const favBtn = headerItem.querySelector(".channel-header-fav-btn");
+  if (favBtn) {
+    favBtn.onclick = async (e) => {
+      e.stopPropagation();
+      const targetSrc = channel.sourceId || state.currentSourceId;
+      const targetChId = channel.id.includes("::")
+        ? channel.id.split("::").slice(1).join("::")
+        : channel.id;
+      const newFav = await invoke("toggle_channel_favorite", {
+        sourceId: targetSrc,
+        channelId: targetChId,
+      });
+      channel.isFavorite = newFav;
+      invalidateEpgSourceCache(targetSrc);
+      if (state.currentSourceId === "__ALL_FAVORITES__" && !newFav) {
+        state.epgData.channels = state.epgData.channels.filter(
+          (c) => c.id !== channel.id,
+        );
+        state.epgData.rawChannels = [...state.epgData.channels];
+        if (state.epgData.channels.length === 0) {
+          renderEmptyFavoritesState();
+          return;
+        }
+      } else {
+        state.epgData.channels.sort((a, b) => {
+          if (a.isFavorite !== b.isFavorite) {
+            return a.isFavorite ? -1 : 1;
+          }
+          return 0;
+        });
+        state.epgData.rawChannels = [...state.epgData.channels];
+      }
+      renderEPG({ preserveScroll: true });
+      if (document.getElementById("settingsOverlay").classList.contains("active")) {
+        renderChannelOrderList();
+      }
+    };
+  }
+
+  return headerItem;
 }
 
-function renderSingleChannelMultiDay(
+async function renderSingleChannelMultiDay(
   channel,
   filterText,
   isHorizontal,
   minuteScale,
 ) {
+  const myEpoch = renderEpoch;
   const channelsContainer = document.getElementById("channelsContainer");
   channelsContainer.innerHTML = "";
 
-  const chAllProgs = state.epgData.progsByChannel
-    ? state.epgData.progsByChannel.get(channel.id) || []
-    : state.epgData.programmes.filter((p) => p.channel === channel.id);
-  const chDateMap = state.epgData.progsByChannelAndDate?.get(channel.id);
+  const cacheKey = `${state.currentSourceId}|${channel.id}`;
+  let chAllProgs = getLruEntry(singleChannelProgCache, cacheKey);
 
-  const dates = new Set();
-  chAllProgs.forEach((p) => {
-    if (p.start && !isNaN(p.start.getTime())) {
-      dates.add(formatLocalDateStr(p.start));
+  if (!chAllProgs) {
+    const loadingDiv = document.createElement("div");
+    loadingDiv.className = "empty-epg-message";
+    loadingDiv.textContent = t("status_loading");
+    channelsContainer.appendChild(loadingDiv);
+
+    try {
+      const rawList = await invoke("get_channel_programmes", {
+        sourceId: state.currentSourceId,
+        channelId: channel.id,
+        dateStr: null,
+      });
+      if (myEpoch !== renderEpoch || state.activeSingleChannelId !== channel.id) {
+        return;
+      }
+      const defaultOffset = state.epgData.timeOffset || 0;
+      chAllProgs = (rawList || []).map((p) => {
+        const offset =
+          p.timeOffset !== undefined && p.timeOffset !== null
+            ? p.timeOffset
+            : defaultOffset;
+        return {
+          channel: p.channel,
+          sourceId: p.sourceId || channel.sourceId || state.currentSourceId,
+          start: parseEPGDate(p.start, offset),
+          stop: parseEPGDate(p.stop || p.start, offset),
+          title: p.title,
+          desc: p.desc || "",
+          isTraktWatchlist: !!p.isTraktWatchlist,
+        };
+      });
+      setLruEntry(singleChannelProgCache, cacheKey, chAllProgs, MAX_SINGLE_CHANNEL_CACHE);
+    } catch (err) {
+      console.error(err);
+      channelsContainer.innerHTML = "";
+      return;
     }
-  });
+  }
 
-  const sortedDates = Array.from(dates).sort();
+  if (myEpoch !== renderEpoch || state.activeSingleChannelId !== channel.id) {
+    return;
+  }
+
+  channelsContainer.innerHTML = "";
+  const byDate = new Map();
+  for (const p of chAllProgs) {
+    if (!p.start || isNaN(p.start.getTime())) continue;
+    const key = formatLocalDateStr(p.start);
+    if (!byDate.has(key)) byDate.set(key, []);
+    byDate.get(key).push(p);
+
+    const endValid = p.stop && !isNaN(p.stop.getTime()) && p.stop.getTime() > p.start.getTime();
+    if (endValid) {
+      const endKey = formatLocalDateStr(new Date(p.stop.getTime() - 1));
+      if (endKey !== key) {
+        if (!byDate.has(endKey)) byDate.set(endKey, []);
+        byDate.get(endKey).push(p);
+      }
+    }
+  }
+
+  const sortedDates = Array.from(byDate.keys()).sort();
   const totalMinutes = 1440;
   const now = new Date();
   let firstMatchEl = null;
 
   const progQuery =
-    filterText && SearchUtils
-      ? SearchUtils.prepareQuery(filterText)
-      : null;
+    filterText && SearchUtils ? SearchUtils.prepareQuery(filterText) : null;
   const channelQuery =
     filterText && SearchUtils
       ? SearchUtils.prepareQuery(filterText, { minFuzzyLength: 6 })
@@ -686,18 +980,12 @@ function renderSingleChannelMultiDay(
   };
 
   const frag = document.createDocumentFragment();
-  const toObserve = [];
-
   sortedDates.forEach((dateStr) => {
     const dayStart = new Date(`${dateStr}T00:00:00`);
-    const dayEndDate = new Date(dayStart);
-    dayEndDate.setDate(dayEndDate.getDate() + 1);
-    const dayEnd = dayEndDate;
+    const dayEnd = new Date(dayStart);
+    dayEnd.setDate(dayEnd.getDate() + 1);
 
-    const dayProgs = chDateMap
-      ? chDateMap.get(dateStr) || []
-      : chAllProgs.filter((p) => p.stop > dayStart && p.start < dayEnd);
-
+    const dayProgs = byDate.get(dateStr) || [];
     if (filterText) {
       if (!chNameMatch && !dayProgs.some((p) => isProgMatch(p.title))) return;
     }
@@ -715,92 +1003,33 @@ function renderSingleChannelMultiDay(
     headerItem.dataset.dateStr = dateStr;
 
     const { fullDateStr, dayLabel, isToday } = formatDayHeader(dateStr);
-
     headerItem.innerHTML = `
       <div class="channel-name-badge day-header-badge ${isToday ? "today-badge" : ""}">
         <div class="day-badge-date">${fullDateStr}</div>
         <div class="day-badge-name">${dayLabel}</div>
       </div>
     `;
-
-    // No pointer drag on day headers as date order is fixed
     wrapper.appendChild(headerItem);
 
     const grid = document.createElement("div");
     grid.className = isHorizontal ? "channel-row-programmes" : "programme-grid";
 
     dayProgs.forEach((prog) => {
-      const startDiffMin =
-        prog.start <= dayStart
-          ? 0
-          : Math.max(0, prog.start.getHours() * 60 + prog.start.getMinutes());
-      const endDiffMin =
-        prog.stop >= dayEnd
-          ? totalMinutes
-          : Math.min(
-              totalMinutes,
-              prog.stop.getHours() * 60 + prog.stop.getMinutes(),
-            );
-      const durationMin = endDiffMin - startDiffMin;
-
-      if (durationMin <= 0) return;
-
-      const isFav = state.favoritesSet.has(prog.title);
-      const isTrakt = isOnWatchlist(prog.title);
-      const progSourceId = channel?.sourceId || state.currentSourceId;
-      const progChannelId = channel?.id || prog.channel;
-      const isGoogleCal = isOnGoogleCalendar(
-        buildCalendarEpgKey(progSourceId, progChannelId, prog.start),
-      );
       const isHighlight = filterText ? isProgMatch(prog.title) : false;
-      const isActual = prog.start <= now && prog.stop > now;
-
-      const progEl = document.createElement("div");
-      progEl.className = `programme ${isFav ? "favorite" : ""} ${isTrakt ? "trakt-watchlist" : ""} ${isHighlight ? "highlight" : ""} ${isActual ? "actual" : ""}`;
-      if (isHorizontal) {
-        progEl.style.left = `${startDiffMin * minuteScale}px`;
-        progEl.style.width = `${Math.max(20, durationMin * minuteScale - 1)}px`;
-      } else {
-        progEl.style.top = `${startDiffMin * state.currentMinuteHeight}px`;
-        progEl.style.height = `${Math.max(16, durationMin * state.currentMinuteHeight - 1)}px`;
-      }
-
-      const startStr = prog.start.toTimeString().substring(0, 5);
-      const stopStr = prog.stop.toTimeString().substring(0, 5);
-
-      progEl._progData = {
-        prog,
-        isFav,
-        isTrakt,
-        isGoogleCal,
+      const progEl = createProgrammeCardElement(prog, channel, {
+        dayStart,
+        dayEnd,
+        totalMinutes,
+        isHorizontal,
+        minuteScale,
+        now,
         isHighlight,
-        isActual,
-        startStr,
-        stopStr,
-        channel,
-      };
-      progEl.innerHTML = '<div class="prog-placeholder"></div>';
-
+      });
+      if (!progEl) return;
       if (isHighlight && !firstMatchEl) {
         firstMatchEl = progEl;
       }
-
-      progEl.onclick = () => {
-        const srcObj = state.sources.find((s) => s.id === progSourceId);
-        openModal(prog.title, `${startStr} - ${stopStr}`, prog.desc, channel, {
-          airing: {
-            sourceId: progSourceId,
-            channelId: progChannelId,
-            startDate: prog.start,
-            stopDate: prog.stop,
-            channelName: channel?.name || "",
-            sourceName: channel?.sourceName || srcObj?.name || "",
-          },
-        });
-      };
-
       grid.appendChild(progEl);
-      toObserve.push(progEl);
     });
 
     wrapper.appendChild(grid);
@@ -808,10 +1037,6 @@ function renderSingleChannelMultiDay(
   });
 
   channelsContainer.appendChild(frag);
-  if (programObserver) {
-    toObserve.forEach((el) => programObserver.observe(el));
-  }
-
   renderNowLine();
 
   if (firstMatchEl) {
@@ -824,7 +1049,313 @@ function renderSingleChannelMultiDay(
   }
 }
 
-export function renderEPG() {
+function getWindowCacheKey(sourceId, dateStr, channelId) {
+  return `${sourceId}|${dateStr}|${channelId}`;
+}
+
+function populateChannelGridTrack(grid, channel, progs) {
+  grid.innerHTML = "";
+  const now = new Date();
+  const matchedTitles =
+    gridSearchState.query && gridSearchState.matchedTitleSet
+      ? gridSearchState.matchedTitleSet
+      : null;
+
+  const frag = document.createDocumentFragment();
+  for (const prog of progs) {
+    const isHighlight = matchedTitles ? matchedTitles.has(prog.title) : false;
+    const progEl = createProgrammeCardElement(prog, channel, {
+      dayStart: virtualState.dayStart,
+      dayEnd: virtualState.dayEnd,
+      totalMinutes: virtualState.totalMinutes,
+      isHorizontal: virtualState.isHorizontal,
+      minuteScale: virtualState.minuteScale,
+      now,
+      isHighlight,
+    });
+    if (progEl) {
+      frag.appendChild(progEl);
+    }
+  }
+  grid.appendChild(frag);
+}
+
+async function fetchWindowBatch(channelIds, epoch) {
+  if (!channelIds || channelIds.length === 0) return;
+  const sourceId = state.currentSourceId;
+  const dateStr = virtualState.dateStr;
+  const { dayStartTs, dayEndTs } = virtualState;
+
+  const batches = [];
+  for (let i = 0; i < channelIds.length; i += CHUNK_SIZE) {
+    batches.push(channelIds.slice(i, i + CHUNK_SIZE));
+  }
+
+  await Promise.all(
+    batches.map(async (batchIds) => {
+      const toFetch = [];
+      const waitPromises = [];
+      for (const chId of batchIds) {
+        const key = getWindowCacheKey(sourceId, dateStr, chId);
+        if (windowProgramCache.has(key)) continue;
+        if (inflightChunks.has(key)) {
+          waitPromises.push(inflightChunks.get(key));
+        } else {
+          toFetch.push(chId);
+        }
+      }
+
+      if (toFetch.length > 0) {
+        const fetchPromise = (async () => {
+          try {
+            const rows = await invoke("get_epg_window", {
+              sourceId,
+              channelIds: toFetch,
+              windowStartTs: dayStartTs,
+              windowEndTs: dayEndTs,
+            });
+            const grouped = new Map();
+            for (const cid of toFetch) grouped.set(cid, []);
+            for (const r of rows || []) {
+              const list = grouped.get(r.channelId);
+              if (list) {
+                list.push({
+                  id: r.id,
+                  channel: r.channelId,
+                  sourceId: r.sourceId,
+                  startTs: r.startTs,
+                  stopTs: r.stopTs,
+                  start: new Date(r.startTs * 1000),
+                  stop: new Date(r.stopTs * 1000),
+                  title: r.title,
+                  desc: r.desc || "",
+                  isTraktWatchlist: !!r.isTraktWatchlist,
+                });
+              }
+            }
+            for (const [cid, list] of grouped.entries()) {
+              const k = getWindowCacheKey(sourceId, dateStr, cid);
+              setLruEntry(windowProgramCache, k, list, MAX_WINDOW_CACHE_ENTRIES);
+            }
+          } finally {
+            for (const cid of toFetch) {
+              inflightChunks.delete(getWindowCacheKey(sourceId, dateStr, cid));
+            }
+          }
+        })();
+
+        for (const cid of toFetch) {
+          inflightChunks.set(getWindowCacheKey(sourceId, dateStr, cid), fetchPromise);
+        }
+        waitPromises.push(fetchPromise);
+      }
+
+      if (waitPromises.length > 0) {
+        await Promise.all(waitPromises);
+      }
+
+      if (epoch !== renderEpoch || state.currentSourceId !== sourceId || virtualState.dateStr !== dateStr) {
+        return;
+      }
+
+      for (const cid of batchIds) {
+        const wrapper = virtualState.mountedWrappers.get(cid);
+        if (!wrapper || !wrapper.isConnected) continue;
+        const cacheKey = getWindowCacheKey(sourceId, dateStr, cid);
+        const progs = getLruEntry(windowProgramCache, cacheKey);
+        if (!progs) continue;
+        const ch = virtualState.channels[virtualState.channelIdxById.get(cid)];
+        const grid = wrapper.querySelector(
+          virtualState.isHorizontal ? ".channel-row-programmes" : ".programme-grid",
+        );
+        if (grid && ch) {
+          populateChannelGridTrack(grid, ch, progs);
+        }
+      }
+    }),
+  );
+}
+
+async function updateVisibleChannels(options = {}) {
+  if (state.activeSingleChannelId || !virtualState.canvasEl) return;
+  const viewport = document.getElementById("epgViewport");
+  const channelsContainer = document.getElementById("channelsContainer");
+  if (!viewport || !channelsContainer) return;
+
+  const total = virtualState.channels.length;
+  if (total === 0) return;
+
+  const isHorizontal = virtualState.isHorizontal;
+  const unitSize = virtualState.unitSize;
+  const viewOffset = isHorizontal
+    ? Math.max(0, viewport.scrollTop - (channelsContainer.offsetTop || 0))
+    : Math.max(0, viewport.scrollLeft - (channelsContainer.offsetLeft || 0));
+  const viewExtent = isHorizontal
+    ? viewport.clientHeight || 600
+    : viewport.clientWidth || 900;
+
+  const rawStart = Math.floor(viewOffset / unitSize);
+  const rawEnd = Math.floor((viewOffset + viewExtent) / unitSize);
+  const startIdx = Math.max(0, rawStart - OVERSCAN);
+  const endIdx = Math.min(total - 1, rawEnd + OVERSCAN);
+
+  const delta = rawStart - virtualState.lastStartIdx;
+  virtualState.lastStartIdx = rawStart;
+
+  const targetIndices = new Set();
+  for (let i = startIdx; i <= endIdx; i++) {
+    targetIndices.add(i);
+  }
+  if (pinnedDragChannelId && virtualState.channelIdxById.has(pinnedDragChannelId)) {
+    targetIndices.add(virtualState.channelIdxById.get(pinnedDragChannelId));
+  }
+
+  for (const [chId, wrapper] of virtualState.mountedWrappers.entries()) {
+    const idx = virtualState.channelIdxById.get(chId);
+    if (idx === undefined || !targetIndices.has(idx)) {
+      wrapper.remove();
+      virtualState.mountedWrappers.delete(chId);
+    }
+  }
+
+  const missingIds = [];
+  const sourceId = state.currentSourceId;
+  const dateStr = virtualState.dateStr;
+  const frag = document.createDocumentFragment();
+
+  const sortedIndices = Array.from(targetIndices).sort((a, b) => a - b);
+  for (const idx of sortedIndices) {
+    const channel = virtualState.channels[idx];
+    if (!channel) continue;
+
+    let wrapper = virtualState.mountedWrappers.get(channel.id);
+    const cacheKey = getWindowCacheKey(sourceId, dateStr, channel.id);
+    const cachedProgs = getLruEntry(windowProgramCache, cacheKey);
+
+    if (!wrapper) {
+      wrapper = document.createElement("div");
+      wrapper.className = isHorizontal
+        ? "channel-row-wrapper virtual-row"
+        : "channel-column-wrapper virtual-col";
+      wrapper.dataset.channelId = channel.id;
+      if (isHorizontal) {
+        wrapper.style.top = `${idx * unitSize}px`;
+        wrapper.style.height = `${unitSize}px`;
+      } else {
+        wrapper.style.left = `${idx * unitSize}px`;
+        wrapper.style.width = `${unitSize}px`;
+      }
+
+      const headerItem = buildChannelHeaderElement(channel, isHorizontal);
+      setupMainHeaderPointerDrag(headerItem, wrapper, channel.id);
+      wrapper.appendChild(headerItem);
+
+      const grid = document.createElement("div");
+      grid.className = isHorizontal ? "channel-row-programmes" : "programme-grid";
+      if (cachedProgs) {
+        populateChannelGridTrack(grid, channel, cachedProgs);
+      } else {
+        grid.innerHTML = '<div class="channel-loading-skeleton"></div>';
+        missingIds.push(channel.id);
+      }
+      wrapper.appendChild(grid);
+      virtualState.mountedWrappers.set(channel.id, wrapper);
+      frag.appendChild(wrapper);
+    } else {
+      if (isHorizontal) {
+        wrapper.style.top = `${idx * unitSize}px`;
+      } else {
+        wrapper.style.left = `${idx * unitSize}px`;
+      }
+      if (!cachedProgs) {
+        missingIds.push(channel.id);
+      }
+    }
+  }
+
+  if (frag.childNodes.length > 0) {
+    virtualState.canvasEl.appendChild(frag);
+  }
+
+  // Directional prefetch of up to 1 chunk ahead
+  if (delta >= 0 && endIdx + 1 < total) {
+    const pfEnd = Math.min(total - 1, endIdx + CHUNK_SIZE);
+    for (let i = endIdx + 1; i <= pfEnd; i++) {
+      const ch = virtualState.channels[i];
+      const k = getWindowCacheKey(sourceId, dateStr, ch.id);
+      if (!windowProgramCache.has(k) && !inflightChunks.has(k)) {
+        missingIds.push(ch.id);
+      }
+    }
+  } else if (delta < 0 && startIdx > 0) {
+    const pfStart = Math.max(0, startIdx - CHUNK_SIZE);
+    for (let i = pfStart; i < startIdx; i++) {
+      const ch = virtualState.channels[i];
+      const k = getWindowCacheKey(sourceId, dateStr, ch.id);
+      if (!windowProgramCache.has(k) && !inflightChunks.has(k)) {
+        missingIds.push(ch.id);
+      }
+    }
+  }
+
+  if (missingIds.length > 0) {
+    const dedupIds = Array.from(new Set(missingIds));
+    const p = fetchWindowBatch(dedupIds, renderEpoch);
+    if (options.awaitFetch) {
+      await p;
+    }
+  }
+}
+
+function refreshMountedProgramHighlights() {
+  const matchedTitles =
+    gridSearchState.query && gridSearchState.matchedTitleSet
+      ? gridSearchState.matchedTitleSet
+      : null;
+  for (const wrapper of virtualState.mountedWrappers.values()) {
+    const progs = wrapper.querySelectorAll(".programme");
+    for (const el of progs) {
+      const title = el._progData?.prog?.title || "";
+      const hit = matchedTitles ? matchedTitles.has(title) : false;
+      el.classList.toggle("highlight", hit);
+    }
+  }
+}
+
+function getFilteredVisibleChannels(filterText) {
+  const channels = state.epgData.channels || [];
+  const activeIds = state.epgData.activeChannelIds;
+  const hasActiveFilter = activeIds instanceof Set;
+
+  let channelQuery = null;
+  if (filterText && SearchUtils) {
+    channelQuery = SearchUtils.prepareQuery(filterText, { minFuzzyLength: 6 });
+  }
+  const progMatchedIds =
+    filterText &&
+    gridSearchState.query.toLowerCase() === filterText &&
+    gridSearchState.matchedChannelIds
+      ? gridSearchState.matchedChannelIds
+      : null;
+
+  const result = [];
+  for (const ch of channels) {
+    if (ch.isHidden) continue;
+    if (hasActiveFilter && !activeIds.has(ch.id)) continue;
+
+    if (filterText) {
+      const chNameMatch = channelQuery
+        ? SearchUtils.matchPrepared(ch._normName || ch.name || "", channelQuery)
+        : fuzzySearchMatch(ch.name || "", filterText, { minFuzzyLength: 6 });
+      const progMatch = progMatchedIds ? progMatchedIds.has(ch.id) : false;
+      if (!chNameMatch && !progMatch) continue;
+    }
+    result.push(ch);
+  }
+  return result;
+}
+
+export function renderEPG(options = {}) {
   if (isAndroid()) {
     renderMobileEPG();
     return;
@@ -834,17 +1365,21 @@ export function renderEPG() {
     return;
   }
 
-  setupProgramObserver();
+  renderEpoch += 1;
+  const viewport = document.getElementById("epgViewport");
+  const prevScrollLeft = options.preserveScroll && viewport ? viewport.scrollLeft : null;
+  const prevScrollTop = options.preserveScroll && viewport ? viewport.scrollTop : null;
 
-  const filterText = document
-    .getElementById("searchInput")
-    .value.toLowerCase()
+  const filterText = (document.getElementById("searchInput")?.value || "")
+    .toLowerCase()
     .trim();
   const epgGridEl = document.getElementById("epgGrid");
   const timeColumn = document.getElementById("timeColumn");
   const channelsContainer = document.getElementById("channelsContainer");
   timeColumn.innerHTML = "";
   channelsContainer.innerHTML = "";
+  virtualState.mountedWrappers.clear();
+  virtualState.canvasEl = null;
 
   const isHorizontal = state.currentLayout === "horizontal";
   const minuteScale = getEffectiveMinuteScale();
@@ -896,9 +1431,7 @@ export function renderEPG() {
         (c) => c.id === state.activeSingleChannelId,
       );
       if (channel) {
-        const effectiveLogo =
-          channel.cachedIcon ||
-          (channel.iconFailed ? "" : channel.customIcon || channel.icon || "");
+        const effectiveLogo = channel.cachedIcon || "";
         if (activeLogo) {
           if (effectiveLogo) {
             activeLogo.src = effectiveLogo;
@@ -934,330 +1467,191 @@ export function renderEPG() {
       return;
     }
     state.activeSingleChannelId = null;
-    const activeBadge = document.getElementById("activeChannelBadge");
     if (activeBadge) activeBadge.classList.add("u-hidden");
   }
 
-  const dayStart = new Date(`${state.selectedDateStr}T00:00:00`);
-  // Use next day's midnight in wall-clock time (DST-safe)
-  const dayEndDate = new Date(dayStart);
-  dayEndDate.setDate(dayEndDate.getDate() + 1);
-  const dayEnd = dayEndDate;
-  const now = new Date();
+  const bounds = getLocalDayBoundsTs(state.selectedDateStr);
+  const visibleChannels = getFilteredVisibleChannels(filterText);
 
-  let firstMatchEl = null;
+  const rootStyle = getComputedStyle(document.documentElement);
+  const channelColWidth =
+    parseInt(rootStyle.getPropertyValue("--channel-col-width"), 10) || 300;
+  const channelRowHeight =
+    parseInt(rootStyle.getPropertyValue("--channel-row-height"), 10) || 80;
+  const headerHeight =
+    parseInt(rootStyle.getPropertyValue("--header-height"), 10) || 80;
+  const unitSize = isHorizontal ? channelRowHeight : channelColWidth;
 
-  const progQuery =
-    filterText && SearchUtils
-      ? SearchUtils.prepareQuery(filterText)
-      : null;
-  const channelQuery =
-    filterText && SearchUtils
-      ? SearchUtils.prepareQuery(filterText, { minFuzzyLength: 6 })
-      : null;
-  const progMatchCache = filterText ? new Map() : null;
-  const isProgMatch = (title) => {
-    if (!filterText) return false;
-    const key = title || "";
-    let hit = progMatchCache.get(key);
-    if (hit === undefined) {
-      hit = progQuery
-        ? SearchUtils.matchPrepared(key, progQuery)
-        : fuzzySearchMatch(key, filterText);
-      progMatchCache.set(key, hit);
-    }
-    return hit;
-  };
+  const canvas = document.createElement("div");
+  canvas.className = "virtual-channels-canvas";
+  if (isHorizontal) {
+    canvas.style.height = `${visibleChannels.length * unitSize}px`;
+    canvas.style.width = `${channelColWidth + totalMinutes * minuteScale}px`;
+  } else {
+    canvas.style.width = `${visibleChannels.length * unitSize}px`;
+    canvas.style.height = `${headerHeight + totalMinutes * state.currentMinuteHeight}px`;
+  }
+  channelsContainer.appendChild(canvas);
 
-  const channelsFrag = document.createDocumentFragment();
-  const toObserve = [];
-  const progsByChDate = state.epgData.progsByChannelAndDate;
+  const idxById = new Map();
+  visibleChannels.forEach((ch, idx) => idxById.set(ch.id, idx));
 
-  state.epgData.channels.forEach((channel) => {
-    if (channel.isHidden) return;
+  virtualState.channels = visibleChannels;
+  virtualState.channelIdxById = idxById;
+  virtualState.canvasEl = canvas;
+  virtualState.isHorizontal = isHorizontal;
+  virtualState.minuteScale = minuteScale;
+  virtualState.unitSize = unitSize;
+  virtualState.totalMinutes = totalMinutes;
+  virtualState.dayStart = bounds.dayStart;
+  virtualState.dayEnd = bounds.dayEnd;
+  virtualState.dayStartTs = bounds.dayStartTs;
+  virtualState.dayEndTs = bounds.dayEndTs;
+  virtualState.dateStr = bounds.dateStr;
 
-    const channelProgs = progsByChDate
-      ? progsByChDate.get(channel.id)?.get(state.selectedDateStr) || []
-      : state.epgData.programmes.filter(
-          (p) => p.channel === channel.id && p.stop > dayStart && p.start < dayEnd,
-        );
-
-    if (channelProgs.length === 0) return;
-
-    if (filterText) {
-      const chNameMatch = channelQuery
-        ? SearchUtils.matchPrepared(channel.name, channelQuery)
-        : fuzzySearchMatch(channel.name, filterText, { minFuzzyLength: 6 });
-      if (!chNameMatch && !channelProgs.some((p) => isProgMatch(p.title))) {
-        return;
-      }
-    }
-
-    const wrapper = document.createElement("div");
-    wrapper.className = isHorizontal
-      ? "channel-row-wrapper"
-      : "channel-column-wrapper";
-    wrapper.dataset.channelId = channel.id;
-
-    const headerItem = document.createElement("div");
-    headerItem.className = isHorizontal
-      ? "channel-row-header"
-      : "channel-header-item";
-    headerItem.dataset.channelId = channel.id;
-
-    // Use cached icon if available; skip broken external URLs known to be in negative cache
-    const effectiveLogo =
-      channel.cachedIcon ||
-      (channel.iconFailed ? "" : channel.customIcon || channel.icon || "");
-
-    const showSourceBadge =
-      state.currentSourceId === "__ALL_FAVORITES__" || !!channel.sourceName;
-    const sourceBadgeText = channel.sourceName || channel.countryCode || "";
-    const sourceBadgeHtml =
-      showSourceBadge && sourceBadgeText
-        ? `<span class="channel-source-badge" title="${escapeHtml(channel.sourceName || "")}">${escapeHtml(sourceBadgeText)}</span>`
-        : "";
-
-    const nameTextGroup = `<span>${escapeHtml(channel.name)}</span>`;
-
-    headerItem.innerHTML = `
-      <div class="channel-name-badge ${channel.isFavorite ? "favorite-channel" : ""}" title="${escapeHtml(channel.originalName || channel.name)}">
-          ${nameTextGroup}
-      </div>
-      <div class="channel-header-btns-row">
-          <button class="channel-header-rename-btn" title="${escapeHtml(t("channel_edit_title"))}">${iconHtml("dots", 16)}</button>
-          <button class="channel-header-fav-btn ${channel.isFavorite ? "active" : ""}" title="${escapeHtml(channel.isFavorite ? t("channel_fav_toggle_on") : t("channel_fav_toggle_off"))}">${iconHtml(channel.isFavorite ? "star-filled" : "star", 18)}</button>
-      </div>
-      <button class="channel-all-progs-badge" title="${escapeHtml(t("all_programs_badge_title"))}">
-          <span>${iconHtml("calendar", 12)} ${escapeHtml(t("all_programs_badge"))}</span>
-      </button>
-      <div class="channel-header-source-col">
-          ${sourceBadgeHtml}
-      </div>
-    `;
-
-    if (effectiveLogo) {
-      const nameBadge = headerItem.querySelector(".channel-name-badge");
-      appendSafeImage(nameBadge, effectiveLogo, {
-        className: "channel-header-logo",
-        prepend: true,
+  if (!virtualState.scrollListenerAttached && viewport) {
+    virtualState.scrollListenerAttached = true;
+    viewport.addEventListener("scroll", () => {
+      if (state.activeSingleChannelId) return;
+      if (virtualState.scrollRafId !== null) return;
+      virtualState.scrollRafId = requestAnimationFrame(() => {
+        virtualState.scrollRafId = null;
+        updateVisibleChannels();
       });
-    }
-
-    const allProgsBtn = headerItem.querySelector(".channel-all-progs-badge");
-    if (allProgsBtn) {
-      allProgsBtn.onclick = (e) => {
-        e.stopPropagation();
-        state.activeSingleChannelId = channel.id;
-        renderEPG();
-        scrollToNow();
-      };
-    }
-
-    const renameBtn = headerItem.querySelector(".channel-header-rename-btn");
-    if (renameBtn) {
-      renameBtn.onclick = async (e) => {
-        e.stopPropagation();
-        const result = await openChannelEditModal(channel);
-        if (!result) return;
-
-        const targetSrc = channel.sourceId || state.currentSourceId;
-        const targetChId = channel.id.includes("::")
-          ? channel.id.split("::").slice(1).join("::")
-          : channel.id;
-
-        if (result.action === "reset") {
-          await invoke("rename_channel", {
-            sourceId: targetSrc,
-            channelId: targetChId,
-            name: "",
-          });
-          channel.customName = null;
-          channel.name = channel.originalName || channel.name;
-        } else if (result.action === "save") {
-          await invoke("rename_channel", {
-            sourceId: targetSrc,
-            channelId: targetChId,
-            name: result.name,
-          });
-          await invoke("set_channel_logo", {
-            sourceId: targetSrc,
-            channelId: targetChId,
-            logoUrl: result.logo,
-          });
-          channel.customName = result.name || null;
-          channel.name = result.name || channel.originalName || channel.name;
-          channel.customIcon = result.logo || null;
-          channel.cachedIcon = null;
-          channel.iconFailed = false;
-          if (result.logo) {
-            invoke("cache_logo", { url: result.logo })
-              .then((dataUri) => {
-                channel.cachedIcon = dataUri;
-                channel.iconFailed = false;
-                renderEPG();
-              })
-              .catch(() => {
-                channel.iconFailed = true;
-              });
-          }
-        }
-
-        epgSourceCache.delete(targetSrc);
-        epgSourceCache.delete("__ALL_FAVORITES__");
-        renderEPG();
-        if (
-          document
-            .getElementById("settingsOverlay")
-            .classList.contains("active")
-        ) {
-          renderChannelOrderList();
-        }
-      };
-    }
-
-    const favBtn = headerItem.querySelector(".channel-header-fav-btn");
-    if (favBtn) {
-      favBtn.onclick = async (e) => {
-        e.stopPropagation();
-        const targetSrc = channel.sourceId || state.currentSourceId;
-        const targetChId = channel.id.includes("::")
-          ? channel.id.split("::").slice(1).join("::")
-          : channel.id;
-        const newFav = await invoke("toggle_channel_favorite", {
-          sourceId: targetSrc,
-          channelId: targetChId,
-        });
-        channel.isFavorite = newFav;
-        epgSourceCache.delete(targetSrc);
-        epgSourceCache.delete("__ALL_FAVORITES__");
-        if (state.currentSourceId === "__ALL_FAVORITES__" && !newFav) {
-          state.epgData.channels = state.epgData.channels.filter(
-            (c) => c.id !== channel.id,
-          );
-          if (state.epgData.channels.length === 0) {
-            renderEmptyFavoritesState();
-            return;
-          }
-        } else {
-          state.epgData.channels.sort((a, b) => {
-            if (a.isFavorite !== b.isFavorite) {
-              return a.isFavorite ? -1 : 1;
-            }
-            return 0;
-          });
-        }
-        renderEPG();
-        if (
-          document
-            .getElementById("settingsOverlay")
-            .classList.contains("active")
-        ) {
-          renderChannelOrderList();
-        }
-      };
-    }
-
-    setupMainHeaderPointerDrag(headerItem, wrapper, channel.id);
-    wrapper.appendChild(headerItem);
-
-    const grid = document.createElement("div");
-    grid.className = isHorizontal ? "channel-row-programmes" : "programme-grid";
-
-    channelProgs.forEach((prog) => {
-      // Use wall-clock minutes instead of elapsed time to avoid
-      // DST offset issues (e.g. fall-back day adding an extra hour)
-      const startDiffMin =
-        prog.start <= dayStart
-          ? 0
-          : Math.max(0, prog.start.getHours() * 60 + prog.start.getMinutes());
-      const endDiffMin =
-        prog.stop >= dayEnd
-          ? totalMinutes
-          : Math.min(
-              totalMinutes,
-              prog.stop.getHours() * 60 + prog.stop.getMinutes(),
-            );
-      const durationMin = endDiffMin - startDiffMin;
-
-      if (durationMin <= 0) return;
-
-      const isFav = state.favoritesSet.has(prog.title);
-      const isTrakt = isOnWatchlist(prog.title);
-      const progSourceId = channel?.sourceId || state.currentSourceId;
-      const progChannelId = channel?.id || prog.channel;
-      const isGoogleCal = isOnGoogleCalendar(
-        buildCalendarEpgKey(progSourceId, progChannelId, prog.start),
-      );
-      const isHighlight = filterText ? isProgMatch(prog.title) : false;
-      const isActual = prog.start <= now && prog.stop > now;
-
-      const progEl = document.createElement("div");
-      progEl.className = `programme ${isFav ? "favorite" : ""} ${isTrakt ? "trakt-watchlist" : ""} ${isHighlight ? "highlight" : ""} ${isActual ? "actual" : ""}`;
-      if (isHorizontal) {
-        progEl.style.left = `${startDiffMin * minuteScale}px`;
-        progEl.style.width = `${Math.max(20, durationMin * minuteScale - 1)}px`;
-      } else {
-        progEl.style.top = `${startDiffMin * state.currentMinuteHeight}px`;
-        progEl.style.height = `${Math.max(16, durationMin * state.currentMinuteHeight - 1)}px`;
-      }
-
-      const startStr = prog.start.toTimeString().substring(0, 5);
-      const stopStr = prog.stop.toTimeString().substring(0, 5);
-
-      progEl._progData = {
-        prog,
-        isFav,
-        isTrakt,
-        isGoogleCal,
-        isHighlight,
-        isActual,
-        startStr,
-        stopStr,
-        channel,
-      };
-      progEl.innerHTML = '<div class="prog-placeholder"></div>';
-
-      if (isHighlight && !firstMatchEl) {
-        firstMatchEl = progEl;
-      }
-
-      progEl.onclick = () => {
-        const srcObj = state.sources.find((s) => s.id === progSourceId);
-        openModal(prog.title, `${startStr} - ${stopStr}`, prog.desc, channel, {
-          airing: {
-            sourceId: progSourceId,
-            channelId: progChannelId,
-            startDate: prog.start,
-            stopDate: prog.stop,
-            channelName: channel?.name || "",
-            sourceName: channel?.sourceName || srcObj?.name || "",
-          },
-        });
-      };
-
-      grid.appendChild(progEl);
-      toObserve.push(progEl);
     });
-
-    wrapper.appendChild(grid);
-    channelsFrag.appendChild(wrapper);
-  });
-
-  channelsContainer.appendChild(channelsFrag);
-  if (programObserver) {
-    toObserve.forEach((el) => programObserver.observe(el));
   }
 
-  renderNowLine();
+  if (prevScrollLeft !== null && viewport) viewport.scrollLeft = prevScrollLeft;
+  if (prevScrollTop !== null && viewport) viewport.scrollTop = prevScrollTop;
 
-  if (firstMatchEl) {
-    const viewport = document.getElementById("epgViewport");
-    if (isHorizontal) {
-      viewport.scrollLeft = Math.max(0, firstMatchEl.offsetLeft - 350);
-    } else {
-      viewport.scrollTop = Math.max(0, firstMatchEl.offsetTop - 150);
+  updateVisibleChannels();
+  renderNowLine();
+}
+
+function setSearchSpinnerVisible(visible) {
+  const spinner = document.getElementById("searchSpinner");
+  if (spinner) {
+    spinner.classList.toggle("visible", !!visible);
+  }
+}
+
+function scrollToGridHit(hit) {
+  if (!hit || state.activeSingleChannelId) return;
+  const viewport = document.getElementById("epgViewport");
+  if (!viewport) return;
+
+  const chIdx = virtualState.channelIdxById.get(hit.channelId);
+  const startDate = new Date(hit.startTs * 1000);
+  const startMin = startDate.getHours() * 60 + startDate.getMinutes();
+
+  if (virtualState.isHorizontal) {
+    viewport.scrollLeft = Math.max(0, startMin * virtualState.minuteScale - 300);
+    if (chIdx !== undefined) {
+      viewport.scrollTop = Math.max(0, chIdx * virtualState.unitSize - 80);
     }
+  } else {
+    viewport.scrollTop = Math.max(0, startMin * state.currentMinuteHeight - 150);
+    if (chIdx !== undefined) {
+      viewport.scrollLeft = Math.max(0, chIdx * virtualState.unitSize - 80);
+    }
+  }
+  updateVisibleChannels();
+}
+
+function schedulePhase2GridSearch(rawQuery) {
+  clearTimeout(phase2SearchTimer);
+  const trimmed = (rawQuery || "").trim();
+  if (!trimmed || state.activeSingleChannelId) {
+    setSearchSpinnerVisible(false);
+    return;
+  }
+
+  const mySeq = ++searchSeq;
+  const myEpoch = renderEpoch;
+  const targetSourceId = state.currentSourceId;
+  const { dayStartTs, dayEndTs } = getLocalDayBoundsTs(state.selectedDateStr);
+
+  phase2SearchTimer = setTimeout(async () => {
+    if (mySeq !== searchSeq || state.currentSourceId !== targetSourceId) return;
+    setSearchSpinnerVisible(true);
+    try {
+      const res = await invoke("search_epg_grid", {
+        sourceId: targetSourceId,
+        query: trimmed,
+        dayStartTs,
+        dayEndTs,
+        includeDesc: true,
+      });
+      if (
+        mySeq !== searchSeq ||
+        state.currentSourceId !== targetSourceId ||
+        state.activeSingleChannelId
+      ) {
+        return;
+      }
+
+      gridSearchState = {
+        query: trimmed,
+        matchedChannelIds: new Set(res?.matchedChannelIds || []),
+        matchedTitleSet: new Set(res?.matchedTitles || []),
+        firstHit: res?.firstHit || null,
+      };
+
+      // If renderEpoch matches and Phase 2 only adds programme hits, check if channel list changed
+      const prevCount = virtualState.channels.length;
+      const nextChannels = getFilteredVisibleChannels(trimmed.toLowerCase());
+      if (
+        myEpoch === renderEpoch &&
+        prevCount === nextChannels.length &&
+        nextChannels.every((c, idx) => c.id === virtualState.channels[idx]?.id)
+      ) {
+        refreshMountedProgramHighlights();
+      } else {
+        renderEPG({ preserveScroll: !res?.firstHit });
+      }
+
+      if (res?.firstHit) {
+        scrollToGridHit(res.firstHit);
+      }
+    } catch (err) {
+      console.error("EPG keresési hiba:", err);
+    } finally {
+      if (mySeq === searchSeq) {
+        setSearchSpinnerVisible(false);
+      }
+    }
+  }, 400);
+}
+
+function handleSearchInputChange(rawValue) {
+  const trimmed = (rawValue || "").trim();
+  searchSeq += 1;
+  clearTimeout(phase2SearchTimer);
+  setSearchSpinnerVisible(false);
+
+  if (!trimmed) {
+    gridSearchState = {
+      query: "",
+      matchedChannelIds: null,
+      matchedTitleSet: null,
+      firstHit: null,
+    };
+    renderEPG();
+    return;
+  }
+
+  // Phase 1: Instant client-side channel filter + single-channel filter
+  gridSearchState = {
+    query: trimmed,
+    matchedChannelIds: null,
+    matchedTitleSet: null,
+    firstHit: null,
+  };
+  renderEPG();
+
+  // Phase 2: Debounced backend programme search
+  if (!state.activeSingleChannelId) {
+    schedulePhase2GridSearch(trimmed);
   }
 }
 
@@ -1279,12 +1673,13 @@ export async function jumpToEpgAiring(airing) {
     jumpOverlay.classList.remove("u-hidden");
   }
 
-  // Yield a frame so the progress layer paints immediately before heavy DOM/IPC work
   await new Promise((resolve) => requestAnimationFrame(resolve));
 
   try {
-    const startDate = parseEPGDate(airing.start, airing.timeOffset || 0);
-    const targetDateStr = `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, "0")}-${String(startDate.getDate()).padStart(2, "0")}`;
+    const startDate = airing.startTs
+      ? new Date(airing.startTs * 1000)
+      : parseEPGDate(airing.start, airing.timeOffset || 0);
+    const targetDateStr = formatLocalDateStr(startDate);
     const startMin = startDate.getHours() * 60 + startDate.getMinutes();
 
     hidePosterZoom();
@@ -1308,6 +1703,12 @@ export async function jumpToEpgAiring(airing) {
       ) {
         searchInput.value = "";
         document.getElementById("clearSearchBtn")?.classList.add("u-hidden");
+        gridSearchState = {
+          query: "",
+          matchedChannelIds: null,
+          matchedTitleSet: null,
+          firstHit: null,
+        };
       }
     }
 
@@ -1335,30 +1736,38 @@ export async function jumpToEpgAiring(airing) {
       } else {
         state.selectedDateStr = targetDateStr;
       }
-      renderEPG();
+      await ensureDayActiveChannels(state.currentSourceId, state.selectedDateStr);
+      renderEPG({ preserveScroll: true });
     }
 
-    const scrollToTarget = () => {
-      const viewport = document.getElementById("epgViewport");
-      if (!viewport) return;
-
-      const wrappers = Array.from(
-        document.querySelectorAll(
-          state.currentLayout === "horizontal"
-            ? ".channel-row-wrapper"
-            : ".channel-column-wrapper",
-        ),
+    const viewport = document.getElementById("epgViewport");
+    if (viewport) {
+      const targetIdx = virtualState.channels.findIndex(
+        (c) =>
+          c.id === airing.channelId ||
+          c.id.endsWith(`::${airing.channelId}`),
       );
-      const wrapper = wrappers.find(
-        (w) =>
-          w.dataset.channelId === airing.channelId ||
-          (w.dataset.channelId &&
-            w.dataset.channelId.endsWith(`::${airing.channelId}`)),
-      );
+      if (virtualState.isHorizontal) {
+        viewport.scrollLeft = Math.max(0, startMin * virtualState.minuteScale - 220);
+        if (targetIdx !== -1) {
+          viewport.scrollTop = Math.max(0, targetIdx * virtualState.unitSize - 80);
+        }
+      } else {
+        viewport.scrollTop = Math.max(0, startMin * state.currentMinuteHeight - 120);
+        if (targetIdx !== -1) {
+          viewport.scrollLeft = Math.max(0, targetIdx * virtualState.unitSize - 80);
+        }
+      }
 
-      let targetProgEl = null;
+      await updateVisibleChannels({ awaitFetch: true });
+
+      const matchedChannel = targetIdx !== -1 ? virtualState.channels[targetIdx] : null;
+      const wrapper = matchedChannel
+        ? virtualState.mountedWrappers.get(matchedChannel.id)
+        : null;
       if (wrapper) {
         const progs = Array.from(wrapper.querySelectorAll(".programme"));
+        let targetProgEl = null;
         let bestDiff = Infinity;
         for (const el of progs) {
           const pd = el._progData;
@@ -1371,53 +1780,42 @@ export async function jumpToEpgAiring(airing) {
             }
           }
         }
-        if (targetProgEl && !targetProgEl.dataset.rendered) {
-          renderProgramDetails(targetProgEl);
-        }
-      }
-
-      if (state.currentLayout === "horizontal") {
-        const minuteScale = getEffectiveMinuteScale();
-        const targetLeft = targetProgEl
-          ? targetProgEl.offsetLeft
-          : startMin * minuteScale;
-        viewport.scrollLeft = Math.max(0, targetLeft - 220);
-        if (wrapper) {
-          viewport.scrollTop = Math.max(0, wrapper.offsetTop - 80);
-        }
-      } else {
-        const targetTop = targetProgEl
-          ? targetProgEl.offsetTop
-          : startMin * state.currentMinuteHeight;
-        viewport.scrollTop = Math.max(0, targetTop - 120);
-        if (wrapper) {
-          viewport.scrollLeft = Math.max(0, wrapper.offsetLeft - 80);
-        }
-      }
-
-      if (targetProgEl) {
-        targetProgEl.classList.remove("trakt-jump-flash");
-        void targetProgEl.offsetWidth;
-        targetProgEl.classList.add("trakt-jump-flash");
-        setTimeout(() => {
-          if (targetProgEl.isConnected) {
-            targetProgEl.classList.remove("trakt-jump-flash");
+        if (targetProgEl) {
+          if (virtualState.isHorizontal) {
+            viewport.scrollLeft = Math.max(0, targetProgEl.offsetLeft - 220);
+          } else {
+            viewport.scrollTop = Math.max(0, targetProgEl.offsetTop - 120);
           }
-        }, 2600);
+          targetProgEl.classList.remove("trakt-jump-flash");
+          void targetProgEl.offsetWidth;
+          targetProgEl.classList.add("trakt-jump-flash");
+          setTimeout(() => {
+            if (targetProgEl.isConnected) {
+              targetProgEl.classList.remove("trakt-jump-flash");
+            }
+          }, 2600);
+        }
       }
-    };
-
-    scrollToTarget();
-    await new Promise((resolve) =>
-      requestAnimationFrame(() => {
-        scrollToTarget();
-        resolve();
-      }),
-    );
+    }
   } finally {
     if (jumpOverlay) {
       jumpOverlay.classList.add("u-hidden");
     }
+  }
+}
+
+export async function refreshEpgAfterWatchlistChange({ rerender = true } = {}) {
+  windowProgramCache.clear();
+  singleChannelProgCache.clear();
+  inflightChunks.clear();
+
+  if (isAndroid()) {
+    await refreshMobileEpgAfterWatchlistChange({ rerender });
+    return;
+  }
+
+  if (rerender && state.currentSourceId && state.epgData?.channels?.length > 0) {
+    renderEPG({ preserveScroll: true });
   }
 }
 
@@ -1426,16 +1824,15 @@ export function isFavoriteTitle(title) {
 }
 
 export function renderNowLine() {
-  const oldLines = document.querySelectorAll(".now-line, .now-line-vertical");
-  oldLines.forEach((l) => l.remove());
+  document
+    .querySelectorAll(".now-line, .now-line-vertical")
+    .forEach((el) => el.remove());
 
   const now = new Date();
-  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const todayStr = formatLocalDateStr(now);
 
   if (state.activeSingleChannelId) {
-    const todayWrapper = document.querySelector(
-      `[data-date-str="${todayStr}"]`,
-    );
+    const todayWrapper = document.querySelector(`[data-date-str="${todayStr}"]`);
     if (!todayWrapper) return;
 
     const currentMin = now.getHours() * 60 + now.getMinutes();
@@ -1463,6 +1860,8 @@ export function renderNowLine() {
 
   if (state.selectedDateStr === todayStr) {
     const currentMin = now.getHours() * 60 + now.getMinutes();
+    const container = document.getElementById("channelsContainer");
+    if (!container) return;
 
     if (state.currentLayout === "horizontal") {
       const channelColWidth =
@@ -1470,25 +1869,27 @@ export function renderNowLine() {
           getComputedStyle(document.documentElement).getPropertyValue(
             "--channel-col-width",
           ),
+          10,
         ) || 300;
       const minuteScale = getEffectiveMinuteScale();
       const leftPx = currentMin * minuteScale + channelColWidth;
       const line = document.createElement("div");
       line.className = "now-line-vertical";
       line.style.left = `${leftPx}px`;
-      document.getElementById("channelsContainer").appendChild(line);
+      container.appendChild(line);
     } else {
       const headerHeight =
         parseInt(
           getComputedStyle(document.documentElement).getPropertyValue(
             "--header-height",
           ),
-        ) || 56;
+          10,
+        ) || 80;
       const topPx = currentMin * state.currentMinuteHeight + headerHeight;
       const line = document.createElement("div");
       line.className = "now-line";
       line.style.top = `${topPx}px`;
-      document.getElementById("channelsContainer").appendChild(line);
+      container.appendChild(line);
     }
   }
 }
@@ -1502,12 +1903,10 @@ export function scrollToNow() {
   if (!viewport) return;
 
   const now = new Date();
-  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const todayStr = formatLocalDateStr(now);
 
   if (state.activeSingleChannelId) {
-    const todayWrapper = document.querySelector(
-      `[data-date-str="${todayStr}"]`,
-    );
+    const todayWrapper = document.querySelector(`[data-date-str="${todayStr}"]`);
     const currentMin = now.getHours() * 60 + now.getMinutes();
 
     if (state.currentLayout === "horizontal") {
@@ -1526,33 +1925,26 @@ export function scrollToNow() {
   }
 
   if (state.currentLayout === "horizontal") {
-    // Find the earliest starting time among all currently running programs on visible channels
     let earliestStartMin = null;
-    if (state.selectedDateStr === todayStr && state.epgData.programmes) {
+    if (
+      state.selectedDateStr === todayStr &&
+      state.epgData.earliestActualStartTs !== null &&
+      state.epgData.earliestActualStartTs !== undefined
+    ) {
       const dayStart = new Date(`${todayStr}T00:00:00`);
-      const hiddenChannelIds = new Set(
-        (state.epgData.channels || [])
-          .filter((c) => c.isHidden)
-          .map((c) => c.id),
-      );
-      state.epgData.programmes.forEach((p) => {
-        if (hiddenChannelIds.has(p.channel)) return;
-        if (p.start <= now && p.stop > now) {
-          const sMin =
-            p.start <= dayStart
-              ? 0
-              : p.start.getHours() * 60 + p.start.getMinutes();
-          if (earliestStartMin === null || sMin < earliestStartMin) {
-            earliestStartMin = sMin;
-          }
-        }
-      });
+      const effDate = new Date(state.epgData.earliestActualStartTs * 1000);
+      earliestStartMin =
+        effDate <= dayStart
+          ? 0
+          : effDate.getHours() * 60 + effDate.getMinutes();
     }
 
     const minuteScale = getEffectiveMinuteScale();
-    if (earliestStartMin !== null) {
-      // Align the beginning of the earliest actual program to the grid start (right after channel column)
-      viewport.scrollLeft = Math.max(0, earliestStartMin * minuteScale);
+    if (earliestStartMin !== null && earliestStartMin > 0) {
+      // If earliest programme on today starts close to or before now, align near now; otherwise earliest start
+      const nowMin = now.getHours() * 60 + now.getMinutes();
+      const targetMin = Math.max(earliestStartMin, nowMin - 90);
+      viewport.scrollLeft = Math.max(0, targetMin * minuteScale);
     } else {
       const nowLine = document.querySelector(".now-line-vertical");
       if (nowLine) {
@@ -1591,7 +1983,6 @@ function setupViewportPan() {
   viewport.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
 
-    // Ha csatorna headert vagy kedvenc csillagot fogunk meg, ne indítsunk pannolást
     if (
       e.target.closest(".channel-header-item") ||
       e.target.closest(".channel-row-header") ||
@@ -1664,7 +2055,6 @@ function setupViewportPan() {
   viewport.addEventListener("pointerup", endPan);
   viewport.addEventListener("pointercancel", endPan);
 
-  // Kattintás blokkolása KIZÁRÓLAG akkor, ha valós húzás (drag) történt
   viewport.addEventListener(
     "click",
     (e) => {
@@ -1684,8 +2074,8 @@ export function initEpg() {
   attachLiveSearchInput({
     input: mainSearchInput,
     clearBtn: mainClearBtn,
-    debounceMs: 300,
-    onFilter: () => renderEPG(),
+    debounceMs: 16,
+    onFilter: (value) => handleSearchInputChange(value),
   });
 
   const viewSelect = document.getElementById("viewSelect");
@@ -1701,7 +2091,7 @@ export function initEpg() {
         key: "view_minute_height",
         value: String(state.currentMinuteHeight),
       });
-      renderEPG();
+      renderEPG({ preserveScroll: true });
     };
   }
 
@@ -1743,9 +2133,8 @@ export function initEpg() {
     };
   }
 
-  document.getElementById("nowBtn").onclick = () => {
-    const now = new Date();
-    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  document.getElementById("nowBtn").onclick = async () => {
+    const todayStr = formatLocalDateStr(new Date());
     if (!state.activeSingleChannelId) {
       const dateSelect = document.getElementById("dateSelect");
       const hasToday =
@@ -1755,6 +2144,7 @@ export function initEpg() {
         state.selectedDateStr = todayStr;
         dateSelect.value = state.selectedDateStr;
         updateDateNavBtns();
+        await ensureDayActiveChannels(state.currentSourceId, todayStr);
         renderEPG();
       }
     }
