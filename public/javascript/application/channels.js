@@ -1198,6 +1198,123 @@ function syncCachedLogoToEpgState(ch, dataUri) {
   }
 }
 
+const pendingChannelLogoPromises = new Map();
+const logoCacheQueue = [];
+let activeLogoCacheJobs = 0;
+const MAX_CONCURRENT_LOGO_CACHE = 4;
+
+function pumpLogoCacheQueue() {
+  while (activeLogoCacheJobs < MAX_CONCURRENT_LOGO_CACHE && logoCacheQueue.length > 0) {
+    const job = logoCacheQueue.shift();
+    activeLogoCacheJobs++;
+    invoke("cache_logo", { url: job.url })
+      .then((res) => job.resolve(res || null))
+      .catch(() => job.resolve(null))
+      .finally(() => {
+        activeLogoCacheJobs--;
+        pumpLogoCacheQueue();
+      });
+  }
+}
+
+function enqueueLogoCacheRequest(url) {
+  if (resolvedChannelLogoCache.has(url)) {
+    return Promise.resolve(resolvedChannelLogoCache.get(url));
+  }
+  if (pendingChannelLogoPromises.has(url)) {
+    return pendingChannelLogoPromises.get(url);
+  }
+  const p = new Promise((resolve) => {
+    logoCacheQueue.push({ url, resolve });
+    pumpLogoCacheQueue();
+  })
+    .then((dataUri) => {
+      if (dataUri) {
+        resolvedChannelLogoCache.set(url, dataUri);
+      }
+      return dataUri;
+    })
+    .finally(() => {
+      pendingChannelLogoPromises.delete(url);
+    });
+  pendingChannelLogoPromises.set(url, p);
+  return p;
+}
+
+export function ensureChannelLogoCached(ch, onResolved, options = {}) {
+  if (!ch) return;
+  const rawUrl = (ch.customIcon || ch.icon || "").trim();
+  if (!rawUrl) return;
+  if (!options.forceRetry && (ch.cachedIcon || ch.iconFailed)) return;
+  if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) return;
+
+  if (!options.forceRetry && resolvedChannelLogoCache.has(rawUrl)) {
+    const cached = resolvedChannelLogoCache.get(rawUrl);
+    ch.iconFailed = false;
+    syncCachedLogoToEpgState(ch, cached);
+    if (typeof onResolved === "function") onResolved(cached);
+    return;
+  }
+
+  enqueueLogoCacheRequest(rawUrl).then((dataUri) => {
+    const currentUrl = (ch.customIcon || ch.icon || "").trim();
+    if (currentUrl !== rawUrl) return;
+    if (dataUri) {
+      ch.iconFailed = false;
+      syncCachedLogoToEpgState(ch, dataUri);
+      if (typeof onResolved === "function") onResolved(dataUri);
+    } else {
+      ch.iconFailed = true;
+    }
+  });
+}
+
+let restoreLogoCacheSeq = 0;
+
+export async function ensureRestoredLogosCached() {
+  const seq = ++restoreLogoCacheSeq;
+  try {
+    const uncached = await invoke("get_uncached_logo_channels", { sourceId: null });
+    if (seq !== restoreLogoCacheSeq || !Array.isArray(uncached) || uncached.length === 0) {
+      return;
+    }
+
+    const uniqueUrls = Array.from(
+      new Set(
+        uncached
+          .map((item) => (item?.logoUrl || "").trim())
+          .filter((u) => u.startsWith("http://") || u.startsWith("https://")),
+      ),
+    );
+    if (uniqueUrls.length === 0) return;
+
+    let cachedAny = false;
+    const BATCH_SIZE = 4;
+    for (let i = 0; i < uniqueUrls.length; i += BATCH_SIZE) {
+      if (seq !== restoreLogoCacheSeq) return;
+      const batch = uniqueUrls.slice(i, i + BATCH_SIZE);
+      const results = await Promise.all(
+        batch.map((url) => enqueueLogoCacheRequest(url)),
+      );
+      if (results.some(Boolean)) {
+        cachedAny = true;
+      }
+    }
+
+    if (seq !== restoreLogoCacheSeq || !cachedAny) return;
+    invalidateChannelOrderCache();
+    invalidateEpgSourceCache();
+    if (state.currentSourceId) {
+      await fetchEPG({ forceReload: true, skipScrollToNow: true });
+    }
+    if (document.getElementById("settingsOverlay")?.classList.contains("active")) {
+      renderChannelOrderList();
+    }
+  } catch (err) {
+    console.warn("[Logos] ensureRestoredLogosCached hiba:", err);
+  }
+}
+
 function renderChannelLogoPreview(previewEl, ch, options = {}) {
   if (!previewEl) return;
 

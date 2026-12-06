@@ -24,6 +24,54 @@ export function setModalContext(title, channel, desc) {
   state.currentModalFetchIndex++;
 }
 
+export function ensureMobileModalLayout(modalContent = document.getElementById("modalContent")) {
+  if (!isAndroid() || !modalContent) return;
+
+  const topActions = modalContent.querySelector(".modal-top-actions");
+  const closeBtn = document.getElementById("modalClose");
+  if (topActions) {
+    let channelPill = document.getElementById("mobileModalChannelPill");
+    if (!channelPill) {
+      channelPill = document.createElement("span");
+      channelPill.id = "mobileModalChannelPill";
+      channelPill.className = "mobile-modal-channel-pill u-hidden";
+      if (closeBtn && closeBtn.parentNode === topActions) {
+        topActions.insertBefore(channelPill, closeBtn);
+      } else {
+        topActions.appendChild(channelPill);
+      }
+    }
+
+    const favStar = document.getElementById("modalFavStar");
+    const fixBtn = document.getElementById("modalFixBtn");
+    if (favStar && favStar.parentNode !== topActions) {
+      topActions.insertBefore(favStar, channelPill);
+    }
+    if (fixBtn && fixBtn.parentNode !== topActions) {
+      topActions.insertBefore(fixBtn, channelPill);
+    }
+  }
+
+  const leftCol = document.getElementById("modalLeftCol");
+  const posterTraktMeta = document.getElementById("modalPosterTraktMeta");
+  const googleCalSection = document.getElementById("modalGoogleCalendarSection");
+  if (leftCol && (posterTraktMeta || googleCalSection)) {
+    let actionGroup = document.getElementById("mobileModalActionGroup");
+    if (!actionGroup) {
+      actionGroup = document.createElement("div");
+      actionGroup.id = "mobileModalActionGroup";
+      actionGroup.className = "mobile-modal-action-group u-hidden";
+      leftCol.appendChild(actionGroup);
+    }
+    if (posterTraktMeta && posterTraktMeta.parentNode !== actionGroup) {
+      actionGroup.appendChild(posterTraktMeta);
+    }
+    if (googleCalSection && googleCalSection.parentNode !== actionGroup) {
+      actionGroup.appendChild(googleCalSection);
+    }
+  }
+}
+
 export async function openModal(title, time, desc, channel, options = {}) {
   state.currentModalTitle = title;
   state.currentModalDesc = desc || "";
@@ -39,21 +87,8 @@ export async function openModal(title, time, desc, channel, options = {}) {
 
   const modalContent = document.getElementById("modalContent");
   if (isAndroid() && modalContent) {
-    let channelPill = document.getElementById("mobileModalChannelPill");
-    if (!channelPill) {
-      const topActions = modalContent.querySelector(".modal-top-actions");
-      const closeBtn = document.getElementById("modalClose");
-      if (topActions) {
-        channelPill = document.createElement("span");
-        channelPill.id = "mobileModalChannelPill";
-        channelPill.className = "mobile-modal-channel-pill u-hidden";
-        if (closeBtn && closeBtn.parentNode === topActions) {
-          topActions.insertBefore(channelPill, closeBtn);
-        } else {
-          topActions.appendChild(channelPill);
-        }
-      }
-    }
+    ensureMobileModalLayout(modalContent);
+    const channelPill = document.getElementById("mobileModalChannelPill");
     if (channelPill) {
       const channelName = (channel?.name || "").trim();
       channelPill.textContent = channelName;
@@ -147,6 +182,9 @@ export function updateModalFavStar() {
 }
 
 export function initModal() {
+  if (isAndroid()) {
+    ensureMobileModalLayout();
+  }
   document.getElementById("modalFavStar").onclick = () => {
     if (state.currentModalTitle) toggleFavorite(state.currentModalTitle);
   };

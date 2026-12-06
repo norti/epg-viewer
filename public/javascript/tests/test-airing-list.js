@@ -689,11 +689,17 @@ function testMobileAiringCardRow() {
   assert.strictEqual(row.classList.contains("airing-list-row"), true);
   assert.strictEqual(row.classList.contains("airing-mobile-card"), true);
   assert.strictEqual(row.classList.contains("has-wl-remove"), true);
-  assert.ok(row.innerHTML.includes("airing-mobile-card-main"));
+  assert.ok(row.innerHTML.includes("airing-mobile-card-top"));
+  assert.ok(row.innerHTML.includes("airing-mobile-card-bottom"));
   assert.ok(row.innerHTML.includes("airing-mobile-card-actions"));
   assert.ok(row.innerHTML.includes("trakt-airing-jump-btn"));
   assert.ok(row.innerHTML.includes("trakt-airing-fav-btn"));
   assert.ok(row.innerHTML.includes("trakt-airing-wl-remove-btn"));
+  assert.ok(
+    row.innerHTML.indexOf("trakt-airing-wl-remove-btn") <
+      row.innerHTML.indexOf("trakt-airing-jump-btn"),
+    "Remove button should appear before Jump button in compact mobile card actions",
+  );
   assert.ok(row.innerHTML.includes("Dune"));
 
   assert.strictEqual(typeof row.onclick, "function");

@@ -19,15 +19,29 @@ import {
   getMobileSearchQuery,
   openMobileChannelPicker,
   renderMobileEPG,
+  resetMobileEpgView,
   runMobileSearch,
   setMobileSearchQuery,
   switchMobileChannel,
+  syncMobileBottomBarVisibility,
   syncMobileDateSelectFromDesktop,
   toggleActiveChannelFavorite,
 } from "./mobile-epg.js";
-import { refreshChannelSheetLabels } from "./mobile-channel-sheet.js";
+import {
+  closeMobileChannelSheet,
+  isMobileChannelSheetOpen,
+  refreshChannelSheetLabels,
+} from "./mobile-channel-sheet.js";
 import { refreshMobileLightboxLabels } from "./mobile-lightbox.js";
-import { isTraktMode, exitTraktMode, switchTraktSubView } from "../trakt/trakt-ui.js";
+import {
+  isTraktMode,
+  exitTraktMode,
+  switchTraktSubView,
+  detachFromModal,
+} from "../trakt/trakt-ui.js";
+import { detachGoogleCalendarFromModal } from "../google/google-ui.js";
+import { hidePosterZoom, closeFixOverlay } from "../tmdb/tmdb.js";
+import { closeSettingsModal } from "../application/settings.js";
 
 let shellMounted = false;
 let searchInputCtrl = null;
@@ -40,9 +54,6 @@ function buildMobileShellDom() {
   topBar.className = "mobile-top-bar";
   topBar.innerHTML = `
     <div class="mobile-top-row epg-only">
-      <button type="button" class="btn mobile-icon-btn" id="mobileAllFavBtn" aria-label="Favorites">
-        <span id="mobileAllFavIcon">${iconHtml("star", 16)}</span>
-      </button>
       <select id="mobileSourceSelect" class="mobile-source-select"></select>
       <select id="mobileViewSelect" class="mobile-view-select" aria-label="Time step">
         <option value="60">1ó</option>
@@ -51,34 +62,17 @@ function buildMobileShellDom() {
         <option value="10">10p</option>
         <option value="5">5p</option>
       </select>
-      <button type="button" class="btn mobile-icon-btn" id="mobileSearchToggleBtn" aria-label="Search">
-        ${iconHtml("search", 16)}
-      </button>
-      <button type="button" class="btn mobile-now-btn" id="mobileNowBtn">MOST</button>
-    </div>
-
-    <div class="mobile-search-row epg-only u-hidden" id="mobileSearchRow">
-      <div class="search-input-wrap">
-        <input type="text" id="mobileSearchInput" autocomplete="off" />
-        <button type="button" class="search-input-clear-btn u-hidden" id="mobileSearchClearBtn">
-          ${iconHtml("x", 14)}
-        </button>
-      </div>
-    </div>
-
-    <div class="mobile-date-row epg-only" id="mobileDateRow">
-      <button type="button" class="btn mobile-icon-btn" id="mobilePrevDayBtn" aria-label="Previous day">
-        ${iconHtml("chevron-left", 16)}
-      </button>
-      <select id="mobileDateSelect" class="mobile-date-select"></select>
-      <button type="button" class="btn mobile-icon-btn" id="mobileNextDayBtn" aria-label="Next day">
-        ${iconHtml("chevron-right", 16)}
+      <button type="button" class="btn mobile-icon-btn" id="mobileAllFavBtn" aria-label="Favorites">
+        <span id="mobileAllFavIcon">${iconHtml("star", 16)}</span>
       </button>
     </div>
 
     <div class="mobile-channel-bar epg-only u-hidden" id="mobileChannelBar">
       <button type="button" class="btn mobile-icon-btn" id="mobilePrevChannelBtn" aria-label="Previous channel">
         ${iconHtml("chevron-left", 16)}
+      </button>
+      <button type="button" class="btn mobile-icon-btn" id="mobileChannelFavBtn" aria-label="Favorite channel">
+        ${iconHtml("star", 16)}
       </button>
       <button type="button" class="mobile-channel-picker-btn" id="mobileChannelPickerBtn">
         <span class="mobile-channel-bar-logo" id="mobileChannelLogo"></span>
@@ -87,9 +81,6 @@ function buildMobileShellDom() {
           <span class="mobile-channel-bar-hint" id="mobileChannelHint"></span>
         </span>
         <span class="mobile-channel-bar-caret">${iconHtml("chevron-down", 15)}</span>
-      </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileChannelFavBtn" aria-label="Favorite channel">
-        ${iconHtml("star", 16)}
       </button>
       <button type="button" class="btn mobile-icon-btn" id="mobileChannelMultiDayBtn" aria-label="Multi-day">
         ${iconHtml("calendar-event", 16)}
@@ -117,6 +108,31 @@ function buildMobileShellDom() {
   stage.id = "mobileEpgStage";
   stage.className = "mobile-epg-stage";
 
+  const epgBottomBar = document.createElement("section");
+  epgBottomBar.id = "mobileEpgBottomBar";
+  epgBottomBar.className = "mobile-epg-bottom-bar epg-only";
+  epgBottomBar.innerHTML = `
+    <div class="mobile-date-row" id="mobileDateRow">
+      <button type="button" class="btn mobile-icon-btn" id="mobilePrevDayBtn" aria-label="Previous day">
+        ${iconHtml("chevron-left", 16)}
+      </button>
+      <select id="mobileDateSelect" class="mobile-date-select"></select>
+      <button type="button" class="btn mobile-icon-btn" id="mobileNextDayBtn" aria-label="Next day">
+        ${iconHtml("chevron-right", 16)}
+      </button>
+      <button type="button" class="btn mobile-now-btn" id="mobileNowBtn">MOST</button>
+    </div>
+
+    <div class="mobile-search-row u-hidden" id="mobileSearchRow">
+      <div class="search-input-wrap">
+        <input type="text" id="mobileSearchInput" autocomplete="off" />
+        <button type="button" class="search-input-clear-btn mobile-search-close-btn" id="mobileSearchClearBtn" aria-label="Close search">
+          ${iconHtml("x", 15)}
+        </button>
+      </div>
+    </div>
+  `;
+
   const bottomNav = document.createElement("nav");
   bottomNav.id = "mobileBottomNav";
   bottomNav.className = "mobile-bottom-nav";
@@ -128,6 +144,10 @@ function buildMobileShellDom() {
     <button type="button" class="mobile-nav-item" id="mobileNavFavBtn">
       <span class="mobile-nav-icon">${iconHtml("star", 20)}</span>
       <span class="mobile-nav-label" id="mobileNavFavLabel">Kedvencek</span>
+    </button>
+    <button type="button" class="mobile-nav-item" id="mobileNavSearchBtn">
+      <span class="mobile-nav-icon">${iconHtml("search", 20)}</span>
+      <span class="mobile-nav-label" id="mobileNavSearchLabel">Keresés</span>
     </button>
     <button type="button" class="mobile-nav-item" id="mobileNavTraktBtn">
       <span class="mobile-nav-icon">
@@ -149,6 +169,7 @@ function buildMobileShellDom() {
   if (epgViewport && epgViewport.parentNode) {
     epgViewport.parentNode.insertBefore(topBar, epgViewport);
     epgViewport.parentNode.insertBefore(stage, epgViewport);
+    epgViewport.parentNode.insertBefore(epgBottomBar, epgViewport);
     const traktVp = document.getElementById("traktViewport");
     if (traktVp && traktVp.nextSibling) {
       traktVp.parentNode.insertBefore(bottomNav, traktVp.nextSibling);
@@ -158,6 +179,7 @@ function buildMobileShellDom() {
   } else {
     document.body.appendChild(topBar);
     document.body.appendChild(stage);
+    document.body.appendChild(epgBottomBar);
     document.body.appendChild(bottomNav);
   }
   document.body.appendChild(toast);
@@ -190,13 +212,21 @@ export function syncMobileNavState() {
   const settingsOpen = document
     .getElementById("settingsOverlay")
     ?.classList.contains("active");
+  const searchOpen =
+    !traktActive &&
+    !favOpen &&
+    !settingsOpen &&
+    !document.getElementById("mobileSearchRow")?.classList.contains("u-hidden");
 
   document
     .getElementById("mobileNavEpgBtn")
-    ?.classList.toggle("active", !traktActive && !favOpen && !settingsOpen);
+    ?.classList.toggle("active", !traktActive && !favOpen && !settingsOpen && !searchOpen);
   document
     .getElementById("mobileNavFavBtn")
     ?.classList.toggle("active", !!favOpen);
+  document
+    .getElementById("mobileNavSearchBtn")
+    ?.classList.toggle("active", !!searchOpen);
   document
     .getElementById("mobileNavTraktBtn")
     ?.classList.toggle("active", traktActive && !favOpen && !settingsOpen);
@@ -233,6 +263,7 @@ export function refreshMobileShellLabels() {
   };
   setText("mobileNavEpgLabel", "mobile_nav_epg");
   setText("mobileNavFavLabel", "mobile_nav_favorites");
+  setText("mobileNavSearchLabel", "mobile_nav_search");
   setText("mobileNavTraktLabel", "mobile_nav_trakt");
   setText("mobileNavSettingsLabel", "mobile_nav_settings");
   setText("mobileNowBtn", "now_btn");
@@ -285,8 +316,32 @@ export function clearAndCloseMobileSearch() {
   searchInputCtrl?.clear();
   setMobileSearchQuery("");
   document.getElementById("mobileSearchRow")?.classList.add("u-hidden");
-  document.getElementById("mobileSearchToggleBtn")?.classList.remove("active");
+  syncMobileBottomBarVisibility();
+  syncMobileNavState();
   renderMobileEPG();
+}
+
+function closeTransientMobileOverlays({ keepFavorites = false, keepSettings = false } = {}) {
+  const modalOverlay = document.getElementById("modalOverlay");
+  if (modalOverlay?.classList.contains("active")) {
+    hidePosterZoom();
+    closeFixOverlay();
+    detachFromModal();
+    detachGoogleCalendarFromModal();
+    modalOverlay.classList.remove("active");
+  }
+  if (isMobileChannelSheetOpen()) {
+    closeMobileChannelSheet();
+  }
+  if (!keepFavorites) {
+    document.getElementById("favoritesModalOverlay")?.classList.remove("active");
+  }
+  if (!keepSettings) {
+    const settingsOverlay = document.getElementById("settingsOverlay");
+    if (settingsOverlay?.classList.contains("active")) {
+      closeSettingsModal();
+    }
+  }
 }
 
 export function initMobileShell() {
@@ -331,27 +386,31 @@ export function initMobileShell() {
     };
   }
 
-  // Search toggle + live search
+  // Search toggle + live search (clear/close button stays permanently visible)
+  const mobileSearchInput = document.getElementById("mobileSearchInput");
+  const mobileSearchClearBtn = document.getElementById("mobileSearchClearBtn");
   searchInputCtrl = attachLiveSearchInput({
-    input: document.getElementById("mobileSearchInput"),
-    clearBtn: document.getElementById("mobileSearchClearBtn"),
+    input: mobileSearchInput,
+    clearBtn: null,
     debounceMs: 280,
     onFilter: (val) => runMobileSearch(val),
   });
-
-  const searchToggleBtn = document.getElementById("mobileSearchToggleBtn");
-  if (searchToggleBtn) {
-    searchToggleBtn.onclick = () => {
-      const row = document.getElementById("mobileSearchRow");
-      if (!row) return;
-      const willOpen = row.classList.contains("u-hidden");
-      if (willOpen) {
-        row.classList.remove("u-hidden");
-        searchToggleBtn.classList.add("active");
-        setTimeout(() => document.getElementById("mobileSearchInput")?.focus(), 40);
-      } else {
+  if (mobileSearchInput) {
+    const prevKeydown = mobileSearchInput.onkeydown;
+    mobileSearchInput.onkeydown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         clearAndCloseMobileSearch();
+        return;
       }
+      prevKeydown?.(e);
+    };
+  }
+  if (mobileSearchClearBtn) {
+    mobileSearchClearBtn.onclick = (e) => {
+      e.stopPropagation();
+      clearAndCloseMobileSearch();
     };
   }
 
@@ -401,28 +460,64 @@ export function initMobileShell() {
 
   // Bottom navigation tabs
   document.getElementById("mobileNavEpgBtn").onclick = () => {
-    document.getElementById("favoritesModalOverlay")?.classList.remove("active");
-    document.getElementById("settingsOverlay")?.classList.remove("active");
+    const wasOnEpg =
+      !isTraktMode() &&
+      !document.getElementById("favoritesModalOverlay")?.classList.contains("active") &&
+      !document.getElementById("settingsOverlay")?.classList.contains("active") &&
+      !document.getElementById("modalOverlay")?.classList.contains("active") &&
+      !isMobileChannelSheetOpen();
+
+    closeTransientMobileOverlays();
     if (isTraktMode()) {
       exitTraktMode();
+    }
+    if (wasOnEpg) {
+      if (hasMobileSearchActive()) {
+        clearAndCloseMobileSearch();
+      }
+      resetMobileEpgView();
     }
     syncMobileNavState();
   };
   document.getElementById("mobileNavFavBtn").onclick = () => {
-    document.getElementById("settingsOverlay")?.classList.remove("active");
+    closeTransientMobileOverlays({ keepFavorites: true });
     document.getElementById("favListBtn")?.click();
     syncMobileNavState();
   };
+  document.getElementById("mobileNavSearchBtn").onclick = () => {
+    const wasOnEpg =
+      !isTraktMode() &&
+      !document.getElementById("favoritesModalOverlay")?.classList.contains("active") &&
+      !document.getElementById("settingsOverlay")?.classList.contains("active") &&
+      !document.getElementById("modalOverlay")?.classList.contains("active") &&
+      !isMobileChannelSheetOpen();
+
+    closeTransientMobileOverlays();
+    if (isTraktMode()) {
+      exitTraktMode();
+    }
+
+    const row = document.getElementById("mobileSearchRow");
+    if (!row) return;
+    const isCurrentlyOpen = !row.classList.contains("u-hidden");
+    if (wasOnEpg && isCurrentlyOpen) {
+      clearAndCloseMobileSearch();
+    } else {
+      row.classList.remove("u-hidden");
+      syncMobileBottomBarVisibility();
+      syncMobileNavState();
+      setTimeout(() => document.getElementById("mobileSearchInput")?.focus(), 40);
+    }
+  };
   document.getElementById("mobileNavTraktBtn").onclick = () => {
-    document.getElementById("favoritesModalOverlay")?.classList.remove("active");
-    document.getElementById("settingsOverlay")?.classList.remove("active");
+    closeTransientMobileOverlays();
     if (!isTraktMode()) {
       switchTraktSubView("dashboard");
     }
     syncMobileNavState();
   };
   document.getElementById("mobileNavSettingsBtn").onclick = () => {
-    document.getElementById("favoritesModalOverlay")?.classList.remove("active");
+    closeTransientMobileOverlays({ keepSettings: true });
     document.getElementById("settingsBtn")?.click();
     syncMobileNavState();
   };

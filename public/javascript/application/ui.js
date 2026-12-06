@@ -502,6 +502,7 @@ export function renderEmptySourcesState() {
     const mobileDateSel = document.getElementById("mobileDateSelect");
     if (mobileDateSel) mobileDateSel.innerHTML = "";
     document.getElementById("mobileDateRow")?.classList.add("u-hidden");
+    document.getElementById("mobileEpgBottomBar")?.classList.add("u-hidden");
     document.getElementById("mobileChannelBar")?.classList.add("u-hidden");
   } else {
     const container = document.getElementById("channelsContainer");
@@ -530,6 +531,7 @@ export function renderEmptyFavoritesState() {
     const mobileDateSel = document.getElementById("mobileDateSelect");
     if (mobileDateSel) mobileDateSel.innerHTML = "";
     document.getElementById("mobileDateRow")?.classList.add("u-hidden");
+    document.getElementById("mobileEpgBottomBar")?.classList.add("u-hidden");
     document.getElementById("mobileChannelBar")?.classList.add("u-hidden");
   } else {
     document.getElementById("channelsContainer").innerHTML = html;

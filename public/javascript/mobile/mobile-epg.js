@@ -9,8 +9,10 @@ import {
   renderEmptyFavoritesState,
   escapeHtml,
   appendSafeImage,
+  showConfirm,
 } from "../application/ui.js";
 import { downloadSource } from "../application/sources.js";
+import { ensureChannelLogoCached } from "../application/channels.js";
 import { toggleFavorite } from "../application/favorites.js";
 import { openModal } from "../application/modal.js";
 import {
@@ -47,6 +49,7 @@ const mobileEpgState = {
   searchGen: 0,
   swipeBound: false,
   nowTimer: null,
+  pendingSlideDir: 0,
 };
 
 function getVisibleChannels() {
@@ -99,6 +102,27 @@ function persistMobileLastChannel(channelId) {
   invoke("set_setting", { key, value: String(channelId) }).catch(() => {});
 }
 
+export function syncMobileBottomBarVisibility() {
+  const bottomBar = document.getElementById("mobileEpgBottomBar");
+  const dateRow = document.getElementById("mobileDateRow");
+  const searchRow = document.getElementById("mobileSearchRow");
+  if (!bottomBar) return;
+
+  const isSearchOpen = !!(searchRow && !searchRow.classList.contains("u-hidden"));
+  const isSearchMode = mobileEpgState.searchQuery.length > 0 || isSearchOpen;
+  const hasDates = !!(mobileEpgState.dates && mobileEpgState.dates.length > 0);
+  const showDateRow =
+    !isSearchMode &&
+    !!state.currentSourceId &&
+    hasDates &&
+    !state.activeSingleChannelId;
+
+  if (dateRow) {
+    dateRow.classList.toggle("u-hidden", !showDateRow);
+  }
+  bottomBar.classList.toggle("u-hidden", !showDateRow && !isSearchOpen);
+}
+
 export function updateMobileChannelBar() {
   const bar = document.getElementById("mobileChannelBar");
   if (!bar) return;
@@ -106,14 +130,7 @@ export function updateMobileChannelBar() {
   const visible = getVisibleChannels();
   const ch = getActiveMobileChannel();
   const isSearchMode = mobileEpgState.searchQuery.length > 0;
-  const dateRow = document.getElementById("mobileDateRow");
-  if (dateRow) {
-    const hasDates = (mobileEpgState.dates && mobileEpgState.dates.length > 0);
-    dateRow.classList.toggle(
-      "u-hidden",
-      !state.currentSourceId || !hasDates || !!state.activeSingleChannelId || isSearchMode,
-    );
-  }
+  syncMobileBottomBarVisibility();
 
   if (!ch || !state.currentSourceId || isSearchMode) {
     bar.classList.add("u-hidden");
@@ -141,6 +158,11 @@ export function updateMobileChannelBar() {
       }
     } else {
       pickerLogo.innerHTML = iconHtml("device-tv", 18);
+      ensureChannelLogoCached(ch, () => {
+        if (getActiveMobileChannel()?.id === ch.id) {
+          updateMobileChannelBar();
+        }
+      });
     }
   }
 
@@ -404,7 +426,64 @@ export async function switchMobileChannel(delta) {
   );
   const startIdx = currentIdx >= 0 ? currentIdx : 0;
   const nextIdx = (startIdx + delta + visible.length) % visible.length;
+  const dir = delta >= 0 ? 1 : -1;
+
+  const stage = document.getElementById("mobileEpgStage");
+  if (stage) {
+    const outClass = dir > 0 ? "is-sliding-out-left" : "is-sliding-out-right";
+    stage.classList.remove(
+      "is-dragging-x",
+      "is-sliding-out-left",
+      "is-sliding-out-right",
+      "is-sliding-in-left",
+      "is-sliding-in-right",
+    );
+    stage.style.transform = "";
+    stage.style.opacity = "";
+    stage.classList.add(outClass);
+    await new Promise((r) => setTimeout(r, 130));
+  }
+
+  mobileEpgState.pendingSlideDir = dir;
+  const pickerBtn = document.getElementById("mobileChannelPickerBtn");
+  if (pickerBtn) {
+    pickerBtn.classList.remove("is-channel-pulse-left", "is-channel-pulse-right");
+    void pickerBtn.offsetWidth;
+    pickerBtn.classList.add(dir > 0 ? "is-channel-pulse-left" : "is-channel-pulse-right");
+  }
+
   await selectMobileChannel(visible[nextIdx].id);
+}
+
+export async function resetMobileEpgView() {
+  const visible = getVisibleChannels();
+  if (visible.length === 0) return;
+
+  const todayStr = formatLocalDateStr(new Date());
+  state.activeSingleChannelId = null;
+
+  const firstId = visible[0].id;
+  const isDifferentChannel = mobileEpgState.activeChannelId !== firstId;
+
+  if (isDifferentChannel) {
+    await selectMobileChannel(firstId, {
+      targetDateStr: todayStr,
+      skipScrollToNow: false,
+    });
+    return;
+  }
+
+  const desktopDate = document.getElementById("dateSelect");
+  const hasToday =
+    desktopDate &&
+    Array.from(desktopDate.options).some((o) => o.value === todayStr);
+  if (hasToday && state.selectedDateStr !== todayStr) {
+    state.selectedDateStr = todayStr;
+    desktopDate.value = todayStr;
+    syncMobileDateSelectFromDesktop();
+  }
+  renderMobileEPG();
+  scrollMobileToNow();
 }
 
 export function openMobileChannelPicker() {
@@ -731,11 +810,32 @@ export function renderMobileEPG() {
 
   stage.innerHTML = "";
 
+  const applyPendingSlideIn = () => {
+    if (!mobileEpgState.pendingSlideDir) return;
+    const dir = mobileEpgState.pendingSlideDir;
+    mobileEpgState.pendingSlideDir = 0;
+    stage.classList.remove(
+      "is-sliding-out-left",
+      "is-sliding-out-right",
+      "is-sliding-in-left",
+      "is-sliding-in-right",
+    );
+    const inClass = dir > 0 ? "is-sliding-in-left" : "is-sliding-in-right";
+    void stage.offsetWidth;
+    stage.classList.add(inClass);
+    const onEnd = () => {
+      stage.classList.remove(inClass);
+      stage.removeEventListener("animationend", onEnd);
+    };
+    stage.addEventListener("animationend", onEnd);
+  };
+
   // Multi-day single-channel view
   if (state.activeSingleChannelId === channel.id) {
     const dates = mobileEpgState.dates;
     if (!dates || dates.length === 0) {
       stage.innerHTML = `<div class="mobile-stage-status">${escapeHtml(t("mobile_no_programmes_day"))}</div>`;
+      applyPendingSlideIn();
       return;
     }
 
@@ -761,6 +861,7 @@ export function renderMobileEPG() {
       frag.appendChild(daySection);
     });
     stage.appendChild(frag);
+    applyPendingSlideIn();
     return;
   }
 
@@ -768,12 +869,14 @@ export function renderMobileEPG() {
   const dayStr = state.selectedDateStr || mobileEpgState.dates[0];
   if (!dayStr) {
     stage.innerHTML = `<div class="mobile-stage-status">${escapeHtml(t("mobile_no_programmes_day"))}</div>`;
+    applyPendingSlideIn();
     return;
   }
 
   const dayProgs = getProgrammesForDay(mobileEpgState.activeProgrammes, dayStr);
   if (dayProgs.length === 0) {
     stage.innerHTML = `<div class="mobile-stage-status">${escapeHtml(t("mobile_no_programmes_day"))}</div>`;
+    applyPendingSlideIn();
     return;
   }
 
@@ -781,6 +884,7 @@ export function renderMobileEPG() {
     showNowLine: true,
   });
   stage.appendChild(timeline);
+  applyPendingSlideIn();
 }
 
 export function renderMobileNowLine() {
@@ -854,9 +958,8 @@ export async function jumpMobileToEpgAiring(airing) {
     mobileEpgState.searchHits = null;
     const mobileSearchInput = document.getElementById("mobileSearchInput");
     if (mobileSearchInput) mobileSearchInput.value = "";
-    document.getElementById("mobileSearchClearBtn")?.classList.add("u-hidden");
     document.getElementById("mobileSearchRow")?.classList.add("u-hidden");
-    document.getElementById("mobileSearchToggleBtn")?.classList.remove("active");
+    syncMobileBottomBarVisibility();
 
     const targetChannelId =
       airing.channelId.includes("::") || state.currentSourceId !== "__ALL_FAVORITES__"
@@ -904,6 +1007,13 @@ export async function jumpMobileToEpgAiring(airing) {
 export async function toggleActiveChannelFavorite() {
   const ch = getActiveMobileChannel();
   if (!ch) return;
+  if (ch.isFavorite) {
+    const confirmed = await showConfirm(
+      t("confirm_remove_fav_channel_title"),
+      t("confirm_remove_fav_channel_msg", { channel: ch.name || "" }),
+    );
+    if (!confirmed) return;
+  }
   const targetSrc = ch.sourceId || state.currentSourceId;
   const targetChId = ch.id.includes("::")
     ? ch.id.split("::").slice(1).join("::")
@@ -988,11 +1098,33 @@ export function bindMobileEpgGestures() {
   if (mobileEpgState.swipeBound) return;
   mobileEpgState.swipeBound = true;
 
-  const attachSwipe = (el) => {
+  const stageEl = document.getElementById("mobileEpgStage");
+
+  const resetStageDrag = (animateBack = true) => {
+    if (!stageEl) return;
+    stageEl.classList.remove("is-dragging-x");
+    if (animateBack && (stageEl.style.transform || stageEl.style.opacity)) {
+      stageEl.style.transition =
+        "transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease";
+      stageEl.style.transform = "";
+      stageEl.style.opacity = "";
+      setTimeout(() => {
+        if (stageEl) stageEl.style.transition = "";
+      }, 220);
+    } else {
+      stageEl.style.transition = "";
+      stageEl.style.transform = "";
+      stageEl.style.opacity = "";
+    }
+  };
+
+  const attachSwipe = (el, withVisualDrag = false) => {
     if (!el) return;
     let startX = 0;
     let startY = 0;
     let startTime = 0;
+    let axisLock = null; // "x" | "y" | null
+
     el.addEventListener(
       "touchstart",
       (e) => {
@@ -1000,27 +1132,74 @@ export function bindMobileEpgGestures() {
         startX = e.touches[0].clientX;
         startY = e.touches[0].clientY;
         startTime = Date.now();
+        axisLock = null;
       },
       { passive: true },
     );
+
+    if (withVisualDrag && stageEl) {
+      el.addEventListener(
+        "touchmove",
+        (e) => {
+          if (!e.touches || e.touches.length !== 1) return;
+          if (mobileEpgState.searchQuery || getVisibleChannels().length <= 1) return;
+          const dx = e.touches[0].clientX - startX;
+          const dy = e.touches[0].clientY - startY;
+          if (axisLock === null && (Math.abs(dx) > 12 || Math.abs(dy) > 12)) {
+            axisLock = Math.abs(dx) > Math.abs(dy) * 1.35 ? "x" : "y";
+          }
+          if (axisLock === "x") {
+            stageEl.classList.add("is-dragging-x");
+            stageEl.style.transition = "none";
+            const clamped = Math.max(-130, Math.min(130, dx * 0.45));
+            const fade = Math.max(0.62, 1 - Math.abs(dx) / 420);
+            stageEl.style.transform = `translate3d(${clamped}px, 0, 0)`;
+            stageEl.style.opacity = String(fade);
+          }
+        },
+        { passive: true },
+      );
+
+      el.addEventListener(
+        "touchcancel",
+        () => {
+          axisLock = null;
+          resetStageDrag(true);
+        },
+        { passive: true },
+      );
+    }
+
     el.addEventListener(
       "touchend",
       (e) => {
-        if (!e.changedTouches || e.changedTouches.length !== 1) return;
-        if (mobileEpgState.searchQuery) return;
+        if (!e.changedTouches || e.changedTouches.length !== 1) {
+          if (withVisualDrag) resetStageDrag(true);
+          return;
+        }
+        if (mobileEpgState.searchQuery) {
+          if (withVisualDrag) resetStageDrag(false);
+          return;
+        }
         const dx = e.changedTouches[0].clientX - startX;
         const dy = e.changedTouches[0].clientY - startY;
         const dt = Date.now() - startTime;
-        if (dt < 500 && Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.8) {
+        const triggered =
+          dt < 550 && Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.6;
+        axisLock = null;
+        if (triggered) {
+          if (withVisualDrag) resetStageDrag(false);
           switchMobileChannel(dx < 0 ? 1 : -1);
+        } else if (withVisualDrag) {
+          resetStageDrag(true);
         }
       },
       { passive: true },
     );
   };
 
-  attachSwipe(document.getElementById("mobileChannelBar"));
-  attachSwipe(document.getElementById("mobileEpgStage"));
+  attachSwipe(document.getElementById("mobileChannelBar"), false);
+  attachSwipe(stageEl, true);
 
   if (!mobileEpgState.nowTimer) {
     mobileEpgState.nowTimer = setInterval(() => {

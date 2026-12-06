@@ -220,6 +220,7 @@ export function loadSourcesDropdown() {
   sourceSelect.onchange = async (e) => {
     state.activeSingleChannelId = null;
     state.currentSourceId = e.target.value;
+    syncMobileSourceDropdown();
     updateAllFavBtnState();
     await invoke("set_setting", {
       key: "current_source_id",
@@ -240,6 +241,7 @@ export function loadSourcesDropdown() {
         state.currentSourceId = "__ALL_FAVORITES__";
       }
       sourceSelect.value = state.currentSourceId;
+      syncMobileSourceDropdown();
       updateAllFavBtnState();
       await invoke("set_setting", {
         key: "current_source_id",
@@ -590,6 +592,7 @@ export function initSources() {
     if (!state.currentSourceId || editId === state.currentSourceId) {
       state.currentSourceId = sourceObj.id;
       document.getElementById("sourceSelect").value = state.currentSourceId;
+      syncMobileSourceDropdown();
       await fetchEPG({ forceReload: true });
     }
   };

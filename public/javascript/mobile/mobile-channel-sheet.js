@@ -7,6 +7,7 @@ import {
   attachLiveSearchInput,
 } from "../application/ui.js";
 import { SearchUtils } from "../utils/search.js";
+import { ensureChannelLogoCached } from "../application/channels.js";
 
 let sheetState = {
   initialized: false,
@@ -157,6 +158,17 @@ function updateSheetVirtualWindow() {
         }
       } else {
         logoWrap.innerHTML = iconHtml("device-tv", 20);
+        ensureChannelLogoCached(ch, (cachedSrc) => {
+          if (logoWrap.isConnected && cachedSrc) {
+            logoWrap.innerHTML = "";
+            const img = appendSafeImage(logoWrap, cachedSrc, {
+              className: "mobile-channel-row-img",
+            });
+            if (!img) {
+              logoWrap.innerHTML = iconHtml("device-tv", 20);
+            }
+          }
+        });
       }
 
       const body = document.createElement("div");

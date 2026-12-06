@@ -26,11 +26,63 @@ import {
   renderChannelOrderList,
   clearChannelLogoPreviewCache,
   invalidateChannelOrderCache,
+  ensureRestoredLogosCached,
 } from "./channels.js";
 import { loadSettingsTab as loadTraktSettingsTab } from "../trakt/trakt-ui.js";
 import { loadGoogleSettingsTab } from "../google/google-ui.js";
 import { clearTraktImageCaches } from "../trakt/trakt-dashboard.js";
 import { initUpdater, loadAboutTab } from "./updater.js";
+
+let updateMobileSettingsTabIndicators = null;
+
+function initMobileSettingsTabScrollIndicators() {
+  if (!isAndroid()) return;
+  const sidebar = document.querySelector("#settingsOverlay .settings-sidebar");
+  if (!sidebar || !sidebar.parentNode) return;
+  if (document.getElementById("settingsTabsIndicatorLeft")) return;
+
+  const wrap = document.createElement("div");
+  wrap.className = "settings-sidebar-scroll-wrap";
+  sidebar.parentNode.insertBefore(wrap, sidebar);
+
+  const leftInd = document.createElement("span");
+  leftInd.id = "settingsTabsIndicatorLeft";
+  leftInd.className =
+    "settings-tabs-scroll-indicator settings-tabs-scroll-indicator--left u-hidden";
+  leftInd.setAttribute("aria-hidden", "true");
+  leftInd.innerHTML = iconHtml("chevron-left", 15);
+
+  const rightInd = document.createElement("span");
+  rightInd.id = "settingsTabsIndicatorRight";
+  rightInd.className =
+    "settings-tabs-scroll-indicator settings-tabs-scroll-indicator--right u-hidden";
+  rightInd.setAttribute("aria-hidden", "true");
+  rightInd.innerHTML = iconHtml("chevron-right", 15);
+
+  wrap.appendChild(leftInd);
+  wrap.appendChild(sidebar);
+  wrap.appendChild(rightInd);
+
+  const update = () => {
+    const maxScroll = sidebar.scrollWidth - sidebar.clientWidth;
+    const hasOverflow = maxScroll > 2;
+    leftInd.classList.toggle("u-hidden", !hasOverflow || sidebar.scrollLeft <= 2);
+    rightInd.classList.toggle(
+      "u-hidden",
+      !hasOverflow || sidebar.scrollLeft >= maxScroll - 2,
+    );
+  };
+
+  updateMobileSettingsTabIndicators = update;
+
+  sidebar.addEventListener("scroll", update, { passive: true });
+  window.addEventListener("resize", update, { passive: true });
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(update);
+    ro.observe(sidebar);
+  }
+  requestAnimationFrame(update);
+}
 
 export function switchSettingsTab(tabName) {
   document.querySelectorAll(".settings-nav-item").forEach((btn) => {
@@ -79,6 +131,10 @@ export function switchSettingsTab(tabName) {
     if (contentArea) {
       contentArea.scrollTop = 0;
     }
+    if (typeof updateMobileSettingsTabIndicators === "function") {
+      requestAnimationFrame(updateMobileSettingsTabIndicators);
+      setTimeout(updateMobileSettingsTabIndicators, 260);
+    }
   }
 }
 
@@ -103,6 +159,7 @@ async function applyImportedSettingsJson(text) {
     "success",
   );
   await showAlert(t("alert_success_title"), t("alert_import_success"));
+  clearChannelLogoPreviewCache();
   invalidateChannelOrderCache();
   invalidateEpgSourceCache();
   await refreshSourcesFromDb();
@@ -114,6 +171,7 @@ async function applyImportedSettingsJson(text) {
   await fetchEPG({ forceReload: true });
   refreshFavoritesModalIfOpen();
   await renderChannelOrderList();
+  ensureRestoredLogosCached();
 }
 
 function initSettingsExportHandlers() {
@@ -444,11 +502,13 @@ async function applyImportedChannelText(text, fileName = "") {
     t("alert_success_title"),
     t("alert_channel_import_success"),
   );
+  clearChannelLogoPreviewCache();
   invalidateChannelOrderCache();
   invalidateEpgSourceCache();
   await refreshSourcesFromDb();
   await fetchEPG({ forceReload: true });
   await renderChannelOrderList();
+  ensureRestoredLogosCached();
 }
 
 function initChannelExportImportHandlers() {
@@ -699,6 +759,7 @@ export function closeSettingsModal() {
 }
 
 export function initSettings() {
+  initMobileSettingsTabScrollIndicators();
   initSettingsExportHandlers();
   initChannelExportImportHandlers();
   initCacheClearHandlers();
@@ -754,11 +815,17 @@ export function initSettings() {
     if (shareChLbl) shareChLbl.textContent = t("mobile_share_btn");
     const shareSetLbl = document.getElementById("shareSettingsBtnLabel");
     if (shareSetLbl) shareSetLbl.textContent = t("mobile_share_btn");
+    if (typeof updateMobileSettingsTabIndicators === "function") {
+      requestAnimationFrame(updateMobileSettingsTabIndicators);
+    }
   });
 
   document.getElementById("settingsBtn").onclick = () => {
     switchSettingsTab("sources");
     document.getElementById("settingsOverlay").classList.add("active");
+    if (typeof updateMobileSettingsTabIndicators === "function") {
+      requestAnimationFrame(updateMobileSettingsTabIndicators);
+    }
   };
 
   document.getElementById("settingsClose").onclick = () => {

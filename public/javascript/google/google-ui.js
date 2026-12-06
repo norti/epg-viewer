@@ -26,6 +26,8 @@ import { refreshFavoritesModalIfOpen } from "../application/favorites.js";
 import {
   invalidateChannelOrderCache,
   renderChannelOrderList,
+  clearChannelLogoPreviewCache,
+  ensureRestoredLogosCached,
 } from "../application/channels.js";
 import { updateModalLeftColVisibility } from "../tmdb/tmdb.js";
 import {
@@ -569,6 +571,7 @@ async function loadFromDrive() {
     await showAlert(t("alert_success_title"), t("google_load_success"));
 
     // Clean in-app reload matching settings.js import flow (no location.reload)
+    clearChannelLogoPreviewCache();
     invalidateChannelOrderCache();
     invalidateEpgSourceCache();
     await refreshSourcesFromDb();
@@ -597,6 +600,7 @@ async function loadFromDrive() {
     await fetchEPG({ forceReload: true });
     refreshFavoritesModalIfOpen();
     await renderChannelOrderList();
+    ensureRestoredLogosCached();
   } catch (e) {
     const msg = formatGoogleError(e);
     setExportImportStatus("googleDriveStatus", msg, "error");
@@ -883,7 +887,11 @@ export function detachGoogleCalendarFromModal() {
     btn.disabled = false;
     btn.onclick = null;
   }
-  if (btnText) btnText.textContent = t("google_calendar_add_btn");
+  if (btnText) {
+    btnText.textContent = isAndroid()
+      ? t("mobile_google_calendar_btn")
+      : t("google_calendar_add_btn");
+  }
   if (linkBtn) {
     linkBtn.classList.add("u-hidden");
     linkBtn.onclick = null;
@@ -901,11 +909,20 @@ function renderModalTargetCalendarBadge(calId, fallbackName = null) {
   nameEl.classList.add("u-hidden");
   nameEl.replaceChildren();
 
-  if (!calId || calId === "primary") return;
+  const mobileMode = isAndroid();
+  if (!mobileMode && (!calId || calId === "primary")) return;
 
-  const cal = cachedCalendars.find((c) => c.id === calId);
-  const label = cal?.summary || fallbackName;
-  if (!label || cal?.primary) return;
+  const effectiveId = calId || "primary";
+  const cal =
+    effectiveId === "primary"
+      ? cachedCalendars.find((c) => c.primary) || cachedCalendars[0]
+      : cachedCalendars.find((c) => c.id === effectiveId);
+  const label =
+    cal?.summary ||
+    fallbackName ||
+    (mobileMode && effectiveId === "primary" ? t("google_calendar_primary") : "");
+  if (!label) return;
+  if (!mobileMode && cal?.primary) return;
 
   if (cal?.backgroundColor) {
     const dot = document.createElement("span");
@@ -964,10 +981,15 @@ export function attachGoogleCalendarToModal({ title, desc, airing, tmdbData }) {
   let trackedEvent = null;
 
   const applyButtonMode = () => {
+    const mobileMode = isAndroid();
     if (trackedEvent) {
       btn.className = "btn google-modal-cal-btn is-on";
       btn.disabled = false;
-      if (btnText) btnText.textContent = t("google_calendar_remove_btn");
+      if (btnText) {
+        btnText.textContent = mobileMode
+          ? t("mobile_google_calendar_btn")
+          : t("google_calendar_remove_btn");
+      }
       renderModalTargetCalendarBadge(
         trackedEvent.calendarId,
         trackedEvent.calendarName,
@@ -985,7 +1007,11 @@ export function attachGoogleCalendarToModal({ title, desc, airing, tmdbData }) {
     } else {
       btn.className = "btn btn-blue google-modal-cal-btn";
       btn.disabled = false;
-      if (btnText) btnText.textContent = t("google_calendar_add_btn");
+      if (btnText) {
+        btnText.textContent = mobileMode
+          ? t("mobile_google_calendar_btn")
+          : t("google_calendar_add_btn");
+      }
       renderModalTargetCalendarBadge(syncState.targetCalendarId || "primary");
       if (linkBtn) {
         linkBtn.classList.add("u-hidden");

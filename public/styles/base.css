@@ -3215,9 +3215,9 @@ input[type="text"].channel-edit-input:focus {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 }
 
 .logos-control-group {
@@ -3247,7 +3247,7 @@ input[type="text"].channel-edit-input:focus {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  margin-left: auto;
+  margin-bottom: 14px;
 }
 
 .logos-options-row {
@@ -3258,6 +3258,15 @@ input[type="text"].channel-edit-input:focus {
   flex-wrap: wrap;
   margin-bottom: 16px;
   padding-top: 10px;
+  border-top: 1px solid var(--border-subtle-alpha);
+}
+
+.logos-danger-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: 14px;
+  padding-top: 12px;
   border-top: 1px solid var(--border-subtle-alpha);
 }
 

@@ -228,6 +228,10 @@ export function updateModalLeftColVisibility() {
     posterTraktMeta && !posterTraktMeta.classList.contains("u-hidden");
   const hasGoogleCal =
     googleCalSection && !googleCalSection.classList.contains("u-hidden");
+  const actionGroup = document.getElementById("mobileModalActionGroup");
+  if (actionGroup) {
+    actionGroup.classList.toggle("u-hidden", !(hasTraktMeta || hasGoogleCal));
+  }
   leftCol.classList.toggle("u-hidden", !(hasPoster || hasTraktMeta || hasGoogleCal));
   const modalContent = document.getElementById("modalContent");
   if (modalContent) {
@@ -431,11 +435,22 @@ export function renderTmdbDetailsInModal(tmdbData, options = {}) {
   let initialActiveBadge = null;
   let sourceMatchingBadge = null;
 
+  const mobileCompact = isAndroid();
+  const origLangFlag = langCodeToFlag(tmdbData.originalLanguage);
+
   variants.forEach((variant) => {
     const badgeEl = badgeMap[variant.slot];
     if (!badgeEl) return;
 
-    if (variant.slot === "hu") {
+    if (mobileCompact) {
+      if (variant.slot === "hu") {
+        badgeEl.innerHTML = `<span class="title-badge-flag">🇭🇺</span><span class="title-badge-text">${escapeHtml(variant.title)}</span>`;
+      } else if (variant.slot === "en") {
+        badgeEl.innerHTML = `<span class="title-badge-flag">🇬🇧</span><span class="title-badge-text">${escapeHtml(variant.title)}</span>`;
+      } else if (variant.slot === "orig") {
+        badgeEl.innerHTML = `<span class="title-badge-flag">${origLangFlag || iconHtml("world", 13)}</span><span class="title-badge-text">${escapeHtml(variant.title)}</span>`;
+      }
+    } else if (variant.slot === "hu") {
       badgeEl.textContent = `🇭🇺 ${t("badge_hu")} ${variant.title}`;
     } else if (variant.slot === "en") {
       badgeEl.textContent = `🇬🇧 ${t("badge_en")} ${variant.title}`;
@@ -493,6 +508,44 @@ export function getCurrentModalLang() {
     state.currentModalChannel?.countryCode ||
     (currentSrcObj ? currentSrcObj.countryCode : "HU");
   return getTmdbLang(countryCode);
+}
+
+function langCodeToFlag(iso639) {
+  const map = {
+    hu: "🇭🇺",
+    en: "🇺🇸",
+    de: "🇩🇪",
+    fr: "🇫🇷",
+    es: "🇪🇸",
+    it: "🇮🇹",
+    sk: "🇸🇰",
+    ro: "🇷🇴",
+    pl: "🇵🇱",
+    pt: "🇵🇹",
+    cs: "🇨🇿",
+    ja: "🇯🇵",
+    ko: "🇰🇷",
+    zh: "🇨🇳",
+    ru: "🇷🇺",
+    ar: "🇸🇦",
+    tr: "🇹🇷",
+    nl: "🇳🇱",
+    sv: "🇸🇪",
+    da: "🇩🇰",
+    no: "🇳🇴",
+    fi: "🇫🇮",
+    uk: "🇺🇦",
+    el: "🇬🇷",
+    hr: "🇭🇷",
+    sr: "🇷🇸",
+    bg: "🇧🇬",
+    he: "🇮🇱",
+    hi: "🇮🇳",
+    th: "🇹🇭",
+    vi: "🇻🇳",
+    id: "🇮🇩",
+  };
+  return map[(iso639 || "").toLowerCase().split("-")[0]] || "";
 }
 
 function langCodeToTmdbLang(iso639) {

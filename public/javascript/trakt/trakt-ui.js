@@ -19,7 +19,7 @@ import {
   renderTmdbDetailsInModal,
   closeFixOverlay,
 } from '../tmdb/tmdb.js';
-import { updateModalFavStar, setModalContext } from '../application/modal.js';
+import { updateModalFavStar, setModalContext, ensureMobileModalLayout } from '../application/modal.js';
 import { detachGoogleCalendarFromModal } from '../google/google-ui.js';
 import {
   renderDashboard,
@@ -762,9 +762,19 @@ import {
 
     if (data.loggedIn) {
       wlBtn.classList.remove('u-hidden');
+      if (posterMeta) posterMeta.classList.remove('no-wl-btn');
       const updateWlBtn = (onWl) => {
         data.onWatchlist = onWl;
-        if (onWl) {
+        if (isAndroid()) {
+          const shortLabel = esc(t('mobile_modal_watchlist_btn'));
+          if (onWl) {
+            wlBtn.className = 'btn trakt-modal-wl-btn is-on';
+            wlBtn.innerHTML = `<img src="images/trakt/logo.svg" alt="" class="mobile-modal-btn-logo" /> <span>${shortLabel}</span>`;
+          } else {
+            wlBtn.className = 'btn btn-blue trakt-modal-wl-btn';
+            wlBtn.innerHTML = `<img src="images/trakt/logo.svg" alt="" class="mobile-modal-btn-logo" /> <span>${shortLabel}</span>`;
+          }
+        } else if (onWl) {
           wlBtn.className = 'btn trakt-modal-wl-btn is-on';
           wlBtn.innerHTML = `${iconHtml('trakt-watchlist-on', 16)} <span>${esc(t('trakt_watchlist_added'))}</span>`;
         } else {
@@ -817,6 +827,7 @@ import {
       };
     } else {
       wlBtn.classList.add('u-hidden');
+      if (posterMeta) posterMeta.classList.add('no-wl-btn');
     }
 
     const hasNetwork = !!(data.network && String(data.network).trim());
@@ -896,6 +907,17 @@ import {
     document.getElementById('modalTime').textContent = item.subtitle || (item.year ? String(item.year) : '');
     document.getElementById('modalDesc').textContent = item.overview || t('modal_no_desc');
     if (typeof updateModalFavStar === 'function') updateModalFavStar();
+
+    if (isAndroid()) {
+      const modalContent = document.getElementById('modalContent');
+      ensureMobileModalLayout(modalContent);
+      const channelPill = document.getElementById('mobileModalChannelPill');
+      if (channelPill) {
+        channelPill.textContent = '';
+        channelPill.classList.add('u-hidden');
+      }
+      if (modalContent) modalContent.scrollTop = 0;
+    }
 
     const tmdbLoading = document.getElementById('modalTmdbLoading');
     if (tmdbLoading) tmdbLoading.classList.toggle('u-hidden', !item.tmdbId);

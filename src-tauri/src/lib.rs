@@ -650,7 +650,7 @@ fn query_all_favorites_channels(conn: &Connection) -> Result<Vec<Channel>, Strin
          JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
          LEFT JOIN channel_orders co ON co.source_id = c.source_id AND co.channel_id = c.id
          LEFT JOIN channel_orders co_fav ON co_fav.source_id = '__ALL_FAVORITES__' AND co_fav.channel_id = (c.source_id || '::' || c.id)
-         LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
+         LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), ''))
          LEFT JOIN images_db.images img ON img.id = iu.image_id
          WHERE cus.is_favorite = 1 AND COALESCE(cus.is_hidden, 0) = 0
          ORDER BY
@@ -711,7 +711,7 @@ fn query_source_channels(conn: &Connection, source_id: &str) -> Result<Vec<Chann
          JOIN sources s ON s.id = c.source_id
          LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
          LEFT JOIN channel_orders co ON co.source_id = c.source_id AND co.channel_id = c.id
-         LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
+         LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), ''))
          LEFT JOIN images_db.images img ON img.id = iu.image_id
          WHERE c.source_id = ?1
          ORDER BY
@@ -4817,24 +4817,24 @@ pub(crate) fn get_channel_logo_stats_inner(
     let sql = format!(
         "SELECT
                 COUNT(*) as total,
-                SUM(CASE WHEN COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) IS NOT NULL
+                SUM(CASE WHEN COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NOT NULL
                           AND (img.id IS NOT NULL
-                               OR (COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) NOT LIKE 'http://%'
-                                   AND COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) NOT LIKE 'https://%'))
+                               OR (COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) NOT LIKE 'http://%'
+                                   AND COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) NOT LIKE 'https://%'))
                          THEN 1 ELSE 0 END) as with_logo,
-                SUM(CASE WHEN COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) IS NULL
+                SUM(CASE WHEN COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NULL
                          THEN 1 ELSE 0 END) as missing,
-                SUM(CASE WHEN COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) IS NOT NULL
-                          AND (COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) LIKE 'http://%'
-                               OR COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) LIKE 'https://%')
+                SUM(CASE WHEN COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NOT NULL
+                          AND (COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'http://%'
+                               OR COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'https://%')
                           AND img.id IS NULL
                           AND flc.url IS NULL
                          THEN 1 ELSE 0 END) as uncached
              FROM channels c
              LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
-             LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
+             LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), ''))
              LEFT JOIN images_db.images img ON img.id = iu.image_id
-             LEFT JOIN images_db.failed_logo_cache flc ON flc.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon) AND flc.expires_at > ?1
+             LEFT JOIN images_db.failed_logo_cache flc ON flc.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) AND flc.expires_at > ?1
              {where_clause}"
     );
 
@@ -4884,15 +4884,15 @@ async fn get_uncached_logo_channels(state: tauri::State<'_, AppState>, source_id
             "SELECT c.id,
                     c.source_id,
                     COALESCE(NULLIF(cus.custom_name, ''), c.name) AS display_name,
-                    COALESCE(NULLIF(cus.custom_icon, ''), c.icon) AS effective_url
+                    COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) AS effective_url
              FROM channels c
              LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
-             LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon)
+             LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), ''))
              LEFT JOIN images_db.images img ON img.id = iu.image_id
-             LEFT JOIN images_db.failed_logo_cache flc ON flc.url = COALESCE(NULLIF(cus.custom_icon, ''), c.icon) AND flc.expires_at > ?1
-             WHERE {source_filter}COALESCE(NULLIF(cus.custom_icon, ''), NULLIF(c.icon, '')) IS NOT NULL
-               AND (COALESCE(NULLIF(cus.custom_icon, ''), c.icon) LIKE 'http://%'
-                    OR COALESCE(NULLIF(cus.custom_icon, ''), c.icon) LIKE 'https://%')
+             LEFT JOIN images_db.failed_logo_cache flc ON flc.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) AND flc.expires_at > ?1
+             WHERE {source_filter}COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NOT NULL
+               AND (COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'http://%'
+                    OR COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'https://%')
                AND img.id IS NULL
                AND flc.url IS NULL
              ORDER BY display_name ASC"
@@ -5202,7 +5202,17 @@ async fn import_channel_data(state: tauri::State<'_, AppState>, data: ChannelDat
     let mut conn = state.db.lock().await;
     let tx = conn.transaction().map_err(|e| format!("DB tranzakció hiba: {}", e))?;
 
+    let mut imported_icon_urls: Vec<String> = Vec::new();
     for row in data.channels {
+        let trimmed_icon = row
+            .custom_icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref url) = trimmed_icon {
+            imported_icon_urls.push(url.clone());
+        }
         // Upsert channel_user_settings
         tx.execute(
             "INSERT INTO channel_user_settings
@@ -5218,7 +5228,7 @@ async fn import_channel_data(state: tauri::State<'_, AppState>, data: ChannelDat
                 row.channel_id,
                 row.is_favorite,
                 row.is_hidden,
-                row.custom_icon,
+                trimmed_icon,
                 row.custom_name,
             ],
         ).ok();
@@ -5236,6 +5246,11 @@ async fn import_channel_data(state: tauri::State<'_, AppState>, data: ChannelDat
     }
 
     tx.commit().map_err(|e| format!("Import mentési hiba: {}", e))?;
+    if !imported_icon_urls.is_empty() && is_images_db_attached(&conn) {
+        for url in imported_icon_urls {
+            clear_negative_logo_cache_entry(&conn, &url);
+        }
+    }
     Ok(())
 }
 
@@ -5395,9 +5410,19 @@ pub(crate) fn import_settings_into_conn(conn: &mut Connection, backup: BackupDat
     }
 
     // Channel user settings
+    let mut imported_icon_urls: Vec<String> = Vec::new();
     for cus in backup.channel_user_settings {
         let is_fav = if cus.is_favorite { 1 } else { 0 };
         let is_hid = if cus.is_hidden { 1 } else { 0 };
+        let trimmed_icon = cus
+            .custom_icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref url) = trimmed_icon {
+            imported_icon_urls.push(url.clone());
+        }
         tx.execute(
             "INSERT INTO channel_user_settings (source_id, channel_id, is_favorite, is_hidden, custom_icon, custom_name)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -5406,7 +5431,7 @@ pub(crate) fn import_settings_into_conn(conn: &mut Connection, backup: BackupDat
                 is_hidden = excluded.is_hidden,
                 custom_icon = excluded.custom_icon,
                 custom_name = excluded.custom_name",
-            params![cus.source_id, cus.channel_id, is_fav, is_hid, cus.custom_icon, cus.custom_name],
+            params![cus.source_id, cus.channel_id, is_fav, is_hid, trimmed_icon, cus.custom_name],
         ).map_err(|e| format!("Csatorna beállítás importálási hiba: {}", e))?;
     }
 
@@ -5451,6 +5476,11 @@ pub(crate) fn import_settings_into_conn(conn: &mut Connection, backup: BackupDat
     }
 
     tx.commit().map_err(|e| format!("Import mentési hiba: {}", e))?;
+    if !imported_icon_urls.is_empty() && is_images_db_attached(conn) {
+        for url in imported_icon_urls {
+            clear_negative_logo_cache_entry(conn, &url);
+        }
+    }
     Ok(())
 }
 
@@ -10904,6 +10934,99 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM images_db.images", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cached_imgs, 1);
+    }
+
+    #[test]
+    fn test_import_settings_trims_logo_urls_and_clears_negative_cache() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "ATTACH DATABASE ':memory:' AS images_db;
+             CREATE TABLE sources (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                last_downloaded TEXT,
+                country_code TEXT DEFAULT 'HU',
+                time_offset INTEGER DEFAULT 0,
+                sort_position INTEGER
+             );
+             CREATE TABLE channels (
+                id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                icon TEXT,
+                PRIMARY KEY (source_id, id)
+             );
+             CREATE TABLE favorites (title TEXT PRIMARY KEY);
+             CREATE TABLE channel_user_settings (
+                source_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                is_favorite INTEGER DEFAULT 0,
+                is_hidden INTEGER DEFAULT 0,
+                custom_icon TEXT,
+                custom_name TEXT,
+                PRIMARY KEY (source_id, channel_id)
+             );
+             CREATE TABLE channel_orders (
+                source_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (source_id, channel_id)
+             );
+             CREATE TABLE channel_sort_presets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                channel_order TEXT NOT NULL,
+                created_at TEXT
+             );
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE images_db.images (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE, mime_type TEXT NOT NULL, byte_size INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.image_urls (url TEXT PRIMARY KEY, image_id INTEGER NOT NULL, image_type TEXT NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.failed_logo_cache (url TEXT PRIMARY KEY, status_code INTEGER, error TEXT NOT NULL, failed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+
+             INSERT INTO sources (id, name, url, country_code, time_offset) VALUES ('s1', 'Src 1', 'https://s1', 'HU', 0);
+             INSERT INTO channels (id, source_id, name, icon) VALUES ('c1', 's1', 'M1', NULL);
+             INSERT INTO images_db.failed_logo_cache (url, status_code, error, failed_at, expires_at)
+                VALUES ('https://cdn.example.com/m1.png', 503, 'Temporary error', 100, 9999999999);",
+        )
+        .unwrap();
+
+        let backup = BackupData {
+            version: 1,
+            exported_at: "2026-12-06".to_string(),
+            sources: vec![],
+            favorites: vec![],
+            channel_user_settings: vec![ChannelUserSettingExport {
+                source_id: "s1".to_string(),
+                channel_id: "c1".to_string(),
+                is_favorite: true,
+                is_hidden: false,
+                custom_icon: Some("  https://cdn.example.com/m1.png  ".to_string()),
+                custom_name: None,
+            }],
+            channel_orders: vec![],
+            channel_sort_presets: vec![],
+            settings: HashMap::new(),
+        };
+
+        import_settings_into_conn(&mut conn, backup).unwrap();
+
+        // Trimmed URL stored
+        let stored_url: Option<String> = conn
+            .query_row(
+                "SELECT custom_icon FROM channel_user_settings WHERE source_id = 's1' AND channel_id = 'c1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_url.as_deref(), Some("https://cdn.example.com/m1.png"));
+
+        // Negative cache entry cleared so uncached stats report it ready to cache
+        let stats = get_channel_logo_stats_inner(&conn, Some("s1")).unwrap();
+        assert_eq!(stats.uncached_logo_count, 1);
+        assert_eq!(stats.with_logo_count, 0);
+        assert_eq!(stats.missing_logo_count, 0);
     }
 }
 

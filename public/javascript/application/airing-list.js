@@ -426,13 +426,17 @@ export function formatAiringDateMeta(startDate, lang = getCurrentLang()) {
   }
 
   const startTimeStr = `${pad2(startDate.getHours())}:${pad2(startDate.getMinutes())}`;
-  return { fullDateStr, dayPillText, dayPillClass, startTimeStr };
+  const compactDateStr =
+    lang === "english"
+      ? `${pad2(startDate.getMonth() + 1)}/${pad2(startDate.getDate())}/${startDate.getFullYear()}`
+      : `${startDate.getFullYear()}.${pad2(startDate.getMonth() + 1)}.${pad2(startDate.getDate())}.`;
+  return { fullDateStr, compactDateStr, dayPillText, dayPillClass, startTimeStr };
 }
 
 export function renderAiringRow(item, options = {}) {
   const lang = options.lang || getCurrentLang();
   const startDate = getAiringStartDate(item);
-  const { fullDateStr, dayPillText, dayPillClass, startTimeStr } =
+  const { fullDateStr, compactDateStr, dayPillText, dayPillClass, startTimeStr } =
     formatAiringDateMeta(startDate, lang);
 
   const isMobileCard = options.mobileCard ?? isAndroid();
@@ -460,25 +464,27 @@ export function renderAiringRow(item, options = {}) {
 
   if (isMobileCard) {
     row.innerHTML = `
-      <div class="airing-mobile-card-main">
+      <div class="airing-mobile-card-top">
         <button type="button" class="airing-row-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</button>
+        <div class="airing-mobile-card-actions">
+          ${favBtnHtml}
+          ${removeFavHtml}
+          ${removeWlHtml}
+          <button type="button" class="trakt-airing-icon-btn trakt-airing-jump-btn" title="${escapeHtml(t("trakt_btn_jump_epg"))}">
+            ${iconHtml("trakt-jump-epg", 15)}
+          </button>
+        </div>
+      </div>
+      <div class="airing-mobile-card-bottom">
         <div class="airing-mobile-card-meta">
           <span class="start-badge trakt-airing-time-pill airing-row-time">${escapeHtml(startTimeStr)}</span>
           <span class="${dayPillClass} airing-row-day" title="${escapeHtml(dayPillText)}">${escapeHtml(dayPillText)}</span>
-          <span class="trakt-airing-date airing-row-date" title="${escapeHtml(fullDateStr)}">${escapeHtml(fullDateStr)}</span>
+          <span class="trakt-airing-date airing-row-date" title="${escapeHtml(fullDateStr)}">${escapeHtml(compactDateStr)}</span>
         </div>
         <div class="airing-mobile-card-channel">
           <span class="channel-badge airing-row-channel" title="${escapeHtml(item.channelName || "")}">${escapeHtml(item.channelName || "")}</span>
           <span class="channel-source-badge airing-row-source" title="${escapeHtml(item.sourceName || "")}">${escapeHtml(item.sourceName || "")}</span>
         </div>
-      </div>
-      <div class="airing-mobile-card-actions">
-        <button type="button" class="trakt-airing-icon-btn trakt-airing-jump-btn" title="${escapeHtml(t("trakt_btn_jump_epg"))}">
-          ${iconHtml("trakt-jump-epg", 16)}
-        </button>
-        ${favBtnHtml}
-        ${removeFavHtml}
-        ${removeWlHtml}
       </div>
     `;
   } else {

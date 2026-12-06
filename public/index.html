@@ -732,20 +732,21 @@
                     <label class="settings-label" data-i18n="select_source">Forrás:</label>
                     <select id="logoSourceSelect"></select>
                   </div>
-                  <div class="logos-control-actions">
-                    <button class="btn btn-blue" id="showMissingLogosBtn">
-                      <span data-icon="photo-search" data-icon-size="15"></span>
-                      <span data-i18n="btn_show_missing_logos">Hiányzó csatornák listázása</span>
-                    </button>
-                    <button class="btn btn-blue" id="cacheSourceLogosBtn">
-                      <span data-icon="download" data-icon-size="15"></span>
-                      <span data-i18n="btn_cache_source_logos">Beállított logók gyorsítótárazása</span>
-                    </button>
-                    <button class="btn btn-green" id="autoMatchLogosBtn">
-                      <span data-icon="bolt" data-icon-size="15"></span>
-                      <span data-i18n="btn_auto_match_logos">Hiányzó logók automatikus keresése</span>
-                    </button>
-                  </div>
+                  <button class="btn btn-green" id="autoMatchLogosBtn">
+                    <span data-icon="bolt" data-icon-size="15"></span>
+                    <span data-i18n="btn_auto_match_logos">Hiányzó logók automatikus keresése</span>
+                  </button>
+                </div>
+
+                <div class="logos-control-actions">
+                  <button class="btn btn-blue" id="showMissingLogosBtn">
+                    <span data-icon="photo-search" data-icon-size="15"></span>
+                    <span data-i18n="btn_show_missing_logos">Hiányzó csatornák listázása</span>
+                  </button>
+                  <button class="btn btn-blue" id="cacheSourceLogosBtn">
+                    <span data-icon="download" data-icon-size="15"></span>
+                    <span data-i18n="btn_cache_source_logos">Beállított logók gyorsítótárazása</span>
+                  </button>
                 </div>
 
                 <div class="logos-options-row">
@@ -753,10 +754,6 @@
                     <input type="checkbox" id="logoIncludeWikimediaCheck" checked />
                     <span data-i18n="logo_opt_wikimedia">Keresés a Wikimédián is (2. kör a GitHubon nem talált logókhoz)</span>
                   </label>
-                  <button class="btn btn-red" id="clearSourceLogoUrlsBtn">
-                    <span data-icon="trash" data-icon-size="15"></span>
-                    <span data-i18n="btn_clear_logo_urls">Logo URL-ek törlése</span>
-                  </button>
                 </div>
 
                 <div class="logo-stats-grid" id="logoStatsGrid">
@@ -776,6 +773,13 @@
                     <div class="logo-stat-number stat-missing" id="logoStatMissing">-</div>
                     <div class="logo-stat-label" data-i18n="logo_stat_missing">Hiányzó logójú</div>
                   </div>
+                </div>
+
+                <div class="logos-danger-row">
+                  <button class="btn btn-red" id="clearSourceLogoUrlsBtn">
+                    <span data-icon="trash" data-icon-size="15"></span>
+                    <span data-i18n="btn_clear_logo_urls">Logo URL-ek törlése</span>
+                  </button>
                 </div>
               </div>
 

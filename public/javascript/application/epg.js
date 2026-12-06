@@ -33,7 +33,7 @@ import { downloadSource } from "./sources.js";
 import { toggleFavorite } from "./favorites.js";
 import { hidePosterZoom, closeFixOverlay } from "../tmdb/tmdb.js";
 import { openModal } from "./modal.js";
-import { renderChannelOrderList } from "./channels.js";
+import { renderChannelOrderList, ensureChannelLogoCached } from "./channels.js";
 import {
   detachFromModal,
   isTraktMode,
@@ -755,11 +755,44 @@ function buildChannelHeaderElement(channel, isHorizontal) {
     </div>
   `;
 
-  if (effectiveLogo) {
-    const nameBadge = headerItem.querySelector(".channel-name-badge");
-    appendSafeImage(nameBadge, effectiveLogo, {
+  const nameBadge = headerItem.querySelector(".channel-name-badge");
+  const mountChannelLogo = (src) => {
+    if (!nameBadge || !src) return;
+    nameBadge.querySelector(".channel-header-logo")?.remove();
+    const img = appendSafeImage(nameBadge, src, {
       className: "channel-header-logo",
       prepend: true,
+    });
+    if (img && src.includes("epgimg.localhost")) {
+      const origErr = img.onerror;
+      img.onerror = () => {
+        img.onerror = origErr;
+        if (!channel._logoRetried) {
+          channel._logoRetried = true;
+          channel.cachedIcon = null;
+          ensureChannelLogoCached(
+            channel,
+            (freshSrc) => {
+              if (nameBadge.isConnected && freshSrc) {
+                mountChannelLogo(freshSrc);
+              }
+            },
+            { forceRetry: true },
+          );
+        } else {
+          img.classList.add("u-hidden");
+        }
+      };
+    }
+  };
+
+  if (effectiveLogo) {
+    mountChannelLogo(effectiveLogo);
+  } else {
+    ensureChannelLogoCached(channel, (cachedSrc) => {
+      if (nameBadge && nameBadge.isConnected && cachedSrc) {
+        mountChannelLogo(cachedSrc);
+      }
     });
   }
 
