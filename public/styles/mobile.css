@@ -1221,9 +1221,15 @@ body.platform-android #modalContent .modal-badges-row {
 }
 
 body.platform-android #modalContent .modal-badges-row .modal-time,
-body.platform-android #modalContent .modal-badges-row .tmdb-badge {
+body.platform-android #modalContent .modal-badges-row .tmdb-badge,
+body.platform-android #modalContent .modal-badges-row .trakt-modal-badge {
   font-size: 10.5px;
   padding: 2px 6px;
+}
+
+body.platform-android #modalContent .modal-badges-row .trakt-badge-logo {
+  width: 12px;
+  height: 12px;
 }
 
 body.platform-android #modalContent .mobile-modal-action-group {
@@ -1366,12 +1372,8 @@ body.platform-android #modalContent #modalTmdbOverview .tmdb-overview-text {
   line-height: 1.55;
 }
 
-body.platform-android #modalContent #modalTraktSection {
-  order: 9;
-}
-
 body.platform-android #modalContent #modalTraktDrawerSection {
-  order: 10;
+  order: 9;
 }
 
 body.platform-android #modalContent.modal-has-poster .modal-inner {
@@ -1409,7 +1411,6 @@ body.platform-android #modalContent.modal-has-poster #modalTitleVariants,
 body.platform-android #modalContent.modal-has-poster #modalTmdbLoading,
 body.platform-android #modalContent.modal-has-poster #modalDesc,
 body.platform-android #modalContent.modal-has-poster #modalTmdbOverview,
-body.platform-android #modalContent.modal-has-poster #modalTraktSection,
 body.platform-android #modalContent.modal-has-poster #modalTraktDrawerSection {
   grid-column: 1 / -1;
 }

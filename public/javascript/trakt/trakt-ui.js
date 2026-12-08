@@ -693,15 +693,16 @@ import {
 
   function detachFromModal() {
     modalAttachSeq++;
-    const sec = document.getElementById('modalTraktSection');
-    const badges = document.getElementById('modalTraktBadges');
+    const ratingBadge = document.getElementById('modalTraktRatingBadge');
     const posterMeta = document.getElementById('modalPosterTraktMeta');
     const wlBtn = document.getElementById('modalTraktWatchlistBtn');
     const wlStatus = document.getElementById('modalTraktWatchlistStatus');
     const netBadge = document.getElementById('modalTraktNetworkBadge');
     const drawer = document.getElementById('modalTraktDrawerSection');
-    if (sec) sec.classList.add('u-hidden');
-    if (badges) badges.innerHTML = '';
+    if (ratingBadge) {
+      ratingBadge.classList.add('u-hidden');
+      ratingBadge.innerHTML = '';
+    }
     if (posterMeta) posterMeta.classList.add('u-hidden');
     if (wlBtn) {
       wlBtn.classList.add('u-hidden');
@@ -725,16 +726,18 @@ import {
   }
 
   function renderModalTraktSection(data, tmdbData) {
-    const sec = document.getElementById('modalTraktSection');
-    const badges = document.getElementById('modalTraktBadges');
+    const ratingBadge = document.getElementById('modalTraktRatingBadge');
     const posterMeta = document.getElementById('modalPosterTraktMeta');
     const wlBtn = document.getElementById('modalTraktWatchlistBtn');
     const wlStatus = document.getElementById('modalTraktWatchlistStatus');
     const netBadge = document.getElementById('modalTraktNetworkBadge');
-    if (!sec || !badges || !wlBtn) return;
+    if (!ratingBadge && !wlBtn && !netBadge) return;
 
     if (!data) {
-      sec.classList.add('u-hidden');
+      if (ratingBadge) {
+        ratingBadge.classList.add('u-hidden');
+        ratingBadge.innerHTML = '';
+      }
       if (posterMeta) posterMeta.classList.add('u-hidden');
       if (netBadge) {
         netBadge.classList.add('u-hidden');
@@ -746,21 +749,18 @@ import {
       return;
     }
 
-    let badgesHtml = '';
-    if (data.rating && data.rating > 0) {
-      const votesStr = data.votes ? ` (${data.votes >= 1000 ? (data.votes / 1000).toFixed(1) + 'k' : data.votes})` : '';
-      badgesHtml += `<span class="trakt-modal-badge trakt-badge-rating">
-        <img src="images/trakt/logo.svg" alt="Trakt" class="trakt-badge-logo" />
-        ${iconHtml('trakt-rating-filled', 12)} ${data.rating.toFixed(1)} / 10${esc(votesStr)}
-      </span>`;
+    if (ratingBadge) {
+      if (data.rating && data.rating > 0) {
+        const votesStr = data.votes ? ` (${data.votes >= 1000 ? (data.votes / 1000).toFixed(1) + 'k' : data.votes})` : '';
+        ratingBadge.innerHTML = `<img src="images/trakt/logo.svg" alt="Trakt" class="trakt-badge-logo" /> ${iconHtml('trakt-rating-filled', 12)} ${data.rating.toFixed(1)} / 10${esc(votesStr)}`;
+        ratingBadge.classList.remove('u-hidden');
+      } else {
+        ratingBadge.innerHTML = '';
+        ratingBadge.classList.add('u-hidden');
+      }
     }
-    if (data.status) {
-      badgesHtml += `<span class="trakt-modal-badge trakt-badge-status">${esc(data.status)}</span>`;
-    }
-    badges.innerHTML = badgesHtml;
-    sec.classList.toggle('u-hidden', !badgesHtml);
 
-    if (data.loggedIn) {
+    if (wlBtn && data.loggedIn) {
       wlBtn.classList.remove('u-hidden');
       if (posterMeta) posterMeta.classList.remove('no-wl-btn');
       const updateWlBtn = (onWl) => {
@@ -826,7 +826,7 @@ import {
         }
       };
     } else {
-      wlBtn.classList.add('u-hidden');
+      if (wlBtn) wlBtn.classList.add('u-hidden');
       if (posterMeta) posterMeta.classList.add('no-wl-btn');
     }
 

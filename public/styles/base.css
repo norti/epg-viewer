@@ -2362,7 +2362,10 @@ input[type="text"].channel-rename-input:focus {
 .epg-grid:not(.layout-horizontal).is-single-channel .channels-container {
   display: flex;
   flex-direction: row;
-  align-items: flex-start;
+  align-items: stretch;
+}
+.epg-grid:not(.layout-horizontal).is-single-channel .day-column-wrapper {
+  min-height: calc(var(--header-height) + 1440 * var(--minute-height));
 }
 .epg-grid:not(.layout-horizontal) .virtual-channels-canvas {
   position: relative;
@@ -4772,25 +4775,7 @@ body.trakt-mode #epgViewport {
   box-sizing: border-box;
 }
 
-/* Modal Trakt Section & Progress Drawer */
-.modal-trakt-section {
-  margin-top: 8px;
-  padding: 10px 12px;
-  background: var(--trakt-red-tint-subtle);
-  border: 1px solid var(--trakt-red-border-alpha);
-  border-radius: 6px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.modal-trakt-badges {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
+/* Modal Trakt Badges & Progress Drawer */
 .trakt-modal-badge {
   font-size: 11px;
   font-weight: 700;
@@ -4814,11 +4799,6 @@ body.trakt-mode #epgViewport {
   background: var(--bg-btn-secondary);
   color: var(--text-secondary);
   border: 1px solid var(--border-input);
-}
-.trakt-badge-status {
-  background: var(--badge-year-bg);
-  color: var(--text-muted);
-  text-transform: capitalize;
 }
 .trakt-modal-wl-btn {
   display: inline-flex;

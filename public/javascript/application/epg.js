@@ -913,7 +913,7 @@ async function renderSingleChannelMultiDay(
   filterText,
   isHorizontal,
   minuteScale,
-  { preserveScroll = false } = {},
+  { preserveScroll = false, prevScrollLeft = null, prevScrollTop = null } = {},
 ) {
   const myEpoch = renderEpoch;
   const channelsContainer = document.getElementById("channelsContainer");
@@ -1080,7 +1080,17 @@ async function renderSingleChannelMultiDay(
     } else {
       viewport.scrollTop = Math.max(0, firstMatchEl.offsetTop - 150);
     }
-  } else if (!preserveScroll) {
+  } else if (preserveScroll) {
+    const viewport = document.getElementById("epgViewport");
+    if (viewport) {
+      if (prevScrollLeft !== null && prevScrollLeft !== undefined) {
+        viewport.scrollLeft = prevScrollLeft;
+      }
+      if (prevScrollTop !== null && prevScrollTop !== undefined) {
+        viewport.scrollTop = prevScrollTop;
+      }
+    }
+  } else {
     scrollToNow();
   }
 }
@@ -1502,7 +1512,9 @@ export function renderEPG(options = {}) {
     );
     if (channel) {
       renderSingleChannelMultiDay(channel, filterText, isHorizontal, minuteScale, {
-        preserveScroll,
+        preserveScroll: !!options.preserveScroll,
+        prevScrollLeft,
+        prevScrollTop,
       });
       return;
     }
