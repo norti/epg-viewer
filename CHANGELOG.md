@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.3.5 (2026-12-08)
+
+### Magyar
+- Névjegy (About) teljes változásnapló: az aktuális verzió változásai fixen látszanak, alatta az összes korábbi verzió változásnaplója egyenként összecsukható/kinyitható listában jelenik meg (Mind kinyitása / Mind becsukása gombbal), Windows és Android felületen egyaránt
+- Trakt – EPG integráció bővítése („Műsorújságban” nézet): a helyi EPG forrásokban mostantól nem csak a Watchlist, hanem a személyes Trakt naptár (Ma / Holnap / További premierek, Saját naptár) és a Folytatás (Continue Watching) műsorai is megjelennek; új „Program neve” rendezési opció, valamint áttekinthetőbb Trakt értékelés jelvény a műsor részletező ablakban
+- Csatornalogó-keresés, automatizálás és gyorsítótárazás fejlesztése (Windows és Android): szabályozott letöltési ütemezés (rate-limit pacing), finomhangolt találati rangsorolás (Jaro–Winkler, ország-fallback, Wikimedia szóhatár-illesztés), sikertelen logó-URL-ek automatikus alternatív forrásos újrapróbálása és hibalista 1-kattintásos egyéni/tömeges URL törléssel, valamint a GitHub blob/raw logó hivatkozások automatikus normalizálása (v18 migráció)
+- Szelektív biztonsági mentés visszaállítása és forrástörlés visszajelzés: kategóriánként választható visszaállítási ablak (Források, Csatornák adatai, Logó URL-ek, Kedvenc csatornák, Kedvenc műsorok, Alkalmazás beállításai) helyi fájlokhoz és Google Drive mentésekhez, továbbá egyértelmű állapotjelzés forrás törlésekor és adatbázis-tisztításkor
+- EPG nézet és Android kiadási javítások: a függőleges egycsatornás / összes műsor nézet összecsukódásának és görgetési pozíciójának javítása Windows-on, javított Android logó-gyorsítótárazás, valamint stabilizált Android kiadási APK build és névadás
+
+### English
+- Full About changelog history: the About tab now displays the current version's changelog fixed at the top with all previous versions listed underneath as individually collapsible sections (with an Expand all / Collapse all toggle) on both Windows and Android
+- Expanded Trakt–EPG integration ("In TV Guide" view): EPG matching now tracks shows from your personal Trakt calendar (Today / Tomorrow / Further premieres, My Calendar) and Continue Watching in addition to your Watchlist; added a new "Program Name" sort option and refined the Trakt rating badge placement in the programme detail modal
+- Channel logo search, automation, and caching improvements (Windows and Android): paced logo downloads with Wikimedia rate-limit handling, refined logo matching and ranking (Jaro-Winkler scoring, secondary country fallbacks, word-boundary Wikimedia matching), automatic fallback retries for failed logo URLs with a failed-URL list and one-click individual or bulk removal, plus automatic normalization of GitHub blob/raw logo URLs (v18 migration)
+- Selective backup restore and source deletion feedback: choose which categories to restore (Sources, Channel data, Logo URLs, Favorite channels, Favorite programmes, App settings) from both local files and Google Drive backups, with clearer progress indicators when deleting sources and cleaning up the database
+- EPG display and Android build fixes: fixed vertical single-channel / all-programme view collapsing and scroll preservation on Windows, improved Android logo caching, and refined Android release APK building and naming
+
 ## v1.3.0 (2026-12-06)
 
 ### Magyar
