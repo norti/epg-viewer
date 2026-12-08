@@ -1091,18 +1091,19 @@ export async function editActiveChannel() {
       channelId: targetChId,
       name: result.name,
     });
-    await invoke("set_channel_logo", {
-      sourceId: targetSrc,
-      channelId: targetChId,
-      logoUrl: result.logo,
-    });
+    const savedLogo =
+      (await invoke("set_channel_logo", {
+        sourceId: targetSrc,
+        channelId: targetChId,
+        logoUrl: result.logo,
+      })) ?? result.logo;
     ch.customName = result.name || null;
     ch.name = result.name || ch.originalName || ch.name;
-    ch.customIcon = result.logo || null;
+    ch.customIcon = savedLogo || null;
     ch.cachedIcon = null;
     ch.iconFailed = false;
-    if (result.logo) {
-      invoke("cache_logo", { url: result.logo })
+    if (savedLogo) {
+      invoke("cache_logo", { url: savedLogo })
         .then((dataUri) => {
           ch.cachedIcon = dataUri;
           ch.iconFailed = false;

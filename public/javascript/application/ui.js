@@ -373,7 +373,7 @@ export async function openLogoSearchModal(channelName, countryCode = "HU") {
           card.className = "logo-card";
 
           let badgeClass = "badge-tv-logo";
-          if (item.sourceName === "iptv-org") badgeClass = "badge-iptv-org";
+          if (item.sourceName.startsWith("iptv-org")) badgeClass = "badge-iptv-org";
           else if (item.sourceName.includes("Wikimedia"))
             badgeClass = "badge-wikimedia";
 

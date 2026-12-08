@@ -57,6 +57,7 @@
   "logos_round2_msg": "Round 2 (Wikimedia): [{current}/{total}] Searching {channel}...",
   "logos_round2_start": "Round 2: Online search on Wikimedia for the remaining {count} channels...",
   "logos_downloading_progress": "Downloading logos: [{current}/{total}] {channel}...",
+  "logos_fallback_progress": "Retrying failed logo URLs from alternate sources: [{current}/{total}] {channel}...",
   "logos_search_phase_done": "Search completed. Downloading {count} logos...",
   "logos_status_stopped": "Search stopped. Matched logos: {count}.",
   "logos_searching_channel": "[{current}/{total}] Searching {channel}...",

@@ -57,6 +57,7 @@
   "logos_round2_msg": "Logó keresése (Wikimedia): [{current}/{total}] {channel} keresése...",
   "logos_round2_start": "Online keresés a Wikimédián a hiányzó {count} csatornához...",
   "logos_downloading_progress": "Logók letöltése: [{current}/{total}] {channel}...",
+  "logos_fallback_progress": "Alternatív forrás keresése hibás URL helyett: [{current}/{total}] {channel}...",
   "logos_search_phase_done": "Keresés kész. {count} logó letöltése folyamatban...",
   "logos_status_stopped": "Keresés megállítva. Megtalált logók: {count} db.",
   "logos_searching_channel": "[{current}/{total}] {channel} keresése...",

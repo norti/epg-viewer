@@ -147,12 +147,16 @@ export async function openMissingLogosModal(sourceId, onStatsChanged) {
       if (!selectedUrl || isClosed) return;
 
       searchBtn.disabled = true;
+      let savedUrl = selectedUrl;
       try {
-        await invoke("set_channel_logo", {
+        const norm = await invoke("set_channel_logo", {
           sourceId: item.sourceId,
           channelId: item.id,
           logoUrl: selectedUrl,
         });
+        if (typeof norm === "string" && norm) {
+          savedUrl = norm;
+        }
       } catch (err) {
         searchBtn.disabled = false;
         await showAlert(t("alert_error_title"), String(err));
@@ -160,35 +164,35 @@ export async function openMissingLogosModal(sourceId, onStatsChanged) {
       }
       searchBtn.disabled = false;
 
-      item.selectedUrl = selectedUrl;
+      item.selectedUrl = savedUrl;
       item.cachedData = null;
       item.loadingPreview = true;
 
       row.classList.add("is-assigned");
       if (urlEl) {
-        urlEl.textContent = selectedUrl;
-        urlEl.title = selectedUrl;
+        urlEl.textContent = savedUrl;
+        urlEl.title = savedUrl;
         urlEl.classList.remove("u-hidden");
       }
       renderPreview(previewEl, item);
       updateCountBadge();
 
-      syncEpgChannelLogo(item, selectedUrl, null);
+      syncEpgChannelLogo(item, savedUrl, null);
       if (typeof onStatsChanged === "function") {
         onStatsChanged();
       }
 
       try {
-        const dataUri = await invoke("cache_logo", { url: selectedUrl });
-        if (item.selectedUrl !== selectedUrl) return;
+        const dataUri = await invoke("cache_logo", { url: savedUrl });
+        if (item.selectedUrl !== savedUrl) return;
         item.cachedData = dataUri || null;
         item.loadingPreview = false;
         if (!isClosed && previewEl.isConnected) {
           renderPreview(previewEl, item);
         }
-        syncEpgChannelLogo(item, selectedUrl, item.cachedData);
+        syncEpgChannelLogo(item, savedUrl, item.cachedData);
       } catch (_) {
-        if (item.selectedUrl !== selectedUrl) return;
+        if (item.selectedUrl !== savedUrl) return;
         item.loadingPreview = false;
         if (!isClosed && previewEl.isConnected) {
           renderPreview(previewEl, item);
@@ -1105,10 +1109,7 @@ export async function loadChannelLogosTab() {
 
     // 1. LÉPÉS: Források fájllistájának / fanézetének előzetes gyorstárazása a kereséshez
     try {
-      const uniqueCountries = Array.from(
-        new Set(missingChannels.map((c) => c.countryCode || "HU")),
-      );
-      await invoke("preload_logo_sources", { countryCodes: uniqueCountries });
+      await invoke("preload_logo_sources");
     } catch (preloadErr) {
       console.warn(
         "Figyelmeztetés az adatforrások gyorstárazásakor:",
@@ -1116,7 +1117,24 @@ export async function loadChannelLogosTab() {
       );
     }
 
-    let matchedList = [];
+    const makeChannelKey = (sourceId, channelId) => `${sourceId}::${channelId}`;
+    const channelByKey = new Map();
+    for (const ch of missingChannels) {
+      channelByKey.set(makeChannelKey(ch.sourceId, ch.id), ch);
+    }
+    const matchedByKey = new Map();
+    const excludedUrlsByKey = new Map();
+    const addExcludedUrl = (key, url) => {
+      const clean = (url || "").trim();
+      if (!clean) return;
+      let set = excludedUrlsByKey.get(key);
+      if (!set) {
+        set = new Set();
+        excludedUrlsByKey.set(key, set);
+      }
+      set.add(clean);
+    };
+
     let round2Channels = [];
     let failedCount = 0;
     let wasStopped = false;
@@ -1151,11 +1169,12 @@ export async function loadChannelLogosTab() {
           sourceId: ch.sourceId,
           channelId: ch.id,
           channelName: ch.name,
+          customName: ch.customName || null,
           countryCode: ch.countryCode,
         });
 
         if (match) {
-          matchedList.push(match);
+          matchedByKey.set(makeChannelKey(match.sourceId, match.channelId), match);
 
           currentMissing = Math.max(0, currentMissing - 1);
           if (match.cachedData) {
@@ -1226,11 +1245,12 @@ export async function loadChannelLogosTab() {
             sourceId: ch.sourceId,
             channelId: ch.id,
             channelName: ch.name,
+            customName: ch.customName || null,
             countryCode: ch.countryCode,
           });
 
           if (match) {
-            matchedList.push(match);
+            matchedByKey.set(makeChannelKey(match.sourceId, match.channelId), match);
 
             currentMissing = Math.max(0, currentMissing - 1);
             if (match.cachedData) {
@@ -1269,20 +1289,24 @@ export async function loadChannelLogosTab() {
       failedCount += round2Channels.length;
     }
 
-    // 3. LÉPÉS: Amint végzett a kereséssel, letölti és gyorstárazza az újonnan talált, még nem cache-elt logókat
-    const itemsToDownload = matchedList.filter((m) => !m.cachedData);
-    await updateStats();
-    if (itemsToDownload.length > 0 && isAutoMatchRunning) {
+    // 3. LÉPÉS: Amint végzett a kereséssel, letölti és gyorstárazza az újonnan talált, még nem cache-elt logókat.
+    // Ha egy külső URL letöltése meghiúsul (pl. 404/HTML), törli a hibás URL-t, kizárólistára teszi,
+    // és célzott fallback körben megpróbál működő alternatívát találni a következő forrásokból.
+    const downloadMatchItems = async (items) => {
+      if (!items || items.length === 0 || !isAutoMatchRunning) {
+        return { stopped: false, failedItems: [] };
+      }
+
       statusText.textContent = (
         t("logos_search_phase_done") ||
         "Keresés kész. {count} logó letöltése folyamatban..."
-      ).replace("{count}", itemsToDownload.length);
+      ).replace("{count}", items.length);
       progressFill.style.width = "0%";
 
       // URL alapú deduplikáció: azonos logót egyszer töltünk le, minden érintett csatornán frissítjük
       const dlGroups = [];
       const dlGroupMap = new Map();
-      for (const item of itemsToDownload) {
+      for (const item of items) {
         const cleanUrl = (item.logoUrl || "").trim();
         if (!cleanUrl) continue;
         let grp = dlGroupMap.get(cleanUrl);
@@ -1296,6 +1320,7 @@ export async function loadChannelLogosTab() {
 
       let completedDownloads = 0;
       let lastDlStatsMs = 0;
+      const failedItems = [];
       const dlStopped = await runHostAwareLogoQueue(
         dlGroups,
         () => isAutoMatchRunning,
@@ -1307,16 +1332,27 @@ export async function loadChannelLogosTab() {
             });
             if (dataUri) {
               resolvedChannelLogoCache.set(grp.url, dataUri);
-            }
-            for (const item of grp.items) {
-              item.cachedData = dataUri || null;
+              for (const item of grp.items) {
+                item.cachedData = dataUri;
+              }
+            } else {
+              for (const item of grp.items) {
+                item.cachedData = null;
+                addExcludedUrl(makeChannelKey(item.sourceId, item.channelId), grp.url);
+                failedItems.push(item);
+              }
             }
           } catch (dlErr) {
             console.warn("Hiba a logó letöltésekor:", grp.url, dlErr);
+            for (const item of grp.items) {
+              item.cachedData = null;
+              addExcludedUrl(makeChannelKey(item.sourceId, item.channelId), grp.url);
+              failedItems.push(item);
+            }
           } finally {
             completedDownloads += grp.items.length;
             const dlPercent = Math.round(
-              (completedDownloads / itemsToDownload.length) * 100,
+              (completedDownloads / items.length) * 100,
             );
             progressFill.style.width = dlPercent + "%";
             const lastItem = grp.items[grp.items.length - 1];
@@ -1325,13 +1361,13 @@ export async function loadChannelLogosTab() {
               "Logók letöltése: [{current}/{total}] {channel}..."
             )
               .replace("{current}", completedDownloads)
-              .replace("{total}", itemsToDownload.length)
+              .replace("{total}", items.length)
               .replace("{channel}", lastItem?.channelName || "");
             statusText.textContent = dlMsg;
             const nowMs = Date.now();
             if (
               nowMs - lastDlStatsMs >= 350 ||
-              completedDownloads >= itemsToDownload.length
+              completedDownloads >= items.length
             ) {
               lastDlStatsMs = nowMs;
               updateStats().catch(() => {});
@@ -1340,11 +1376,147 @@ export async function loadChannelLogosTab() {
         },
         4,
       );
-      if (dlStopped) {
+
+      await updateStats();
+      return { stopped: dlStopped, failedItems };
+    };
+
+    const itemsToDownload = Array.from(matchedByKey.values()).filter(
+      (m) => !m.cachedData,
+    );
+    await updateStats();
+    let pendingFailed = [];
+    if (itemsToDownload.length > 0 && isAutoMatchRunning) {
+      const dlRes = await downloadMatchItems(itemsToDownload);
+      if (dlRes.stopped) {
         wasStopped = true;
+      }
+      pendingFailed = dlRes.failedItems;
+    }
+
+    // 3.b LÉPÉS: Célzott fallback kör a letöltési hibára futott URL-ekhez (max. 2 pótpróba)
+    const MAX_FALLBACK_ROUNDS = 2;
+    let fallbackRound = 0;
+    while (
+      pendingFailed.length > 0 &&
+      fallbackRound < MAX_FALLBACK_ROUNDS &&
+      isAutoMatchRunning
+    ) {
+      fallbackRound++;
+      const uniqueFailedMap = new Map();
+      for (const m of pendingFailed) {
+        uniqueFailedMap.set(makeChannelKey(m.sourceId, m.channelId), m);
+      }
+      const uniqueFailed = Array.from(uniqueFailedMap.values());
+      const nextToDownload = [];
+
+      progressFill.style.width = "0%";
+      for (let f = 0; f < uniqueFailed.length; f++) {
+        if (!isAutoMatchRunning) {
+          wasStopped = true;
+          break;
+        }
+        const deadMatch = uniqueFailed[f];
+        const key = makeChannelKey(deadMatch.sourceId, deadMatch.channelId);
+        const ch = channelByKey.get(key);
+
+        // Töröljük a hibás, letölthetetlen URL-t a csatornáról és a találatok közül
+        matchedByKey.delete(key);
+        try {
+          await invoke("set_channel_logo", {
+            sourceId: deadMatch.sourceId,
+            channelId: deadMatch.channelId,
+            logoUrl: "",
+          });
+        } catch (_) {}
+
+        if (!ch) {
+          failedCount++;
+          continue;
+        }
+
+        const fbPct = Math.round((f / uniqueFailed.length) * 100);
+        progressFill.style.width = fbPct + "%";
+        statusText.textContent = (
+          t("logos_fallback_progress") ||
+          "Alternatív forrás keresése hibás URL helyett: [{current}/{total}] {channel}..."
+        )
+          .replace("{current}", f + 1)
+          .replace("{total}", uniqueFailed.length)
+          .replace("{channel}", ch.name);
+
+        const excludedUrls = Array.from(excludedUrlsByKey.get(key) || []);
+        let altMatch = null;
+        try {
+          altMatch = await invoke("find_channel_logo_github", {
+            sourceId: ch.sourceId,
+            channelId: ch.id,
+            channelName: ch.name,
+            customName: ch.customName || null,
+            countryCode: ch.countryCode,
+            excludedUrls,
+          });
+        } catch (err) {
+          console.warn("Fallback GitHub keresési hiba:", ch.name, err);
+        }
+
+        if (!altMatch && includeWiki && isAutoMatchRunning) {
+          try {
+            altMatch = await invoke("find_channel_logo_wikimedia", {
+              sourceId: ch.sourceId,
+              channelId: ch.id,
+              channelName: ch.name,
+              customName: ch.customName || null,
+              countryCode: ch.countryCode,
+              excludedUrls,
+            });
+          } catch (err) {
+            console.warn("Fallback Wikimedia keresési hiba:", ch.name, err);
+          }
+        }
+
+        if (altMatch) {
+          matchedByKey.set(key, altMatch);
+          if (!altMatch.cachedData) {
+            nextToDownload.push(altMatch);
+          }
+        } else {
+          failedCount++;
+        }
+      }
+
+      if (nextToDownload.length > 0 && isAutoMatchRunning) {
+        const dlRes = await downloadMatchItems(nextToDownload);
+        if (dlRes.stopped) {
+          wasStopped = true;
+        }
+        pendingFailed = dlRes.failedItems;
+      } else {
+        pendingFailed = [];
+      }
+    }
+
+    // Ha az utolsó fallback kör után is maradt letölthetetlen URL, ne hagyjunk törött linket a csatornán
+    if (pendingFailed.length > 0) {
+      const cleanedKeys = new Set();
+      for (const deadMatch of pendingFailed) {
+        const key = makeChannelKey(deadMatch.sourceId, deadMatch.channelId);
+        if (cleanedKeys.has(key)) continue;
+        cleanedKeys.add(key);
+        matchedByKey.delete(key);
+        failedCount++;
+        try {
+          await invoke("set_channel_logo", {
+            sourceId: deadMatch.sourceId,
+            channelId: deadMatch.channelId,
+            logoUrl: "",
+          });
+        } catch (_) {}
       }
       await updateStats();
     }
+
+    const matchedList = Array.from(matchedByKey.values());
 
     // 4. LÉPÉS: Csak a teljes folyamat befejezése után listázza ki a megtalált logókat
     resultsContainer.classList.remove("u-hidden");
@@ -2604,14 +2776,16 @@ export async function renderChannelOrderList() {
         channelId: actualChannelId,
         name: newName,
       });
-      await invoke("set_channel_logo", {
-        sourceId: actualSourceId,
-        channelId: actualChannelId,
-        logoUrl: newLogo,
-      });
+      const savedLogo =
+        (await invoke("set_channel_logo", {
+          sourceId: actualSourceId,
+          channelId: actualChannelId,
+          logoUrl: newLogo,
+        })) ?? newLogo;
 
+      logoInput.value = savedLogo;
       ch.customName = newName || null;
-      ch.customIcon = newLogo || null;
+      ch.customIcon = savedLogo || null;
       ch.cachedIcon = null;
       ch.iconFailed = false;
       ch._normName = SearchUtils

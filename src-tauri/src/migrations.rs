@@ -24,6 +24,7 @@ pub const MIGRATIONS: &[MigFn] = &[
     migrate_v15,
     migrate_v16,
     migrate_v17,
+    migrate_v18,
 ];
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
@@ -867,6 +868,168 @@ fn migrate_v17(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn is_images_db_attached(conn: &Connection) -> bool {
+    let Ok(mut stmt) = conn.prepare("PRAGMA database_list") else {
+        return false;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return false;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        if row.get::<_, String>(1).ok().as_deref() == Some("images_db") {
+            return true;
+        }
+    }
+    false
+}
+
+/// v18 normalizes previously saved GitHub `blob`/`raw` logo URLs (e.g.
+/// `https://github.com/tv-logo/tv-logos/blob/main/...?raw=true`) to canonical
+/// `https://raw.githubusercontent.com/...` URLs across `channels`,
+/// `channel_user_settings`, and (when attached) `images_db.image_urls` /
+/// `images_db.failed_logo_cache`, merging duplicate cache rows cleanly.
+fn migrate_v18(conn: &Connection) -> rusqlite::Result<()> {
+    // 1. channels.icon
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, source_id, icon FROM channels
+             WHERE icon LIKE '%github.com/%'
+                OR icon LIKE '%raw.github.com/%'
+                OR icon LIKE '%raw.githubusercontent.com/%'",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        let mut upd = conn.prepare("UPDATE channels SET icon = ?1 WHERE id = ?2 AND source_id = ?3")?;
+        for (id, source_id, icon) in rows {
+            let normalized = crate::normalize_logo_url(&icon);
+            if normalized != icon {
+                upd.execute(params![normalized, id, source_id])?;
+            }
+        }
+    }
+
+    // 2. channel_user_settings.custom_icon
+    {
+        let mut stmt = conn.prepare(
+            "SELECT source_id, channel_id, custom_icon FROM channel_user_settings
+             WHERE custom_icon LIKE '%github.com/%'
+                OR custom_icon LIKE '%raw.github.com/%'
+                OR custom_icon LIKE '%raw.githubusercontent.com/%'",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        let mut upd = conn.prepare(
+            "UPDATE channel_user_settings SET custom_icon = ?1 WHERE source_id = ?2 AND channel_id = ?3",
+        )?;
+        for (source_id, channel_id, custom_icon) in rows {
+            let normalized = crate::normalize_logo_url(&custom_icon);
+            if normalized != custom_icon {
+                upd.execute(params![normalized, source_id, channel_id])?;
+            }
+        }
+    }
+
+    // 3. images_db.image_urls and images_db.failed_logo_cache (when attached)
+    if is_images_db_attached(conn) {
+        let has_image_urls: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM images_db.sqlite_master WHERE type='table' AND name='image_urls'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+
+        if has_image_urls {
+            let mut stmt = conn.prepare(
+                "SELECT url FROM images_db.image_urls
+                 WHERE url LIKE '%github.com/%'
+                    OR url LIKE '%raw.github.com/%'
+                    OR url LIKE '%raw.githubusercontent.com/%'",
+            )?;
+            let urls: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .flatten()
+                .collect();
+            drop(stmt);
+
+            let mut exists_stmt =
+                conn.prepare("SELECT 1 FROM images_db.image_urls WHERE url = ?1")?;
+            let mut del_stmt = conn.prepare("DELETE FROM images_db.image_urls WHERE url = ?1")?;
+            let mut upd_stmt =
+                conn.prepare("UPDATE images_db.image_urls SET url = ?1 WHERE url = ?2")?;
+
+            let mut changed_any = false;
+            for old_url in urls {
+                let normalized = crate::normalize_logo_url(&old_url);
+                if normalized == old_url || normalized.is_empty() {
+                    continue;
+                }
+                let target_exists = exists_stmt.exists(params![normalized]).unwrap_or(false);
+                if target_exists {
+                    del_stmt.execute(params![old_url])?;
+                } else {
+                    upd_stmt.execute(params![normalized, old_url])?;
+                }
+                changed_any = true;
+            }
+            drop(exists_stmt);
+            drop(del_stmt);
+            drop(upd_stmt);
+
+            if changed_any {
+                let _ = conn.execute(
+                    "DELETE FROM images_db.images
+                     WHERE id NOT IN (SELECT DISTINCT image_id FROM images_db.image_urls)",
+                    [],
+                );
+            }
+        }
+
+        let has_failed_cache: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM images_db.sqlite_master WHERE type='table' AND name='failed_logo_cache'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+
+        if has_failed_cache {
+            let mut stmt = conn.prepare(
+                "SELECT url FROM images_db.failed_logo_cache
+                 WHERE url LIKE '%github.com/%'
+                    OR url LIKE '%raw.github.com/%'
+                    OR url LIKE '%raw.githubusercontent.com/%'",
+            )?;
+            let urls: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .flatten()
+                .collect();
+            drop(stmt);
+
+            let mut del_stmt =
+                conn.prepare("DELETE FROM images_db.failed_logo_cache WHERE url = ?1")?;
+            for old_url in urls {
+                let normalized = crate::normalize_logo_url(&old_url);
+                if normalized != old_url {
+                    del_stmt.execute(params![old_url])?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1576,5 +1739,104 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tmdb_cache WHERE media_type = 'none'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(kept_nones, 2, "plain auto negative and manual punctuated negative must remain");
+    }
+
+    #[test]
+    fn test_v18_normalizes_github_blob_and_raw_logo_urls() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute("ATTACH DATABASE ':memory:' AS images_db", []).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE images_db.images (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sha256 TEXT NOT NULL UNIQUE,
+                mime_type TEXT NOT NULL,
+                byte_size INTEGER NOT NULL,
+                data BLOB NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE images_db.image_urls (
+                url TEXT PRIMARY KEY,
+                image_id INTEGER NOT NULL,
+                image_type TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE images_db.failed_logo_cache (
+                url TEXT PRIMARY KEY,
+                status_code INTEGER,
+                error TEXT NOT NULL,
+                failed_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+
+        // Migrate up to v17
+        for m in &MIGRATIONS[..17] {
+            m(&conn).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 17;").unwrap();
+
+        let blob_url = "https://github.com/tv-logo/tv-logos/blob/main/countries/hungary/mozi-plus-hu.png?raw=true";
+        let raw_url = "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/hungary/mozi-plus-hu.png";
+        let only_blob_url = "https://github.com/tv-logo/tv-logos/blob/main/countries/hungary/cool-tv-hu.png?raw=true";
+        let only_raw_url = "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/hungary/cool-tv-hu.png";
+
+        conn.execute(
+            "INSERT INTO channels (id, source_id, name, icon) VALUES ('c1', 's1', 'Mozi+', ?1)",
+            params![blob_url],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_user_settings (source_id, channel_id, custom_icon) VALUES ('s1', 'c1', ?1)",
+            params![blob_url],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO images_db.images (id, sha256, mime_type, byte_size, data, created_at)
+             VALUES (1, 'aaa', 'image/png', 4, X'89504E47', '2026-01-01'),
+                    (2, 'bbb', 'image/png', 4, X'89504E47', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        // Both blob and raw URLs exist for image 1 (duplicate like screenshot); only blob exists for image 2
+        conn.execute(
+            "INSERT INTO images_db.image_urls (url, image_id, image_type, created_at)
+             VALUES (?1, 1, 'logo', '2026-01-01'),
+                    (?2, 1, 'logo', '2026-01-01'),
+                    (?3, 2, 'logo', '2026-01-01')",
+            params![blob_url, raw_url, only_blob_url],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO images_db.failed_logo_cache (url, status_code, error, failed_at, expires_at)
+             VALUES (?1, 404, 'HTTP 404', 100, 9999999999)",
+            params![only_blob_url],
+        )
+        .unwrap();
+
+        run_migrations(&conn, None).unwrap();
+
+        let ch_icon: String = conn
+            .query_row("SELECT icon FROM channels WHERE id = 'c1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ch_icon, raw_url);
+
+        let cus_icon: String = conn
+            .query_row("SELECT custom_icon FROM channel_user_settings WHERE channel_id = 'c1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cus_icon, raw_url);
+
+        let urls: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT url FROM images_db.image_urls ORDER BY url ASC")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().flatten().collect()
+        };
+        assert_eq!(urls, vec![only_raw_url.to_string(), raw_url.to_string()]);
+
+        let failed_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM images_db.failed_logo_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(failed_cnt, 0, "stale github blob failure entries should be pruned");
     }
 }

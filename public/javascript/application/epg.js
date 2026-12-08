@@ -832,18 +832,19 @@ function buildChannelHeaderElement(channel, isHorizontal) {
           channelId: targetChId,
           name: result.name,
         });
-        await invoke("set_channel_logo", {
-          sourceId: targetSrc,
-          channelId: targetChId,
-          logoUrl: result.logo,
-        });
+        const savedLogo =
+          (await invoke("set_channel_logo", {
+            sourceId: targetSrc,
+            channelId: targetChId,
+            logoUrl: result.logo,
+          })) ?? result.logo;
         channel.customName = result.name || null;
         channel.name = result.name || channel.originalName || channel.name;
-        channel.customIcon = result.logo || null;
+        channel.customIcon = savedLogo || null;
         channel.cachedIcon = null;
         channel.iconFailed = false;
-        if (result.logo) {
-          invoke("cache_logo", { url: result.logo })
+        if (savedLogo) {
+          invoke("cache_logo", { url: savedLogo })
             .then((dataUri) => {
               channel.cachedIcon = dataUri;
               channel.iconFailed = false;

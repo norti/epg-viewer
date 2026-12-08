@@ -2393,20 +2393,107 @@ async fn toggle_channel_hidden(state: tauri::State<'_, AppState>, source_id: Str
     Ok(new_hidden)
 }
 
+/// Converts GitHub web `blob`/`raw` URLs (e.g.
+/// `https://github.com/tv-logo/tv-logos/blob/main/countries/hungary/mozi-plus-hu.png?raw=true`)
+/// and legacy `raw.github.com` / `refs/heads/` variants into canonical
+/// `https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` URLs.
+pub(crate) fn normalize_logo_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return trimmed.to_string();
+    }
+    let Some(host) = parsed.host_str() else {
+        return trimmed.to_string();
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let path = parsed.path().trim_start_matches('/');
+    fn strip_refs_heads(rest: &str) -> &str {
+        rest.strip_prefix("refs/heads/").unwrap_or(rest)
+    }
+
+    if matches!(host_lower.as_str(), "github.com" | "www.github.com") {
+        let parts: Vec<&str> = path.splitn(4, '/').collect();
+        if parts.len() == 4
+            && !parts[0].is_empty()
+            && !parts[1].is_empty()
+            && matches!(parts[2], "blob" | "raw")
+            && !parts[3].is_empty()
+        {
+            let rest = strip_refs_heads(parts[3]);
+            return format!(
+                "https://raw.githubusercontent.com/{}/{}/{}",
+                parts[0], parts[1], rest
+            );
+        }
+    } else if host_lower == "raw.github.com" {
+        let parts: Vec<&str> = path.splitn(3, '/').collect();
+        if parts.len() == 3
+            && !parts[0].is_empty()
+            && !parts[1].is_empty()
+            && !parts[2].is_empty()
+        {
+            let rest = strip_refs_heads(parts[2]);
+            return format!(
+                "https://raw.githubusercontent.com/{}/{}/{}",
+                parts[0], parts[1], rest
+            );
+        }
+    } else if host_lower == "raw.githubusercontent.com" {
+        let parts: Vec<&str> = path.splitn(3, '/').collect();
+        if parts.len() == 3
+            && !parts[0].is_empty()
+            && !parts[1].is_empty()
+            && !parts[2].is_empty()
+        {
+            let has_refs_heads = parts[2].starts_with("refs/heads/");
+            let has_raw_query = parsed.query().is_some_and(|q| {
+                let ql = q.to_ascii_lowercase();
+                ql == "raw=true" || ql == "raw=1"
+            });
+            if scheme == "http" || has_refs_heads || has_raw_query || parsed.fragment().is_some() {
+                let rest = strip_refs_heads(parts[2]);
+                return format!(
+                    "https://raw.githubusercontent.com/{}/{}/{}",
+                    parts[0], parts[1], rest
+                );
+            }
+        }
+    }
+
+    trimmed.to_string()
+}
+
 #[tauri::command]
-async fn set_channel_logo(state: tauri::State<'_, AppState>, source_id: String, channel_id: String, logo_url: String) -> Result<(), String> {
+async fn set_channel_logo(
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+    channel_id: String,
+    logo_url: String,
+) -> Result<String, String> {
     let conn = state.db.lock().await;
-    let clean_url = logo_url.trim();
-    let custom_icon = if clean_url.is_empty() { None } else { Some(clean_url.to_string()) };
+    let clean_url = normalize_logo_url(&logo_url);
+    let custom_icon = if clean_url.is_empty() {
+        None
+    } else {
+        Some(clean_url.clone())
+    };
     conn.execute(
         "INSERT INTO channel_user_settings (source_id, channel_id, custom_icon) VALUES (?1, ?2, ?3)
          ON CONFLICT(source_id, channel_id) DO UPDATE SET custom_icon = excluded.custom_icon",
         params![source_id, channel_id, custom_icon],
-    ).map_err(|e| e.to_string())?;
+    )
+    .map_err(|e| e.to_string())?;
     if !clean_url.is_empty() && is_images_db_attached(&conn) {
-        clear_negative_logo_cache_entry(&conn, clean_url);
+        clear_negative_logo_cache_entry(&conn, &clean_url);
     }
-    Ok(())
+    Ok(clean_url)
 }
 
 #[tauri::command]
@@ -2572,12 +2659,12 @@ pub(crate) fn read_image_bytes_by_sha256(conn: &Connection, sha256: &str) -> Opt
 
 #[tauri::command]
 async fn get_cached_logo(state: tauri::State<'_, AppState>, url: String) -> Result<Option<String>, String> {
-    let clean_url = url.trim();
+    let clean_url = normalize_logo_url(&url);
     if clean_url.is_empty() {
         return Ok(None);
     }
     let conn = state.db.lock().await;
-    Ok(read_cached_image_url(&conn, clean_url))
+    Ok(read_cached_image_url(&conn, &clean_url))
 }
 
 const MAX_CACHED_IMAGE_BYTES: usize = 15 * 1024 * 1024;
@@ -2872,7 +2959,7 @@ async fn cache_logo_with_type_inner(
     image_type_override: Option<&str>,
     force_retry: bool,
 ) -> Result<String, String> {
-    let clean_url = url.trim().to_string();
+    let clean_url = normalize_logo_url(&url);
     if clean_url.is_empty() {
         return Err("Üres URL".to_string());
     }
@@ -3926,6 +4013,7 @@ struct MissingChannelInfo {
     id: String,
     source_id: String,
     name: String,
+    custom_name: Option<String>,
     country_code: String,
 }
 
@@ -4018,9 +4106,20 @@ impl TvLogoIndex {
         }
     }
 
+    fn entry_url(&self, idx: usize) -> String {
+        format!(
+            "https://raw.githubusercontent.com/tv-logo/tv-logos/main/{}",
+            self.entries[idx].path
+        )
+    }
+
+    fn is_excluded(&self, idx: usize, excluded: &std::collections::HashSet<String>) -> bool {
+        !excluded.is_empty() && excluded.contains(&self.entry_url(idx))
+    }
+
     fn make_result(&self, idx: usize, source_name: &str) -> LogoSearchResult {
         let e = &self.entries[idx];
-        let url = format!("https://raw.githubusercontent.com/tv-logo/tv-logos/main/{}", e.path);
+        let url = self.entry_url(idx);
         LogoSearchResult {
             url: url.clone(),
             thumb_url: url,
@@ -4030,103 +4129,203 @@ impl TvLogoIndex {
         }
     }
 
+    fn match_exact_in_country(
+        &self,
+        country_dir: &str,
+        country_code: &str,
+        slug: &str,
+        source_name: &str,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<LogoSearchResult> {
+        let slug_lower = slug.to_ascii_lowercase();
+        let dir_lower = country_dir.to_ascii_lowercase();
+        let target_exact = format!("{}-{}.png", slug_lower, country_code.to_ascii_lowercase());
+        let target_simple = format!("{}.png", slug_lower);
+
+        if !country_code.is_empty() {
+            if let Some(&idx) = self.by_country_exact.get(&(dir_lower.clone(), target_exact.clone())) {
+                if !self.is_excluded(idx, excluded) {
+                    return Some(self.make_result(idx, source_name));
+                }
+            }
+            if !excluded.is_empty() {
+                if let Some(indices) = self.by_country.get(&dir_lower) {
+                    for &idx in indices {
+                        if self.entries[idx].fname_lower == target_exact && !self.is_excluded(idx, excluded) {
+                            return Some(self.make_result(idx, source_name));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(&idx) = self.by_country_exact.get(&(dir_lower.clone(), target_simple.clone())) {
+            if !self.is_excluded(idx, excluded) {
+                return Some(self.make_result(idx, source_name));
+            }
+        }
+        if !excluded.is_empty() {
+            if let Some(indices) = self.by_country.get(&dir_lower) {
+                for &idx in indices {
+                    if self.entries[idx].fname_lower == target_simple && !self.is_excluded(idx, excluded) {
+                        return Some(self.make_result(idx, source_name));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn match_exact_int(
+        &self,
+        slug: &str,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<LogoSearchResult> {
+        self.match_exact_in_country("international", "int", slug, "tv-logo (int)", excluded)
+    }
+
+    fn match_fuzzy_in_country(
+        &self,
+        country_dir: &str,
+        slug: &str,
+        source_name: &str,
+        threshold: f64,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<LogoSearchResult> {
+        let slug_lower = slug.to_ascii_lowercase();
+        let dir_lower = country_dir.to_ascii_lowercase();
+        let indices = self.by_country.get(&dir_lower)?;
+        let mut best: Option<(f64, usize)> = None;
+        for &idx in indices {
+            if self.is_excluded(idx, excluded) {
+                continue;
+            }
+            let score = strsim::jaro_winkler(&slug_lower, &self.entries[idx].base_name_lower);
+            if score >= threshold && best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, idx));
+            }
+        }
+        best.map(|(_, idx)| self.make_result(idx, source_name))
+    }
+
+    fn match_global_exact(
+        &self,
+        slug: &str,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<LogoSearchResult> {
+        let slug_lower = slug.to_ascii_lowercase();
+        if let Some(&idx) = self.by_global_base.get(&slug_lower) {
+            if !self.is_excluded(idx, excluded) {
+                let src = if self.entries[idx].is_int {
+                    "tv-logo (int)"
+                } else {
+                    "tv-logo (global)"
+                };
+                return Some(self.make_result(idx, src));
+            }
+        }
+        if !excluded.is_empty() {
+            for (idx, e) in self.entries.iter().enumerate() {
+                if e.base_name_lower == slug_lower && !self.is_excluded(idx, excluded) {
+                    let src = if e.is_int {
+                        "tv-logo (int)"
+                    } else {
+                        "tv-logo (global)"
+                    };
+                    return Some(self.make_result(idx, src));
+                }
+            }
+        }
+        None
+    }
+
+    fn match_global_fuzzy(
+        &self,
+        slug: &str,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<LogoSearchResult> {
+        let slug_lower = slug.to_ascii_lowercase();
+        let mut best_global: Option<(f64, usize)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if self.is_excluded(idx, excluded) {
+                continue;
+            }
+            let score = strsim::jaro_winkler(&slug_lower, &e.base_name_lower);
+            if score >= 0.88 && best_global.is_none_or(|(best, _)| score > best) {
+                best_global = Some((score, idx));
+            }
+        }
+        best_global.map(|(_, idx)| {
+            let src = if self.entries[idx].is_int {
+                "tv-logo (int)"
+            } else {
+                "tv-logo (global)"
+            };
+            self.make_result(idx, src)
+        })
+    }
+
+    #[cfg(test)]
     fn match_logo(
         &self,
         country_dir: Option<&str>,
         country_code: &str,
         slug: &str,
     ) -> Option<LogoSearchResult> {
-        let slug_lower = slug.to_ascii_lowercase();
-        let target_exact = format!("{}-{}.png", slug_lower, country_code.to_ascii_lowercase());
-        let target_simple = format!("{}.png", slug_lower);
-
-        // 1. Target country folder (O(1))
+        let empty = std::collections::HashSet::new();
         if let Some(dir) = country_dir {
-            let dir_lower = dir.to_ascii_lowercase();
-            if !country_code.is_empty() {
-                if let Some(&idx) = self.by_country_exact.get(&(dir_lower.clone(), target_exact)) {
-                    return Some(self.make_result(idx, "tv-logo"));
-                }
-            }
-            if let Some(&idx) = self.by_country_exact.get(&(dir_lower, target_simple.clone())) {
-                return Some(self.make_result(idx, "tv-logo"));
-            }
-        }
-
-        // 2. International folder (O(1))
-        let target_int = format!("{}-int.png", slug_lower);
-        if let Some(&idx) = self
-            .by_country_exact
-            .get(&("international".to_string(), target_int))
-        {
-            return Some(self.make_result(idx, "tv-logo (int)"));
-        }
-        if let Some(&idx) = self
-            .by_country_exact
-            .get(&("international".to_string(), target_simple))
-        {
-            return Some(self.make_result(idx, "tv-logo (int)"));
-        }
-
-        // 3. Any country folder exact base match (O(1))
-        if let Some(&idx) = self.by_global_base.get(&slug_lower) {
-            return Some(self.make_result(idx, "tv-logo (global)"));
-        }
-
-        // 4. Fuzzy match in target country folder only (scans only that country's entries)
-        if let Some(dir) = country_dir {
-            let dir_lower = dir.to_ascii_lowercase();
-            if let Some(indices) = self.by_country.get(&dir_lower) {
-                let mut best_target: Option<(f64, usize)> = None;
-                for &idx in indices {
-                    let score = strsim::jaro_winkler(&slug_lower, &self.entries[idx].base_name_lower);
-                    if score >= 0.85 && best_target.is_none_or(|(best, _)| score > best) {
-                        best_target = Some((score, idx));
-                    }
-                }
-                if let Some((_, idx)) = best_target {
-                    return Some(self.make_result(idx, "tv-logo"));
-                }
-            }
-        }
-
-        // 5. Fuzzy match globally (Jaro-Winkler >= 0.88)
-        let mut best_global: Option<(f64, usize)> = None;
-        for (idx, e) in self.entries.iter().enumerate() {
-            let score = strsim::jaro_winkler(&slug_lower, &e.base_name_lower);
-            if score >= 0.88 && best_global.is_none_or(|(best, _)| score > best) {
-                best_global = Some((score, idx));
-            }
-        }
-        if let Some((_, idx)) = best_global {
-            let src = if self.entries[idx].is_int {
+            let lbl = if dir.eq_ignore_ascii_case("international") {
                 "tv-logo (int)"
             } else {
-                "tv-logo (global)"
+                "tv-logo"
             };
-            return Some(self.make_result(idx, src));
+            if let Some(res) = self.match_exact_in_country(dir, country_code, slug, lbl, &empty) {
+                return Some(res);
+            }
         }
-
-        None
+        if let Some(res) = self.match_exact_int(slug, &empty) {
+            return Some(res);
+        }
+        if let Some(res) = self.match_global_exact(slug, &empty) {
+            return Some(res);
+        }
+        if let Some(dir) = country_dir {
+            let lbl = if dir.eq_ignore_ascii_case("international") {
+                "tv-logo (int)"
+            } else {
+                "tv-logo"
+            };
+            if let Some(res) = self.match_fuzzy_in_country(dir, slug, lbl, 0.85, &empty) {
+                return Some(res);
+            }
+        }
+        self.match_global_fuzzy(slug, &empty)
     }
 
-    fn search_logos(
+    /// Searches `tv-logo` and partitions results into strict priority buckets:
+    /// `(local, international, secondary_locales, global)`.
+    fn search_logos_tiered(
         &self,
         country_dir: Option<&str>,
         country_code: &str,
+        secondary_locales: &[(&str, &str)],
         slug: &str,
         clean_name: &str,
-    ) -> Vec<LogoSearchResult> {
-        let mut results = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-
-        if let Some(exact) = self.match_logo(country_dir, country_code, slug) {
-            seen.insert(exact.url.clone());
-            results.push(exact);
-        }
+        seen_urls: &mut std::collections::HashSet<String>,
+    ) -> (
+        Vec<LogoSearchResult>,
+        Vec<LogoSearchResult>,
+        Vec<LogoSearchResult>,
+        Vec<LogoSearchResult>,
+    ) {
+        let mut local = Vec::new();
+        let mut int_res = Vec::new();
+        let mut secondary = Vec::new();
+        let mut global = Vec::new();
 
         let slug_lower = slug.to_ascii_lowercase();
         let clean_lower = clean_name.to_lowercase();
+        let empty_excl = std::collections::HashSet::new();
 
         let matches_entry = |e: &TvLogoEntry| -> bool {
             (slug_lower.len() >= 3 && e.fname_lower.contains(&slug_lower))
@@ -4134,14 +4333,24 @@ impl TvLogoIndex {
                 || strsim::jaro_winkler(&slug_lower, &e.base_name_lower) >= 0.82
         };
 
-        // 1. Target country
-        if let Some(dir) = country_dir {
-            if let Some(indices) = self.by_country.get(&dir.to_ascii_lowercase()) {
-                for &idx in indices {
-                    if matches_entry(&self.entries[idx]) {
-                        let r = self.make_result(idx, "tv-logo");
-                        if seen.insert(r.url.clone()) {
-                            results.push(r);
+        let target_dir_lower = country_dir.map(|d| d.to_ascii_lowercase());
+        let target_is_int = target_dir_lower.as_deref() == Some("international");
+
+        // 1. Target country (unless target IS international, which goes into bucket 2)
+        if let Some(ref dir) = target_dir_lower {
+            if !target_is_int {
+                if let Some(exact) = self.match_exact_in_country(dir, country_code, slug, "tv-logo", &empty_excl) {
+                    if seen_urls.insert(exact.url.clone()) {
+                        local.push(exact);
+                    }
+                }
+                if let Some(indices) = self.by_country.get(dir) {
+                    for &idx in indices {
+                        if matches_entry(&self.entries[idx]) {
+                            let r = self.make_result(idx, "tv-logo");
+                            if seen_urls.insert(r.url.clone()) {
+                                local.push(r);
+                            }
                         }
                     }
                 }
@@ -4149,31 +4358,65 @@ impl TvLogoIndex {
         }
 
         // 2. International
+        if let Some(exact) = self.match_exact_int(slug, &empty_excl) {
+            if seen_urls.insert(exact.url.clone()) {
+                int_res.push(exact);
+            }
+        }
         if let Some(indices) = self.by_country.get("international") {
             for &idx in indices {
                 if matches_entry(&self.entries[idx]) {
                     let r = self.make_result(idx, "tv-logo (int)");
-                    if seen.insert(r.url.clone()) {
-                        results.push(r);
+                    if seen_urls.insert(r.url.clone()) {
+                        int_res.push(r);
                     }
                 }
             }
         }
 
-        // 3. Global substring match
+        // 3. Secondary locales (e.g. UK/US for EN)
+        let mut secondary_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for &(sec_dir, sec_cc) in secondary_locales {
+            let sec_dir_lower = sec_dir.to_ascii_lowercase();
+            secondary_dirs.insert(sec_dir_lower.clone());
+            if let Some(exact) = self.match_exact_in_country(&sec_dir_lower, sec_cc, slug, "tv-logo", &empty_excl) {
+                if seen_urls.insert(exact.url.clone()) {
+                    secondary.push(exact);
+                }
+            }
+            if let Some(indices) = self.by_country.get(&sec_dir_lower) {
+                for &idx in indices {
+                    if matches_entry(&self.entries[idx]) {
+                        let r = self.make_result(idx, "tv-logo");
+                        if seen_urls.insert(r.url.clone()) {
+                            secondary.push(r);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Global (other countries)
+        if let Some(exact) = self.match_global_exact(slug, &empty_excl) {
+            if seen_urls.insert(exact.url.clone()) {
+                global.push(exact);
+            }
+        }
         if slug_lower.len() >= 3 || !clean_lower.is_empty() {
-            let target_dir_lower = country_dir.map(|d| d.to_ascii_lowercase());
             for (idx, e) in self.entries.iter().enumerate() {
-                if e.is_int || target_dir_lower.as_deref() == Some(e.country_dir.as_str()) {
+                if e.is_int
+                    || target_dir_lower.as_deref() == Some(e.country_dir.as_str())
+                    || secondary_dirs.contains(&e.country_dir)
+                {
                     continue;
                 }
                 if (slug_lower.len() >= 3 && e.fname_lower.contains(&slug_lower))
                     || (!clean_lower.is_empty() && e.fname_lower.contains(&clean_lower))
                 {
                     let r = self.make_result(idx, "tv-logo (global)");
-                    if seen.insert(r.url.clone()) {
-                        results.push(r);
-                        if results.len() >= 40 {
+                    if seen_urls.insert(r.url.clone()) {
+                        global.push(r);
+                        if global.len() >= 40 {
                             break;
                         }
                     }
@@ -4181,7 +4424,7 @@ impl TvLogoIndex {
             }
         }
 
-        results
+        (local, int_res, secondary, global)
     }
 }
 
@@ -4191,6 +4434,9 @@ struct IptvOrgEntry {
     fmt: &'static str,
     base: String,
     base_alnum: String,
+    global_base: String,
+    global_alnum: String,
+    country: Option<String>,
 }
 
 struct IptvOrgLogoIndex {
@@ -4212,20 +4458,29 @@ impl IptvOrgLogoIndex {
         let mut by_country: HashMap<String, Vec<usize>> = HashMap::new();
 
         for item in items {
+            let norm_url = normalize_logo_url(&item.url);
+            if norm_url.is_empty() {
+                continue;
+            }
             let ch_lower = item.channel.to_lowercase();
             let (base_str, country_opt) = match ch_lower.rsplit_once('.') {
                 Some((b, c)) => (b, Some(c)),
                 None => (ch_lower.as_str(), None),
             };
-            let global_base = ch_lower.split('.').next().unwrap_or(&ch_lower);
+            let global_base_str = ch_lower.split('.').next().unwrap_or(&ch_lower);
             let base = base_str.to_string();
             let base_alnum: String = base.chars().filter(|c| c.is_alphanumeric()).collect();
+            let global_base = global_base_str.to_string();
             let global_alnum: String = global_base.chars().filter(|c| c.is_alphanumeric()).collect();
-            let fmt = if item.url.ends_with(".svg") { "SVG" } else { "PNG" };
+            let fmt = if norm_url.to_ascii_lowercase().ends_with(".svg") {
+                "SVG"
+            } else {
+                "PNG"
+            };
 
             let idx = entries.len();
-            if let Some(cc) = country_opt {
-                let cc_s = cc.to_string();
+            let country = country_opt.map(|c| c.to_string());
+            if let Some(ref cc_s) = country {
                 by_country_exact
                     .entry((cc_s.clone(), base.clone()))
                     .or_insert(idx);
@@ -4234,19 +4489,22 @@ impl IptvOrgLogoIndex {
                         .entry((cc_s.clone(), base_alnum.clone()))
                         .or_insert(idx);
                 }
-                by_country.entry(cc_s).or_default().push(idx);
+                by_country.entry(cc_s.clone()).or_default().push(idx);
             }
-            by_global_exact.entry(global_base.to_string()).or_insert(idx);
+            by_global_exact.entry(global_base.clone()).or_insert(idx);
             if !global_alnum.is_empty() {
-                by_global_alnum.entry(global_alnum).or_insert(idx);
+                by_global_alnum.entry(global_alnum.clone()).or_insert(idx);
             }
 
             entries.push(IptvOrgEntry {
                 channel: item.channel,
-                url: item.url,
+                url: norm_url,
                 fmt,
                 base,
                 base_alnum,
+                global_base,
+                global_alnum,
+                country,
             });
         }
 
@@ -4271,96 +4529,238 @@ impl IptvOrgLogoIndex {
         }
     }
 
-    fn match_country(&self, slug: &str, country_code: &str) -> Option<LogoSearchResult> {
+    fn is_excluded(&self, idx: usize, excluded: &std::collections::HashSet<String>) -> bool {
+        !excluded.is_empty() && excluded.contains(&self.entries[idx].url)
+    }
+
+    fn match_country_exact(
+        &self,
+        slug: &str,
+        country_code: &str,
+        source_name: &str,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<LogoSearchResult> {
         let cc = country_code.to_lowercase();
         let slug_lower = slug.to_lowercase();
         let slug_alnum: String = slug_lower.chars().filter(|c| c.is_alphanumeric()).collect();
 
-        // 1. Exact O(1)
-        if let Some(&idx) = self.by_country_exact.get(&(cc.clone(), slug_lower)) {
-            return Some(self.make_result(idx, "iptv-org"));
+        if let Some(&idx) = self.by_country_exact.get(&(cc.clone(), slug_lower.clone())) {
+            if !self.is_excluded(idx, excluded) {
+                return Some(self.make_result(idx, source_name));
+            }
         }
         if !slug_alnum.is_empty() {
             if let Some(&idx) = self.by_country_alnum.get(&(cc.clone(), slug_alnum.clone())) {
-                return Some(self.make_result(idx, "iptv-org"));
-            }
-
-            // 2. Fuzzy within country only
-            if let Some(indices) = self.by_country.get(&cc) {
-                let mut best: Option<(f64, usize)> = None;
-                for &idx in indices {
-                    let score = strsim::jaro_winkler(&slug_alnum, &self.entries[idx].base_alnum);
-                    if score >= 0.88 && best.is_none_or(|(b, _)| score > b) {
-                        best = Some((score, idx));
-                    }
+                if !self.is_excluded(idx, excluded) {
+                    return Some(self.make_result(idx, source_name));
                 }
-                if let Some((_, idx)) = best {
-                    return Some(self.make_result(idx, "iptv-org (fuzzy)"));
+            }
+        }
+        if !excluded.is_empty() {
+            if let Some(indices) = self.by_country.get(&cc) {
+                for &idx in indices {
+                    if self.is_excluded(idx, excluded) {
+                        continue;
+                    }
+                    let e = &self.entries[idx];
+                    if e.base == slug_lower || (!slug_alnum.is_empty() && e.base_alnum == slug_alnum) {
+                        return Some(self.make_result(idx, source_name));
+                    }
                 }
             }
         }
         None
     }
 
-    fn match_any(&self, slug: &str) -> Option<LogoSearchResult> {
+    fn match_country_fuzzy(
+        &self,
+        slug: &str,
+        country_code: &str,
+        source_name: &str,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<LogoSearchResult> {
+        let cc = country_code.to_lowercase();
+        let slug_alnum: String = slug
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        if slug_alnum.is_empty() {
+            return None;
+        }
+        let indices = self.by_country.get(&cc)?;
+        let mut best: Option<(f64, usize)> = None;
+        for &idx in indices {
+            if self.is_excluded(idx, excluded) {
+                continue;
+            }
+            let score = strsim::jaro_winkler(&slug_alnum, &self.entries[idx].base_alnum);
+            if score >= 0.88 && best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, idx));
+            }
+        }
+        best.map(|(_, idx)| self.make_result(idx, source_name))
+    }
+
+    fn match_global_exact(
+        &self,
+        slug: &str,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<LogoSearchResult> {
         let slug_lower = slug.to_lowercase();
         let slug_alnum: String = slug_lower.chars().filter(|c| c.is_alphanumeric()).collect();
         if slug_alnum.is_empty() {
             return None;
         }
-
         if let Some(&idx) = self.by_global_exact.get(&slug_lower) {
-            return Some(self.make_result(idx, "iptv-org"));
+            if !self.is_excluded(idx, excluded) {
+                return Some(self.make_result(idx, "iptv-org (global)"));
+            }
         }
         if let Some(&idx) = self.by_global_alnum.get(&slug_alnum) {
-            return Some(self.make_result(idx, "iptv-org"));
+            if !self.is_excluded(idx, excluded) {
+                return Some(self.make_result(idx, "iptv-org (global)"));
+            }
         }
+        if !excluded.is_empty() {
+            for (idx, e) in self.entries.iter().enumerate() {
+                if self.is_excluded(idx, excluded) {
+                    continue;
+                }
+                if e.global_base == slug_lower || e.global_alnum == slug_alnum {
+                    return Some(self.make_result(idx, "iptv-org (global)"));
+                }
+            }
+        }
+        None
+    }
 
+    fn match_global_fuzzy(
+        &self,
+        slug: &str,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<LogoSearchResult> {
+        let slug_alnum: String = slug
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        if slug_alnum.is_empty() {
+            return None;
+        }
         let mut best: Option<(f64, usize)> = None;
         for (idx, e) in self.entries.iter().enumerate() {
+            if self.is_excluded(idx, excluded) {
+                continue;
+            }
             let score = strsim::jaro_winkler(&slug_alnum, &e.base_alnum);
             if score >= 0.90 && best.is_none_or(|(b, _)| score > b) {
                 best = Some((score, idx));
             }
         }
-        best.map(|(_, idx)| self.make_result(idx, "iptv-org (global fuzzy)"))
+        best.map(|(_, idx)| self.make_result(idx, "iptv-org (global)"))
     }
 
-    fn search(
+    #[cfg(test)]
+    fn match_country(&self, slug: &str, country_code: &str) -> Option<LogoSearchResult> {
+        let empty = std::collections::HashSet::new();
+        self.match_country_exact(slug, country_code, "iptv-org", &empty)
+            .or_else(|| self.match_country_fuzzy(slug, country_code, "iptv-org (fuzzy)", &empty))
+    }
+
+    #[cfg(test)]
+    fn match_any(&self, slug: &str) -> Option<LogoSearchResult> {
+        let empty = std::collections::HashSet::new();
+        self.match_global_exact(slug, &empty)
+            .or_else(|| self.match_global_fuzzy(slug, &empty))
+    }
+
+    /// Searches `iptv-org` and partitions results into strict priority buckets:
+    /// `(local, international, secondary_locales, global)`.
+    fn search_tiered(
         &self,
         slug: &str,
         clean_lower: &str,
         country_code: &str,
+        secondary_locales: &[(&str, &str)],
         seen_urls: &mut std::collections::HashSet<String>,
-    ) -> Vec<LogoSearchResult> {
-        let mut out = Vec::new();
-        let cc = country_code.to_lowercase();
+    ) -> (
+        Vec<LogoSearchResult>,
+        Vec<LogoSearchResult>,
+        Vec<LogoSearchResult>,
+        Vec<LogoSearchResult>,
+    ) {
+        let mut local = Vec::new();
+        let mut int_res = Vec::new();
+        let mut secondary = Vec::new();
+        let mut global = Vec::new();
 
-        if !cc.is_empty() {
+        let cc = country_code.to_lowercase();
+        let slug_lower = slug.to_lowercase();
+        let slug_alnum: String = slug_lower.chars().filter(|c| c.is_alphanumeric()).collect();
+        let clean_alnum: String = clean_lower.chars().filter(|c| c.is_alphanumeric()).collect();
+
+        let matches_entry = |e: &IptvOrgEntry| -> bool {
+            (slug_lower.len() >= 3 && e.base.contains(&slug_lower))
+                || (!clean_lower.is_empty() && e.base.contains(clean_lower))
+                || (slug_alnum.len() >= 3 && e.base_alnum.contains(&slug_alnum))
+                || (!clean_alnum.is_empty() && e.base_alnum.contains(&clean_alnum))
+                || (!slug_alnum.is_empty() && e.base_alnum == slug_alnum)
+        };
+
+        // 1. Target country (unless cc == "int", which goes into bucket 2)
+        if !cc.is_empty() && cc != "int" {
             if let Some(indices) = self.by_country.get(&cc) {
                 for &idx in indices {
                     let e = &self.entries[idx];
-                    if ((slug.len() >= 3 && e.base.contains(slug)) || e.base.contains(clean_lower))
-                        && seen_urls.insert(e.url.clone())
-                    {
-                        out.push(self.make_result(idx, "iptv-org"));
+                    if matches_entry(e) && seen_urls.insert(e.url.clone()) {
+                        local.push(self.make_result(idx, "iptv-org"));
                     }
                 }
             }
         }
 
+        // 2. International (.int)
+        if let Some(indices) = self.by_country.get("int") {
+            for &idx in indices {
+                let e = &self.entries[idx];
+                if matches_entry(e) && seen_urls.insert(e.url.clone()) {
+                    int_res.push(self.make_result(idx, "iptv-org (int)"));
+                }
+            }
+        }
+
+        // 3. Secondary locales (e.g. UK/US for EN)
+        let mut secondary_ccs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for &(_, sec_cc) in secondary_locales {
+            let sec_cc_lower = sec_cc.to_ascii_lowercase();
+            secondary_ccs.insert(sec_cc_lower.clone());
+            if let Some(indices) = self.by_country.get(&sec_cc_lower) {
+                for &idx in indices {
+                    let e = &self.entries[idx];
+                    if matches_entry(e) && seen_urls.insert(e.url.clone()) {
+                        secondary.push(self.make_result(idx, "iptv-org"));
+                    }
+                }
+            }
+        }
+
+        // 4. Global (all remaining countries)
         for (idx, e) in self.entries.iter().enumerate() {
-            if ((slug.len() >= 3 && e.base.contains(slug)) || e.base.contains(clean_lower))
-                && seen_urls.insert(e.url.clone())
-            {
-                out.push(self.make_result(idx, "iptv-org"));
-                if out.len() >= 60 {
+            if let Some(ref e_cc) = e.country {
+                if e_cc == "int" || (!cc.is_empty() && e_cc == &cc) || secondary_ccs.contains(e_cc) {
+                    continue;
+                }
+            }
+            if matches_entry(e) && seen_urls.insert(e.url.clone()) {
+                global.push(self.make_result(idx, "iptv-org (global)"));
+                if global.len() >= 60 {
                     break;
                 }
             }
         }
 
-        out
+        (local, int_res, secondary, global)
     }
 }
 
@@ -4489,7 +4889,7 @@ fn map_country_code(country_code: &str) -> (Option<&'static str>, String) {
         "HU" => (Some("hungary"), "hu".to_string()),
         "IN" => (Some("india"), "in".to_string()),
         "ID" => (Some("indonesia"), "id".to_string()),
-        "INT" => (Some("international"), "int".to_string()),
+        "INT" | "EN" => (Some("international"), "int".to_string()),
         "IE" => (Some("ireland"), "ie".to_string()),
         "IL" => (Some("israel"), "il".to_string()),
         "IT" => (Some("italy"), "it".to_string()),
@@ -4521,9 +4921,90 @@ fn map_country_code(country_code: &str) -> (Option<&'static str>, String) {
         "TR" => (Some("turkey"), "tr".to_string()),
         "UA" => (Some("ukraine"), "ua".to_string()),
         "AE" => (Some("united-arab-emirates"), "ae".to_string()),
-        "GB" | "UK" | "EN" => (Some("united-kingdom"), "uk".to_string()),
+        "GB" | "UK" => (Some("united-kingdom"), "uk".to_string()),
         "US" => (Some("united-states"), "us".to_string()),
         other => (None, other.to_lowercase()),
+    }
+}
+
+/// Secondary English-speaking country fallbacks for the generic `EN` ("English International")
+/// source code, tried after `international`/`int` and before global fallbacks.
+fn secondary_country_fallbacks(country_code: &str) -> &'static [(&'static str, &'static str)] {
+    if country_code.trim().eq_ignore_ascii_case("EN") {
+        &[("united-kingdom", "uk"), ("united-states", "us")]
+    } else {
+        &[]
+    }
+}
+
+/// Returns a clean, human-readable English country keyword for Wikimedia Commons search queries
+/// (spaces instead of hyphens, actual Nordic country names instead of `"nordic"`, and `None`
+/// for `EN`/`INT` so `"international"` is not unnecessarily appended to the query).
+fn wikimedia_country_keyword(country_code: &str) -> Option<&'static str> {
+    match country_code.trim().to_uppercase().as_str() {
+        "EN" | "INT" => None,
+        "SE" => Some("sweden"),
+        "NO" => Some("norway"),
+        "DK" => Some("denmark"),
+        "FI" => Some("finland"),
+        "IS" => Some("iceland"),
+        "GB" | "UK" => Some("united kingdom"),
+        "US" => Some("united states"),
+        "CZ" => Some("czech republic"),
+        "CR" => Some("costa rica"),
+        "HK" => Some("hong kong"),
+        "NZ" => Some("new zealand"),
+        "ZA" => Some("south africa"),
+        "AE" => Some("united arab emirates"),
+        _ => map_country_code(country_code).0,
+    }
+}
+
+fn has_word_boundary_match(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs_start = start + pos;
+        let abs_end = abs_start + needle.len();
+        let before_ok = haystack[..abs_start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack[abs_end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        if let Some(ch) = haystack[abs_start..].chars().next() {
+            start = abs_start + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Validates whether a Wikimedia Commons file title matches the channel name.
+/// For short channel names (<= 3 chars, e.g. `M1`, `TV2`, `RTL`), enforces word/token
+/// boundaries to avoid false positives inside unrelated words (e.g. `TM10`, `Startlist`).
+fn wikimedia_title_matches(title: &str, clean: &str, slug: &str) -> bool {
+    let title_lower = title.to_lowercase();
+    let clean_lower = clean.to_lowercase();
+    let slug_lower = slug.to_ascii_lowercase();
+    let title_slug = slugify_channel_name(title);
+
+    let is_short = slug_lower.len() <= 3 || clean_lower.chars().count() <= 3;
+    if is_short {
+        has_word_boundary_match(&title_slug, &slug_lower)
+            || has_word_boundary_match(&title_lower, &clean_lower)
+    } else {
+        (!slug_lower.is_empty()
+            && (title_lower.contains(&slug_lower) || title_slug.contains(&slug_lower)))
+            || (!clean_lower.is_empty() && title_lower.contains(&clean_lower))
     }
 }
 
@@ -4841,7 +5322,7 @@ async fn get_missing_logo_channels_inner(state: &AppState, source_id: Option<Str
 
     let missing = if let Some(ref sid) = filter_source {
         let mut stmt = conn.prepare(
-            "SELECT c.id, c.source_id, c.name, COALESCE(s.country_code, 'HU') as country_code
+            "SELECT c.id, c.source_id, c.name, NULLIF(TRIM(cus.custom_name), '') as custom_name, COALESCE(s.country_code, 'HU') as country_code
              FROM channels c
              JOIN sources s ON s.id = c.source_id
              LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
@@ -4855,14 +5336,15 @@ async fn get_missing_logo_channels_inner(state: &AppState, source_id: Option<Str
                 id: row.get(0)?,
                 source_id: row.get(1)?,
                 name: row.get(2)?,
-                country_code: row.get(3)?,
+                custom_name: row.get(3)?,
+                country_code: row.get(4)?,
             })
         }).map_err(|e| e.to_string())?;
 
         iter.filter_map(|r| r.ok()).collect()
     } else {
         let mut stmt = conn.prepare(
-            "SELECT c.id, c.source_id, c.name, COALESCE(s.country_code, 'HU') as country_code
+            "SELECT c.id, c.source_id, c.name, NULLIF(TRIM(cus.custom_name), '') as custom_name, COALESCE(s.country_code, 'HU') as country_code
              FROM channels c
              JOIN sources s ON s.id = c.source_id
              LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
@@ -4875,7 +5357,8 @@ async fn get_missing_logo_channels_inner(state: &AppState, source_id: Option<Str
                 id: row.get(0)?,
                 source_id: row.get(1)?,
                 name: row.get(2)?,
-                country_code: row.get(3)?,
+                custom_name: row.get(3)?,
+                country_code: row.get(4)?,
             })
         }).map_err(|e| e.to_string())?;
 
@@ -4916,7 +5399,7 @@ async fn ensure_iptv_logos_loaded(state: &AppState) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn preload_logo_sources(state: tauri::State<'_, AppState>, _country_codes: Vec<String>) -> Result<(), String> {
+async fn preload_logo_sources(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let _ = tokio::join!(
         ensure_tv_logo_tree_loaded(state.inner()),
         ensure_iptv_logos_loaded(state.inner()),
@@ -4924,54 +5407,198 @@ async fn preload_logo_sources(state: tauri::State<'_, AppState>, _country_codes:
     Ok(())
 }
 
-async fn find_channel_logo_github_inner(state: &AppState, 
-    source_id: String,
-    channel_id: String,
-    channel_name: String,
-    country_code: String,
-) -> Result<Option<MatchedChannelItem>, String> {
-    let clean = clean_channel_name(&channel_name);
-    let slug = slugify_channel_name(&clean);
-    let (country_dir, c_code) = map_country_code(&country_code);
+/// Builds deduplicated `(clean_name, slug)` search candidates: original XMLTV channel name first,
+/// followed by user-customized `custom_name` as a fallback when it cleans to a distinct query.
+fn build_channel_name_candidates(
+    channel_name: &str,
+    custom_name: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let primary_clean = clean_channel_name(channel_name);
+    let primary_slug = slugify_channel_name(&primary_clean);
+    if !primary_clean.is_empty() {
+        out.push((primary_clean.clone(), primary_slug.clone()));
+    }
+    if let Some(cn) = custom_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let fb_clean = clean_channel_name(cn);
+        let fb_slug = slugify_channel_name(&fb_clean);
+        let is_distinct = !fb_clean.is_empty()
+            && (fb_slug != primary_slug || fb_clean.to_lowercase() != primary_clean.to_lowercase());
+        if is_distinct {
+            out.push((fb_clean, fb_slug));
+        }
+    }
+    out
+}
 
-    let mut candidate: Option<(String, String)> = None;
+/// Exact-first cross-source matching over `tv-logo` and `iptv-org`:
+/// 1. Exact local & international (plus EN secondary UK/US): `tv-logo` → `iptv-org`
+/// 2. Fuzzy local & international (plus EN secondary UK/US): `tv-logo` (>= 0.85) → `iptv-org` (>= 0.88)
+/// 3. Global exact: `tv-logo` → `iptv-org`
+/// 4. Global fuzzy: `tv-logo` (>= 0.88) → `iptv-org` (>= 0.90)
+fn match_github_indexes_for_slug(
+    tv_idx: Option<&TvLogoIndex>,
+    iptv_idx: Option<&IptvOrgLogoIndex>,
+    slug: &str,
+    country_code: &str,
+    excluded: &std::collections::HashSet<String>,
+) -> Option<LogoSearchResult> {
+    if slug.is_empty() {
+        return None;
+    }
+    let (country_dir, c_code) = map_country_code(country_code);
+    let secondary = secondary_country_fallbacks(country_code);
+    let target_is_int = country_dir == Some("international");
+    let tv_local_label = if target_is_int {
+        "tv-logo (int)"
+    } else {
+        "tv-logo"
+    };
+    let iptv_local_label = if c_code == "int" {
+        "iptv-org (int)"
+    } else {
+        "iptv-org"
+    };
 
-    // 1. Forrás A: tv-logo indexed lookup
-    let _ = ensure_tv_logo_tree_loaded(state).await;
-    {
-        let r = TV_LOGO_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, ref idx)) = *r {
-            if let Some(res) = idx.match_logo(country_dir, &c_code, &slug) {
-                candidate = Some((res.url, res.source_name));
+    // Tier 1: Exact local + international (+ EN UK/US secondary) across both sources
+    if let Some(tv) = tv_idx {
+        if let Some(dir) = country_dir {
+            if let Some(res) = tv.match_exact_in_country(dir, &c_code, slug, tv_local_label, excluded) {
+                return Some(res);
+            }
+        }
+        if !target_is_int {
+            if let Some(res) = tv.match_exact_int(slug, excluded) {
+                return Some(res);
+            }
+        }
+        for &(sec_dir, sec_cc) in secondary {
+            if let Some(res) = tv.match_exact_in_country(sec_dir, sec_cc, slug, "tv-logo", excluded) {
+                return Some(res);
+            }
+        }
+    }
+    if let Some(iptv) = iptv_idx {
+        if !c_code.is_empty() {
+            if let Some(res) = iptv.match_country_exact(slug, &c_code, iptv_local_label, excluded) {
+                return Some(res);
+            }
+        }
+        if c_code != "int" {
+            if let Some(res) = iptv.match_country_exact(slug, "int", "iptv-org (int)", excluded) {
+                return Some(res);
+            }
+        }
+        for &(_, sec_cc) in secondary {
+            if let Some(res) = iptv.match_country_exact(slug, sec_cc, "iptv-org", excluded) {
+                return Some(res);
             }
         }
     }
 
-    // 2. Forrás B: iptv-org indexed lookup
-    if candidate.is_none() {
-        let _ = ensure_iptv_logos_loaded(state).await;
-        let r = IPTV_LOGOS_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, ref idx)) = *r {
-            if !c_code.is_empty() {
-                if let Some(res) = idx.match_country(&slug, &c_code) {
-                    candidate = Some((res.url, "iptv-org".to_string()));
-                }
+    // Tier 2: Fuzzy local + international (+ EN UK/US secondary) across both sources
+    if let Some(tv) = tv_idx {
+        if let Some(dir) = country_dir {
+            if let Some(res) = tv.match_fuzzy_in_country(dir, slug, tv_local_label, 0.85, excluded) {
+                return Some(res);
             }
-            if candidate.is_none() && c_code != "int" {
-                if let Some(res) = idx.match_country(&slug, "int") {
-                    candidate = Some((res.url, "iptv-org (int)".to_string()));
-                }
+        }
+        if !target_is_int {
+            if let Some(res) = tv.match_fuzzy_in_country("international", slug, "tv-logo (int)", 0.85, excluded) {
+                return Some(res);
             }
-            if candidate.is_none() {
-                if let Some(res) = idx.match_any(&slug) {
-                    candidate = Some((res.url, "iptv-org (global)".to_string()));
-                }
+        }
+        for &(sec_dir, _) in secondary {
+            if let Some(res) = tv.match_fuzzy_in_country(sec_dir, slug, "tv-logo", 0.85, excluded) {
+                return Some(res);
+            }
+        }
+    }
+    if let Some(iptv) = iptv_idx {
+        if !c_code.is_empty() {
+            if let Some(res) = iptv.match_country_fuzzy(slug, &c_code, iptv_local_label, excluded) {
+                return Some(res);
+            }
+        }
+        if c_code != "int" {
+            if let Some(res) = iptv.match_country_fuzzy(slug, "int", "iptv-org (int)", excluded) {
+                return Some(res);
+            }
+        }
+        for &(_, sec_cc) in secondary {
+            if let Some(res) = iptv.match_country_fuzzy(slug, sec_cc, "iptv-org", excluded) {
+                return Some(res);
+            }
+        }
+    }
+
+    // Tier 3: Global exact across both sources
+    if let Some(tv) = tv_idx {
+        if let Some(res) = tv.match_global_exact(slug, excluded) {
+            return Some(res);
+        }
+    }
+    if let Some(iptv) = iptv_idx {
+        if let Some(res) = iptv.match_global_exact(slug, excluded) {
+            return Some(res);
+        }
+    }
+
+    // Tier 4: Global fuzzy across both sources
+    if let Some(tv) = tv_idx {
+        if let Some(res) = tv.match_global_fuzzy(slug, excluded) {
+            return Some(res);
+        }
+    }
+    if let Some(iptv) = iptv_idx {
+        if let Some(res) = iptv.match_global_fuzzy(slug, excluded) {
+            return Some(res);
+        }
+    }
+
+    None
+}
+
+async fn find_channel_logo_github_inner(
+    state: &AppState,
+    source_id: String,
+    channel_id: String,
+    channel_name: String,
+    custom_name: Option<String>,
+    country_code: String,
+    excluded_urls: Vec<String>,
+) -> Result<Option<MatchedChannelItem>, String> {
+    let excluded: std::collections::HashSet<String> = excluded_urls
+        .into_iter()
+        .map(|u| normalize_logo_url(&u))
+        .filter(|u| !u.is_empty())
+        .collect();
+    let name_candidates = build_channel_name_candidates(&channel_name, custom_name.as_deref());
+
+    let _ = tokio::join!(
+        ensure_tv_logo_tree_loaded(state),
+        ensure_iptv_logos_loaded(state),
+    );
+
+    let mut candidate: Option<(String, String)> = None;
+    {
+        let tv_guard = TV_LOGO_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        let iptv_guard = IPTV_LOGOS_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        let tv_idx = tv_guard.as_ref().map(|(_, idx)| idx);
+        let iptv_idx = iptv_guard.as_ref().map(|(_, idx)| idx);
+
+        for (_, slug) in &name_candidates {
+            if let Some(res) =
+                match_github_indexes_for_slug(tv_idx, iptv_idx, slug, &country_code, &excluded)
+            {
+                candidate = Some((res.url, res.source_name));
+                break;
             }
         }
     }
 
     if let Some((raw_url, src_name)) = candidate {
-        let logo_url = raw_url.trim().to_string();
+        let logo_url = normalize_logo_url(&raw_url);
         let conn = state.db.lock().await;
         let _ = conn.execute(
             "INSERT INTO channel_user_settings (source_id, channel_id, custom_icon) VALUES (?1, ?2, ?3)
@@ -5001,44 +5628,63 @@ async fn find_channel_logo_github_inner(state: &AppState,
     Ok(None)
 }
 
-async fn find_channel_logo_wikimedia_inner(state: &AppState, 
+async fn find_channel_logo_wikimedia_inner(
+    state: &AppState,
     source_id: String,
     channel_id: String,
     channel_name: String,
+    custom_name: Option<String>,
     country_code: String,
+    excluded_urls: Vec<String>,
 ) -> Result<Option<MatchedChannelItem>, String> {
-    let clean = clean_channel_name(&channel_name);
-    let slug = slugify_channel_name(&clean);
-    let (country_dir, _) = map_country_code(&country_code);
+    let excluded: std::collections::HashSet<String> = excluded_urls
+        .into_iter()
+        .map(|u| normalize_logo_url(&u))
+        .filter(|u| !u.is_empty())
+        .collect();
+    let name_candidates = build_channel_name_candidates(&channel_name, custom_name.as_deref());
+    let wiki_country = wikimedia_country_keyword(&country_code);
 
     let mut candidate: Option<(String, String)> = None;
 
-    // 3. Forrás C: Wikimedia Commons (Country)
-    if let Some(dir) = country_dir {
-        let wiki_results = search_wikimedia_commons(state, &clean, dir).await;
-        for w in &wiki_results {
-            let title_lower = w.title.to_lowercase();
-            if title_lower.contains(&slug) || title_lower.contains(&clean.to_lowercase()) {
-                candidate = Some((w.url.clone(), "Wikimedia Commons".to_string()));
-                break;
+    for (clean, slug) in &name_candidates {
+        // 3a. Wikimedia Commons (Country)
+        if let Some(country_kw) = wiki_country {
+            let wiki_results = search_wikimedia_commons(state, clean, country_kw).await;
+            for w in &wiki_results {
+                let norm_url = normalize_logo_url(&w.url);
+                if excluded.contains(&norm_url) {
+                    continue;
+                }
+                if wikimedia_title_matches(&w.title, clean, slug) {
+                    candidate = Some((norm_url, "Wikimedia Commons".to_string()));
+                    break;
+                }
             }
         }
-    }
 
-    // 3b. Forrás C: Wikimedia Commons (Fallback: Without Country / Global)
-    if candidate.is_none() {
-        let wiki_global = search_wikimedia_commons(state, &clean, "").await;
-        for w in &wiki_global {
-            let title_lower = w.title.to_lowercase();
-            if title_lower.contains(&slug) || title_lower.contains(&clean.to_lowercase()) {
-                candidate = Some((w.url.clone(), "Wikimedia Commons (global)".to_string()));
-                break;
+        // 3b. Wikimedia Commons (Fallback: Without Country / Global)
+        if candidate.is_none() {
+            let wiki_global = search_wikimedia_commons(state, clean, "").await;
+            for w in &wiki_global {
+                let norm_url = normalize_logo_url(&w.url);
+                if excluded.contains(&norm_url) {
+                    continue;
+                }
+                if wikimedia_title_matches(&w.title, clean, slug) {
+                    candidate = Some((norm_url, "Wikimedia Commons (global)".to_string()));
+                    break;
+                }
             }
+        }
+
+        if candidate.is_some() {
+            break;
         }
     }
 
     if let Some((raw_url, src_name)) = candidate {
-        let logo_url = raw_url.trim().to_string();
+        let logo_url = normalize_logo_url(&raw_url);
         let conn = state.db.lock().await;
         let _ = conn.execute(
             "INSERT INTO channel_user_settings (source_id, channel_id, custom_icon) VALUES (?1, ?2, ?3)
@@ -5090,13 +5736,47 @@ async fn get_missing_logo_channels(state: tauri::State<'_, AppState>, source_id:
 }
 
 #[tauri::command]
-async fn find_channel_logo_github(state: tauri::State<'_, AppState>, source_id: String, channel_id: String, channel_name: String, country_code: String) -> Result<Option<MatchedChannelItem>, String> {
-    find_channel_logo_github_inner(state.inner(), source_id, channel_id, channel_name, country_code).await
+async fn find_channel_logo_github(
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+    channel_id: String,
+    channel_name: String,
+    custom_name: Option<String>,
+    country_code: String,
+    excluded_urls: Option<Vec<String>>,
+) -> Result<Option<MatchedChannelItem>, String> {
+    find_channel_logo_github_inner(
+        state.inner(),
+        source_id,
+        channel_id,
+        channel_name,
+        custom_name,
+        country_code,
+        excluded_urls.unwrap_or_default(),
+    )
+    .await
 }
 
 #[tauri::command]
-async fn find_channel_logo_wikimedia(state: tauri::State<'_, AppState>, source_id: String, channel_id: String, channel_name: String, country_code: String) -> Result<Option<MatchedChannelItem>, String> {
-    find_channel_logo_wikimedia_inner(state.inner(), source_id, channel_id, channel_name, country_code).await
+async fn find_channel_logo_wikimedia(
+    state: tauri::State<'_, AppState>,
+    source_id: String,
+    channel_id: String,
+    channel_name: String,
+    custom_name: Option<String>,
+    country_code: String,
+    excluded_urls: Option<Vec<String>>,
+) -> Result<Option<MatchedChannelItem>, String> {
+    find_channel_logo_wikimedia_inner(
+        state.inner(),
+        source_id,
+        channel_id,
+        channel_name,
+        custom_name,
+        country_code,
+        excluded_urls.unwrap_or_default(),
+    )
+    .await
 }
 
 pub(crate) fn get_channel_logo_stats_inner(
@@ -5575,22 +6255,143 @@ async fn clear_specific_channel_logo_urls(
     clear_specific_channel_logo_urls_in_conn(&conn, &urls, source_id.as_deref())
 }
 
+fn sort_bucket_by_jaro_winkler(bucket: &mut Vec<LogoSearchResult>, slug: &str) {
+    if bucket.len() <= 1 {
+        return;
+    }
+    let slug_lower = slug.to_ascii_lowercase();
+    let slug_alnum: String = slug_lower.chars().filter(|c| c.is_alphanumeric()).collect();
+    let mut scored: Vec<(f64, usize, LogoSearchResult)> = bucket
+        .drain(..)
+        .enumerate()
+        .map(|(orig_idx, item)| {
+            let item_slug = slugify_channel_name(&clean_channel_name(&item.title));
+            let item_alnum: String = item_slug.chars().filter(|c| c.is_alphanumeric()).collect();
+            let score =
+                if item_slug == slug_lower || (!slug_alnum.is_empty() && item_alnum == slug_alnum) {
+                    1.0
+                } else {
+                    strsim::jaro_winkler(&slug_lower, &item_slug)
+                        .max(strsim::jaro_winkler(&slug_alnum, &item_alnum))
+                };
+            (score, orig_idx, item)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    bucket.extend(scored.into_iter().map(|(_, _, item)| item));
+}
+
+/// Assembles manual logo search results in strict priority bucket order:
+/// 1. `tv-logo` local → `tv-logo` int → `tv-logo` secondary (EN: UK/US)
+/// 2. `iptv-org` local → `iptv-org` int → `iptv-org` secondary (EN: UK/US)
+/// 3. `tv-logo` global
+/// 4. `iptv-org` global
+/// 5. `Wikimedia Commons` country (MediaWiki relevance order preserved)
+/// 6. `Wikimedia Commons` global (MediaWiki relevance order preserved)
+///
+/// Within each `tv-logo` and `iptv-org` bucket, items are ranked by Jaro-Winkler descending.
+fn assemble_manual_logo_search_results(
+    tv_idx: Option<&TvLogoIndex>,
+    iptv_idx: Option<&IptvOrgLogoIndex>,
+    wiki_country: Vec<LogoSearchResult>,
+    wiki_global: Vec<LogoSearchResult>,
+    clean: &str,
+    slug: &str,
+    country_code: &str,
+) -> Vec<LogoSearchResult> {
+    let (country_dir, c_code) = map_country_code(country_code);
+    let secondary = secondary_country_fallbacks(country_code);
+    let clean_lower = clean.to_lowercase();
+    let mut tv_seen = std::collections::HashSet::new();
+    let (mut tv_local, mut tv_int, mut tv_secondary, mut tv_global) = match tv_idx {
+        Some(idx) => idx.search_logos_tiered(
+            country_dir,
+            &c_code,
+            secondary,
+            slug,
+            clean,
+            &mut tv_seen,
+        ),
+        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+    };
+
+    let mut iptv_seen = std::collections::HashSet::new();
+    let (mut iptv_local, mut iptv_int, mut iptv_secondary, mut iptv_global) = match iptv_idx {
+        Some(idx) => idx.search_tiered(slug, &clean_lower, &c_code, secondary, &mut iptv_seen),
+        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+    };
+
+    sort_bucket_by_jaro_winkler(&mut tv_local, slug);
+    sort_bucket_by_jaro_winkler(&mut tv_int, slug);
+    sort_bucket_by_jaro_winkler(&mut tv_secondary, slug);
+    sort_bucket_by_jaro_winkler(&mut iptv_local, slug);
+    sort_bucket_by_jaro_winkler(&mut iptv_int, slug);
+    sort_bucket_by_jaro_winkler(&mut iptv_secondary, slug);
+    sort_bucket_by_jaro_winkler(&mut tv_global, slug);
+    sort_bucket_by_jaro_winkler(&mut iptv_global, slug);
+
+    // Deduplicate across all buckets strictly in final priority order so a shared URL
+    // always lands in its highest-priority bucket (e.g. iptv-org local beats tv-logo global).
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut all_results = Vec::new();
+    let push_bucket = |bucket: Vec<LogoSearchResult>,
+                       seen: &mut std::collections::HashSet<String>,
+                       out: &mut Vec<LogoSearchResult>| {
+        for item in bucket {
+            if seen.insert(item.url.clone()) {
+                out.push(item);
+            }
+        }
+    };
+
+    push_bucket(tv_local, &mut seen_urls, &mut all_results);
+    push_bucket(tv_int, &mut seen_urls, &mut all_results);
+    push_bucket(tv_secondary, &mut seen_urls, &mut all_results);
+    push_bucket(iptv_local, &mut seen_urls, &mut all_results);
+    push_bucket(iptv_int, &mut seen_urls, &mut all_results);
+    push_bucket(iptv_secondary, &mut seen_urls, &mut all_results);
+    push_bucket(tv_global, &mut seen_urls, &mut all_results);
+    push_bucket(iptv_global, &mut seen_urls, &mut all_results);
+
+    for mut m in wiki_country {
+        m.url = normalize_logo_url(&m.url);
+        m.source_name = "Wikimedia Commons".to_string();
+        if seen_urls.insert(m.url.clone()) {
+            all_results.push(m);
+        }
+    }
+    for mut m in wiki_global {
+        m.url = normalize_logo_url(&m.url);
+        m.source_name = "Wikimedia Commons (global)".to_string();
+        if seen_urls.insert(m.url.clone()) {
+            all_results.push(m);
+        }
+    }
+
+    all_results
+}
+
 #[tauri::command]
-async fn search_channel_logos(state: tauri::State<'_, AppState>, query: String, country_code: String) -> Result<Vec<LogoSearchResult>, String> {
+async fn search_channel_logos(
+    state: tauri::State<'_, AppState>,
+    query: String,
+    country_code: String,
+) -> Result<Vec<LogoSearchResult>, String> {
     let clean = clean_channel_name(&query);
     let slug = slugify_channel_name(&clean);
-    let (country_dir, c_code) = map_country_code(&country_code);
-
-    let mut all_results = Vec::new();
-    let mut seen_urls = std::collections::HashSet::new();
+    let wiki_country_kw = wikimedia_country_keyword(&country_code);
 
     // Load both indexes and run Wikimedia searches concurrently
     let (_, _, wiki_country, wiki_global) = tokio::join!(
         ensure_tv_logo_tree_loaded(state.inner()),
         ensure_iptv_logos_loaded(state.inner()),
         async {
-            if let Some(dir) = country_dir {
-                search_wikimedia_commons(state.inner(), &clean, dir).await
+            if let Some(kw) = wiki_country_kw {
+                search_wikimedia_commons(state.inner(), &clean, kw).await
             } else {
                 Vec::new()
             }
@@ -5598,46 +6399,20 @@ async fn search_channel_logos(state: tauri::State<'_, AppState>, query: String, 
         search_wikimedia_commons(state.inner(), &clean, ""),
     );
 
-    // 1. Forrás A: tv-logo (indexed)
-    {
-        let r = TV_LOGO_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, ref idx)) = *r {
-            for m in idx.search_logos(country_dir, &c_code, &slug, &clean) {
-                if seen_urls.insert(m.url.clone()) {
-                    all_results.push(m);
-                }
-            }
-        }
-    }
+    let tv_guard = TV_LOGO_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let iptv_guard = IPTV_LOGOS_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let tv_idx = tv_guard.as_ref().map(|(_, idx)| idx);
+    let iptv_idx = iptv_guard.as_ref().map(|(_, idx)| idx);
 
-    // 2. Forrás B: iptv-org (indexed)
-    let clean_lower = clean.to_lowercase();
-    {
-        let r = IPTV_LOGOS_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, ref idx)) = *r {
-            all_results.extend(idx.search(&slug, &clean_lower, &c_code, &mut seen_urls));
-        }
-    }
-
-    // 3. Forrás C: Wikimedia Commons (country + global)
-    for m in wiki_country.into_iter().chain(wiki_global) {
-        if seen_urls.insert(m.url.clone()) {
-            all_results.push(m);
-        }
-    }
-
-    // Fuzzy rendezés előre kiszámolt kulcsokkal (O(N) regex/Jaro-Winkler az O(N log N) helyett)
-    let mut scored: Vec<(f64, LogoSearchResult)> = all_results
-        .into_iter()
-        .map(|item| {
-            let item_slug = slugify_channel_name(&clean_channel_name(&item.title));
-            let score = strsim::jaro_winkler(&slug, &item_slug);
-            (score, item)
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    Ok(scored.into_iter().map(|(_, item)| item).collect())
+    Ok(assemble_manual_logo_search_results(
+        tv_idx,
+        iptv_idx,
+        wiki_country,
+        wiki_global,
+        &clean,
+        &slug,
+        &country_code,
+    ))
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -5950,9 +6725,8 @@ pub(crate) fn import_channel_data_into_conn_with_options(
         let trimmed_icon = row
             .custom_icon
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(normalize_logo_url)
+            .filter(|s| !s.is_empty());
         if options.logo_urls {
             if let Some(ref url) = trimmed_icon {
                 imported_icon_urls.push(url.clone());
@@ -6180,9 +6954,8 @@ pub(crate) fn import_settings_into_conn_with_options(
             let trimmed_icon = cus
                 .custom_icon
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .map(normalize_logo_url)
+                .filter(|s| !s.is_empty());
             if options.logo_urls {
                 if let Some(ref url) = trimmed_icon {
                     imported_icon_urls.push(url.clone());
@@ -8792,7 +9565,7 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
                     parsed_channels.push((
                         curr_ch_id.clone(),
                         curr_ch_name.clone(),
-                        curr_ch_icon.clone(),
+                        normalize_logo_url(&curr_ch_icon),
                     ));
                 } else if name == "programme" {
                     in_programme = false;
@@ -9830,6 +10603,258 @@ mod tests {
         let res = match_iptv_org_logos(&logos, "discoverysciencee", "HU");
         assert!(res.is_some());
         assert_eq!(res.unwrap().url, "https://example.com/disc-sci.png");
+    }
+
+    #[test]
+    fn test_normalize_logo_url_github_variants() {
+        let expected =
+            "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/hungary/mozi-plus-hu.png";
+        assert_eq!(
+            normalize_logo_url("https://github.com/tv-logo/tv-logos/blob/main/countries/hungary/mozi-plus-hu.png?raw=true"),
+            expected
+        );
+        assert_eq!(
+            normalize_logo_url("https://github.com/tv-logo/tv-logos/blob/main/countries/hungary/mozi-plus-hu.png"),
+            expected
+        );
+        assert_eq!(
+            normalize_logo_url("http://www.github.com/tv-logo/tv-logos/raw/refs/heads/main/countries/hungary/mozi-plus-hu.png?raw=1#top"),
+            expected
+        );
+        assert_eq!(
+            normalize_logo_url("https://raw.github.com/tv-logo/tv-logos/main/countries/hungary/mozi-plus-hu.png?raw=true"),
+            expected
+        );
+        assert_eq!(
+            normalize_logo_url("https://raw.githubusercontent.com/tv-logo/tv-logos/refs/heads/main/countries/hungary/mozi-plus-hu.png?raw=true"),
+            expected
+        );
+        assert_eq!(normalize_logo_url(expected), expected);
+        // Non-file GitHub repo links and unrelated URLs must stay untouched
+        assert_eq!(
+            normalize_logo_url("https://github.com/norti/epg-viewer"),
+            "https://github.com/norti/epg-viewer"
+        );
+        assert_eq!(
+            normalize_logo_url("https://upload.wikimedia.org/wikipedia/commons/a/ab/RTL_logo.svg"),
+            "https://upload.wikimedia.org/wikipedia/commons/a/ab/RTL_logo.svg"
+        );
+    }
+
+    #[test]
+    fn test_exact_first_cross_source_priority_and_excluded_urls() {
+        let tv_idx = TvLogoIndex::from_paths(vec![
+            "countries/hungary/sport-2-hu.png".to_string(),
+            "countries/france/eurosport-1-fr.png".to_string(),
+            "countries/hungary/cool-tv-hu.png".to_string(),
+        ]);
+        let iptv_idx = IptvOrgLogoIndex::from_items(vec![
+            IptvOrgLogoItem {
+                channel: "Sport1.hu".to_string(),
+                url: "https://cdn.example.com/sport1-hu.png".to_string(),
+                format: Some("PNG".to_string()),
+            },
+            IptvOrgLogoItem {
+                channel: "Eurosport1.hu".to_string(),
+                url: "https://cdn.example.com/eurosport1-hu.png".to_string(),
+                format: Some("PNG".to_string()),
+            },
+            IptvOrgLogoItem {
+                channel: "CoolTV.hu".to_string(),
+                url: "https://github.com/tv-logo/tv-logos/blob/main/countries/hungary/cool-tv-hu.png?raw=true".to_string(),
+                format: Some("PNG".to_string()),
+            },
+            IptvOrgLogoItem {
+                channel: "CoolTV.hu".to_string(),
+                url: "https://cdn.example.com/cool-tv-hu-alt.png".to_string(),
+                format: Some("PNG".to_string()),
+            },
+        ]);
+        let empty = std::collections::HashSet::new();
+
+        // 1. iptv-org exact local (.hu) MUST beat tv-logo local fuzzy (sport-2-hu.png)
+        let sport1 = match_github_indexes_for_slug(Some(&tv_idx), Some(&iptv_idx), "sport-1", "HU", &empty).unwrap();
+        assert_eq!(sport1.url, "https://cdn.example.com/sport1-hu.png");
+        assert_eq!(sport1.source_name, "iptv-org");
+
+        // 2. iptv-org exact local (.hu) MUST beat tv-logo global exact (eurosport-1-fr.png)
+        let euro = match_github_indexes_for_slug(Some(&tv_idx), Some(&iptv_idx), "eurosport-1", "HU", &empty).unwrap();
+        assert_eq!(euro.url, "https://cdn.example.com/eurosport1-hu.png");
+        assert_eq!(euro.source_name, "iptv-org");
+
+        // 3. tv-logo exact local beats iptv-org exact local when both exist
+        let cool = match_github_indexes_for_slug(Some(&tv_idx), Some(&iptv_idx), "cool-tv", "HU", &empty).unwrap();
+        assert_eq!(
+            cool.url,
+            "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/hungary/cool-tv-hu.png"
+        );
+        assert_eq!(cool.source_name, "tv-logo");
+
+        // 4. Excluding a dead URL falls back to the next working entry (skipping normalized duplicate too)
+        let mut excluded = std::collections::HashSet::new();
+        excluded.insert(cool.url.clone());
+        let cool_alt = match_github_indexes_for_slug(Some(&tv_idx), Some(&iptv_idx), "cool-tv", "HU", &excluded).unwrap();
+        assert_eq!(cool_alt.url, "https://cdn.example.com/cool-tv-hu-alt.png");
+        assert_eq!(cool_alt.source_name, "iptv-org");
+    }
+
+    #[test]
+    fn test_en_international_first_with_uk_us_secondary_fallback() {
+        assert_eq!(map_country_code("EN"), (Some("international"), "int".to_string()));
+        assert_eq!(
+            secondary_country_fallbacks("EN"),
+            &[("united-kingdom", "uk"), ("united-states", "us")]
+        );
+        assert!(secondary_country_fallbacks("HU").is_empty());
+
+        let tv_idx = TvLogoIndex::from_paths(vec![
+            "countries/international/bbc-world-int.png".to_string(),
+            "countries/united-kingdom/bbc-world-uk.png".to_string(),
+            "countries/united-states/espn-us.png".to_string(),
+            "countries/france/espn-fr.png".to_string(),
+        ]);
+        let empty = std::collections::HashSet::new();
+
+        // International wins over UK for EN
+        let bbc = match_github_indexes_for_slug(Some(&tv_idx), None, "bbc-world", "EN", &empty).unwrap();
+        assert_eq!(bbc.source_name, "tv-logo (int)");
+        assert!(bbc.url.ends_with("bbc-world-int.png"));
+
+        // Secondary US wins over unrelated global France for EN
+        let espn = match_github_indexes_for_slug(Some(&tv_idx), None, "espn", "EN", &empty).unwrap();
+        assert_eq!(espn.source_name, "tv-logo");
+        assert!(espn.url.ends_with("espn-us.png"));
+    }
+
+    #[test]
+    fn test_wikimedia_country_keyword_and_short_title_matching() {
+        assert_eq!(wikimedia_country_keyword("HU"), Some("hungary"));
+        assert_eq!(wikimedia_country_keyword("SE"), Some("sweden"));
+        assert_eq!(wikimedia_country_keyword("NO"), Some("norway"));
+        assert_eq!(wikimedia_country_keyword("GB"), Some("united kingdom"));
+        assert_eq!(wikimedia_country_keyword("US"), Some("united states"));
+        assert_eq!(wikimedia_country_keyword("CZ"), Some("czech republic"));
+        assert_eq!(wikimedia_country_keyword("EN"), None);
+        assert_eq!(wikimedia_country_keyword("INT"), None);
+
+        // Short channel names require word boundaries
+        assert!(wikimedia_title_matches("M1_logo_2015.svg", "M1", "m1"));
+        assert!(wikimedia_title_matches("TV2_(Hungary)_logo.svg", "TV2", "tv2"));
+        assert!(wikimedia_title_matches("RTL_Klub_2017.svg", "RTL", "rtl"));
+        assert!(!wikimedia_title_matches("Formula_TM10_logo.svg", "M1", "m1"));
+        assert!(!wikimedia_title_matches("RAM123_logo.png", "M1", "m1"));
+        assert!(!wikimedia_title_matches("Startlist_2024.svg", "RTL", "rtl"));
+
+        // Longer channel names match substring & diacritic-folded slug
+        assert!(wikimedia_title_matches("TV2_Sef_logo.svg", "TV2 Séf", "tv2-sef"));
+    }
+
+    #[test]
+    fn test_build_channel_name_candidates_custom_name_fallback() {
+        let cands = build_channel_name_candidates("CH 9941 HD", Some("Duna World HD"));
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0], ("CH 9941".to_string(), "ch-9941".to_string()));
+        assert_eq!(cands[1], ("Duna World".to_string(), "duna-world".to_string()));
+
+        // Identical cleaned custom_name should not duplicate work
+        let dedup = build_channel_name_candidates("Cool TV HD", Some("Cool TV (HD)"));
+        assert_eq!(dedup.len(), 1);
+    }
+
+    #[test]
+    fn test_manual_logo_search_strict_priority_order_and_dedup() {
+        let tv_idx = TvLogoIndex::from_paths(vec![
+            "countries/hungary/rtl-gold-hu.png".to_string(),
+            "countries/hungary/rtl-hu.png".to_string(),
+            "countries/international/rtl-int.png".to_string(),
+            "countries/germany/rtl-de.png".to_string(),
+        ]);
+        let iptv_idx = IptvOrgLogoIndex::from_items(vec![
+            // Duplicate of tv-logo hungary via github.com blob URL -> must normalize & dedup!
+            IptvOrgLogoItem {
+                channel: "RTL.hu".to_string(),
+                url: "https://github.com/tv-logo/tv-logos/blob/main/countries/hungary/rtl-hu.png?raw=true".to_string(),
+                format: Some("PNG".to_string()),
+            },
+            IptvOrgLogoItem {
+                channel: "RTL.hu".to_string(),
+                url: "https://cdn.example.com/rtl-hu-iptv.png".to_string(),
+                format: Some("PNG".to_string()),
+            },
+            IptvOrgLogoItem {
+                channel: "RTL.int".to_string(),
+                url: "https://cdn.example.com/rtl-int-iptv.png".to_string(),
+                format: Some("PNG".to_string()),
+            },
+            IptvOrgLogoItem {
+                channel: "RTL.fr".to_string(),
+                url: "https://cdn.example.com/rtl-fr-iptv.png".to_string(),
+                format: Some("PNG".to_string()),
+            },
+        ]);
+        let wiki_country = vec![
+            LogoSearchResult {
+                url: "https://upload.wikimedia.org/rtl-hu-1.svg".to_string(),
+                thumb_url: "https://upload.wikimedia.org/rtl-hu-1.svg".to_string(),
+                source_name: "Wikimedia Commons".to_string(),
+                format: "SVG".to_string(),
+                title: "RTL_Hungary_Official_2022.svg".to_string(),
+            },
+            LogoSearchResult {
+                url: "https://upload.wikimedia.org/rtl-hu-2.svg".to_string(),
+                thumb_url: "https://upload.wikimedia.org/rtl-hu-2.svg".to_string(),
+                source_name: "Wikimedia Commons".to_string(),
+                format: "SVG".to_string(),
+                title: "RTL.svg".to_string(),
+            },
+        ];
+        let wiki_global = vec![LogoSearchResult {
+            url: "https://upload.wikimedia.org/rtl-global.svg".to_string(),
+            thumb_url: "https://upload.wikimedia.org/rtl-global.svg".to_string(),
+            source_name: "Wikimedia Commons".to_string(),
+            format: "SVG".to_string(),
+            title: "RTL_Group.svg".to_string(),
+        }];
+
+        let results = assemble_manual_logo_search_results(
+            Some(&tv_idx),
+            Some(&iptv_idx),
+            wiki_country,
+            wiki_global,
+            "RTL",
+            "rtl",
+            "HU",
+        );
+
+        let urls: Vec<&str> = results.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                // Bucket 1: tv-logo local (JW sorted: exact rtl-hu before rtl-gold-hu)
+                "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/hungary/rtl-hu.png",
+                "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/hungary/rtl-gold-hu.png",
+                // Bucket 2: tv-logo int
+                "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/international/rtl-int.png",
+                // Bucket 3: iptv-org local (github blob duplicate of rtl-hu.png was deduplicated!)
+                "https://cdn.example.com/rtl-hu-iptv.png",
+                // Bucket 4: iptv-org int
+                "https://cdn.example.com/rtl-int-iptv.png",
+                // Bucket 5: tv-logo global
+                "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/germany/rtl-de.png",
+                // Bucket 6: iptv-org global
+                "https://cdn.example.com/rtl-fr-iptv.png",
+                // Bucket 7: Wikimedia country (MediaWiki relevance order preserved: rtl-hu-1 stays before rtl-hu-2!)
+                "https://upload.wikimedia.org/rtl-hu-1.svg",
+                "https://upload.wikimedia.org/rtl-hu-2.svg",
+                // Bucket 8: Wikimedia global
+                "https://upload.wikimedia.org/rtl-global.svg",
+            ]
+        );
+        assert_eq!(results[3].source_name, "iptv-org");
+        assert_eq!(results[4].source_name, "iptv-org (int)");
+        assert_eq!(results[6].source_name, "iptv-org (global)");
+        assert_eq!(results[7].source_name, "Wikimedia Commons");
+        assert_eq!(results[9].source_name, "Wikimedia Commons (global)");
     }
 
     #[test]
