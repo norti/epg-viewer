@@ -399,6 +399,8 @@
   "about_update_available": "New version available: v{version}",
   "about_check_error": "Failed to check for updates:",
   "about_latest_changelog": "Latest changelog",
+  "about_changelog_heading": "Changelog",
+  "about_previous_versions": "Previous versions",
   "about_no_changelog": "No changelog available.",
   "update_modal_title": "Update Available",
   "update_release_date": "Release date:",

@@ -399,6 +399,8 @@
   "about_update_available": "Új verzió érhető el: v{version}",
   "about_check_error": "Nem sikerült ellenőrizni a frissítéseket:",
   "about_latest_changelog": "Utolsó változásnapló",
+  "about_changelog_heading": "Változásnapló",
+  "about_previous_versions": "Korábbi verziók",
   "about_no_changelog": "Nincs elérhető változásnapló.",
   "update_modal_title": "Új frissítés érhető el",
   "update_release_date": "Kiadás dátuma:",

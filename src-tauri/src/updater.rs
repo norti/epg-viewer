@@ -115,6 +115,7 @@ pub struct AppAboutInfo {
     pub author: String,
     pub repo_url: String,
     pub latest_release: Option<LocalizedReleaseInfo>,
+    pub all_releases: Vec<LocalizedReleaseInfo>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -128,6 +129,7 @@ pub struct UpdateCheckResult {
     pub size_bytes: Option<u64>,
     pub releases: Vec<LocalizedReleaseInfo>,
     pub latest_release: Option<LocalizedReleaseInfo>,
+    pub all_releases: Vec<LocalizedReleaseInfo>,
 }
 
 #[derive(Serialize, Clone)]
@@ -320,6 +322,32 @@ pub fn latest_release_from_doc(doc: &ChangelogDocument, lang: &str) -> Option<Lo
         .map(|r| to_localized_release(r, lang))
 }
 
+pub fn all_releases_from_doc(doc: &ChangelogDocument, lang: &str) -> Vec<LocalizedReleaseInfo> {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries: Vec<(Option<semver::Version>, usize, LocalizedReleaseInfo)> = doc
+        .releases
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let localized = to_localized_release(entry, lang);
+            let key = localized.version.trim().to_ascii_lowercase();
+            if key.is_empty() || !seen.insert(key) {
+                return None;
+            }
+            Some((parse_semver(&localized.version), idx, localized))
+        })
+        .collect();
+
+    entries.sort_by(|a, b| match (&b.0, &a.0) {
+        (Some(bv), Some(av)) => bv.cmp(av).then_with(|| a.1.cmp(&b.1)),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => a.1.cmp(&b.1),
+    });
+
+    entries.into_iter().map(|(_, _, info)| info).collect()
+}
+
 pub fn collect_releases_between(
     doc: &ChangelogDocument,
     current_ver: &str,
@@ -380,6 +408,13 @@ fn embedded_latest_release(lang: &str) -> Option<LocalizedReleaseInfo> {
         .and_then(|doc| latest_release_from_doc(&doc, lang))
 }
 
+fn embedded_all_releases(lang: &str) -> Vec<LocalizedReleaseInfo> {
+    parse_changelog_doc(EMBEDDED_CHANGELOG_JSON)
+        .ok()
+        .map(|doc| all_releases_from_doc(&doc, lang))
+        .unwrap_or_default()
+}
+
 async fn fetch_remote_changelog_result(client: &reqwest::Client) -> Result<ChangelogDocument, String> {
     let resp = client
         .get(CHANGELOG_URL)
@@ -418,11 +453,14 @@ fn fallback_items_from_notes(notes: Option<&str>) -> Vec<String> {
 #[tauri::command]
 pub async fn get_app_about_info(lang: Option<String>) -> Result<AppAboutInfo, String> {
     let lang_str = lang.unwrap_or_else(|| "hungarian".to_string());
+    let all_releases = embedded_all_releases(&lang_str);
+    let latest_release = embedded_latest_release(&lang_str).or_else(|| all_releases.first().cloned());
     Ok(AppAboutInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         author: APP_AUTHOR.to_string(),
         repo_url: REPO_URL.to_string(),
-        latest_release: embedded_latest_release(&lang_str),
+        latest_release,
+        all_releases,
     })
 }
 
@@ -462,6 +500,7 @@ pub async fn check_for_updates(
                 size_bytes: None,
                 releases: Vec::new(),
                 latest_release: embedded_latest_release(&lang_str),
+                all_releases: embedded_all_releases(&lang_str),
             });
         }
     }
@@ -533,6 +572,12 @@ pub async fn check_for_updates(
             *pending = Some(update);
         }
 
+        let all_releases = remote_doc
+            .as_ref()
+            .map(|doc| all_releases_from_doc(doc, &lang_str))
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| embedded_all_releases(&lang_str));
+
         Ok(UpdateCheckResult {
             checked: true,
             update_available: true,
@@ -542,6 +587,7 @@ pub async fn check_for_updates(
             size_bytes,
             releases,
             latest_release,
+            all_releases,
         })
     } else {
         {
@@ -553,6 +599,11 @@ pub async fn check_for_updates(
             .as_ref()
             .and_then(|doc| latest_release_from_doc(doc, &lang_str))
             .or_else(|| embedded_latest_release(&lang_str));
+        let all_releases = remote_doc
+            .as_ref()
+            .map(|doc| all_releases_from_doc(doc, &lang_str))
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| embedded_all_releases(&lang_str));
 
         Ok(UpdateCheckResult {
             checked: true,
@@ -563,6 +614,7 @@ pub async fn check_for_updates(
             size_bytes: None,
             releases: Vec::new(),
             latest_release,
+            all_releases,
         })
     }
 }
@@ -698,6 +750,7 @@ pub async fn check_for_updates(
                 size_bytes: None,
                 releases: Vec::new(),
                 latest_release: embedded_latest_release(&lang_str),
+                all_releases: embedded_all_releases(&lang_str),
             });
         }
     }
@@ -764,6 +817,8 @@ pub async fn check_for_updates(
                 });
             }
 
+            let all_releases = all_releases_from_doc(doc, &lang_str);
+
             return Ok(UpdateCheckResult {
                 checked: true,
                 update_available: true,
@@ -773,6 +828,11 @@ pub async fn check_for_updates(
                 size_bytes,
                 releases,
                 latest_release,
+                all_releases: if all_releases.is_empty() {
+                    embedded_all_releases(&lang_str)
+                } else {
+                    all_releases
+                },
             });
         }
     }
@@ -786,6 +846,11 @@ pub async fn check_for_updates(
         .as_ref()
         .and_then(|doc| latest_release_from_doc(doc, &lang_str))
         .or_else(|| embedded_latest_release(&lang_str));
+    let all_releases = remote_doc
+        .as_ref()
+        .map(|doc| all_releases_from_doc(doc, &lang_str))
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| embedded_all_releases(&lang_str));
 
     Ok(UpdateCheckResult {
         checked: true,
@@ -796,6 +861,7 @@ pub async fn check_for_updates(
         size_bytes: None,
         releases: Vec::new(),
         latest_release,
+        all_releases,
     })
 }
 
@@ -1012,6 +1078,50 @@ mod tests {
         assert!(!hu.items.is_empty());
         assert!(!en.items.is_empty());
         assert_ne!(hu.items, en.items);
+
+        let all_hu = all_releases_from_doc(&doc, "hungarian");
+        assert!(all_hu.len() >= 2);
+        assert_eq!(all_hu[0].version, env!("CARGO_PKG_VERSION"));
+        for pair in all_hu.windows(2) {
+            let newer = parse_semver(&pair[0].version).expect("semver newer");
+            let older = parse_semver(&pair[1].version).expect("semver older");
+            assert!(newer > older, "all_releases must be sorted newest-first");
+        }
+    }
+
+    #[test]
+    fn test_all_releases_from_doc_sorts_and_deduplicates() {
+        let sample = r#"{
+          "latestVersion": "1.3.0",
+          "releases": [
+            {
+              "version": "1.1.0",
+              "pubDate": "2026-11-26T09:50:51Z",
+              "changelog": { "hu": ["Második"], "en": ["Second"] }
+            },
+            {
+              "version": "v1.3.0",
+              "pubDate": "2026-12-06T19:18:42Z",
+              "changelog": { "hu": ["Legújabb"], "en": ["Latest"] }
+            },
+            {
+              "version": "1.3.0",
+              "pubDate": "2026-12-06T19:18:42Z",
+              "changelog": { "hu": ["Duplikált"], "en": ["Duplicate"] }
+            },
+            {
+              "version": "1.0.0",
+              "pubDate": "2026-11-25T20:02:40Z",
+              "changelog": { "hu": ["Első"], "en": ["First"] }
+            }
+          ]
+        }"#;
+
+        let doc = parse_changelog_doc(sample).unwrap();
+        let all = all_releases_from_doc(&doc, "english");
+        let versions: Vec<&str> = all.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, vec!["1.3.0", "1.1.0", "1.0.0"]);
+        assert_eq!(all[0].items, vec!["Latest"]);
     }
 
     #[test]

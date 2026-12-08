@@ -3198,6 +3198,20 @@ body.platform-android #checkUpdatesBtn {
   justify-content: center;
 }
 
+body.platform-android .about-changelog-scroll {
+  overflow-y: visible;
+  padding-right: 0;
+}
+
+body.platform-android .about-prev-release-toggle {
+  min-height: 42px;
+  padding: 10px 12px;
+}
+
+body.platform-android .about-prev-release-body {
+  padding: 10px 12px 12px;
+}
+
 body.platform-android #updateAvailableOverlay .update-modal-card {
   width: calc(100vw - 24px);
   max-width: 480px;
