@@ -1,8 +1,10 @@
 use crate::trakt::client::{prune_stale_calendar_keys, trakt_get_cached};
+use crate::trakt::matcher::rebuild_title_index;
 use crate::trakt::now_iso_utc;
 use crate::AppState;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use tauri::Emitter;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +149,10 @@ pub async fn fetch_and_cache_my_calendar(
     }
 
     enrich_missing_my_calendar_posters(state).await;
+    let new_ver = rebuild_title_index(state).await;
+    if let Some(handle) = app {
+        let _ = handle.emit("trakt-watchlist-changed", new_ver);
+    }
     Ok(())
 }
 

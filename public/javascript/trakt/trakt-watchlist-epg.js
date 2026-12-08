@@ -36,7 +36,7 @@ function ensureSortLevelsInitialized() {
   if (!wlEpgState.sortLevels) {
     wlEpgState.sortLevels = parseSortLevelsSetting(
       state.settings?.watchlist_epg_sort_levels,
-      "title",
+      "program",
     );
   }
 }
@@ -162,10 +162,7 @@ function renderWatchlistEpgList() {
             traktId: item.traktId,
             mediaType: item.mediaType,
           });
-          wlEpgState.airings = wlEpgState.airings.filter(
-            (x) => !(x.traktId === item.traktId && x.mediaType === item.mediaType),
-          );
-          renderWatchlistEpgList();
+          await fetchAndRenderWatchlistEpg({ silent: true, preserveScroll: true });
         } catch (err) {
           if (btn.isConnected) btn.disabled = false;
           showTraktError(err);
@@ -276,7 +273,7 @@ export async function renderWatchlistEpgView(viewport, options = {}) {
   if (sortMount) {
     wlEpgState.sortControlsCtrl = createMultiSortControls({
       initialLevels: wlEpgState.sortLevels,
-      defaultKey: "title",
+      defaultKey: "program",
       onChange: (levels) => {
         wlEpgState.sortLevels = levels;
         const serialized = JSON.stringify(levels);

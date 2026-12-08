@@ -16,6 +16,7 @@ export { attachLiveSearchInput, createLiveSearchBox };
 export const SORT_KEYS = Object.freeze([
   "date",
   "title",
+  "program",
   "channel",
   "source",
 ]);
@@ -23,9 +24,32 @@ export const SORT_KEYS = Object.freeze([
 const SORT_LABEL_KEYS = Object.freeze({
   date: "sort_by_date",
   title: "sort_by_title",
+  program: "sort_by_program",
   channel: "sort_by_channel",
   source: "sort_by_source",
 });
+
+export function getProgramDisplayName(item, lang = getCurrentLang()) {
+  if (!item) return "";
+  if (item.traktId != null) {
+    if (lang !== "english" && item.watchlistTitleHu) {
+      return item.watchlistTitleHu;
+    }
+    if (item.watchlistTitle) {
+      return item.watchlistTitle;
+    }
+  }
+  return item.title || "";
+}
+
+function getProgramGroupKey(item) {
+  if (!item) return "prog:empty";
+  if (item.traktId != null) {
+    return `prog:trakt:${item.mediaType || "show"}:${item.traktId}`;
+  }
+  const raw = (item.title || "").trim().toLowerCase();
+  return `prog:title:${raw}`;
+}
 
 function pad2(n) {
   return String(n).padStart(2, "0");
@@ -109,7 +133,7 @@ function getAiringDayNum(item) {
   return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
 }
 
-function compareByCriterion(a, b, key, locale) {
+function compareByCriterion(a, b, key, locale, lang) {
   if (key === "date") {
     return getAiringDayNum(a) - getAiringDayNum(b);
   }
@@ -119,6 +143,15 @@ function compareByCriterion(a, b, key, locale) {
       locale,
       LOCALE_COMPARE_OPTIONS,
     );
+  }
+  if (key === "program") {
+    const cmp = getProgramDisplayName(a, lang).localeCompare(
+      getProgramDisplayName(b, lang),
+      locale,
+      LOCALE_COMPARE_OPTIONS,
+    );
+    if (cmp !== 0) return cmp;
+    return getProgramGroupKey(a).localeCompare(getProgramGroupKey(b));
   }
   if (key === "channel") {
     return (a.channelName || "").localeCompare(
@@ -144,7 +177,7 @@ export function sortAirings(items, levels, lang = getCurrentLang()) {
 
   return [...(items || [])].sort((a, b) => {
     for (const key of activeLevels) {
-      const cmp = compareByCriterion(a, b, key, locale);
+      const cmp = compareByCriterion(a, b, key, locale, lang);
       if (cmp !== 0) return cmp;
     }
     const timeCmp =
@@ -152,14 +185,21 @@ export function sortAirings(items, levels, lang = getCurrentLang()) {
     if (timeCmp !== 0) return timeCmp;
     for (const tb of tieBreakers) {
       if (activeLevels.includes(tb)) continue;
-      const cmp = compareByCriterion(a, b, tb, locale);
+      const cmp = compareByCriterion(a, b, tb, locale, lang);
       if (cmp !== 0) return cmp;
     }
     return 0;
   });
 }
 
-export function getGroupInfo(item, primaryKey) {
+export function getGroupInfo(item, primaryKey, lang = getCurrentLang()) {
+  if (primaryKey === "program") {
+    return {
+      key: getProgramGroupKey(item),
+      label: getProgramDisplayName(item, lang),
+    };
+  }
+
   if (primaryKey === "title") {
     const norm = SearchUtils.normalizeText(item.title || "").replace(
       /^[^\p{L}\p{N}]+/u,
@@ -193,12 +233,12 @@ export function getGroupInfo(item, primaryKey) {
   return { key: `date:${ymd}`, label: formatDateLabel(ymd) };
 }
 
-export function groupAirings(sortedItems, primaryKey) {
+export function groupAirings(sortedItems, primaryKey, lang = getCurrentLang()) {
   const groups = [];
   const groupMap = new Map();
 
   for (const item of sortedItems || []) {
-    const info = getGroupInfo(item, primaryKey);
+    const info = getGroupInfo(item, primaryKey, lang);
     let group = groupMap.get(info.key);
     if (!group) {
       group = { key: info.key, label: info.label, items: [] };
@@ -440,10 +480,14 @@ export function renderAiringRow(item, options = {}) {
     formatAiringDateMeta(startDate, lang);
 
   const isMobileCard = options.mobileCard ?? isAndroid();
+  const hideTitle = !!options.hideTitle;
   const row = document.createElement("div");
   row.className = "airing-list-row";
   if (options.showRemoveWatchlist) {
     row.classList.add("has-wl-remove");
+  }
+  if (hideTitle) {
+    row.classList.add("airing-row-no-title");
   }
   if (isMobileCard) {
     row.classList.add("airing-mobile-card");
@@ -458,34 +502,78 @@ export function renderAiringRow(item, options = {}) {
     ? `<button type="button" class="btn btn-red btn-icon-only fav-remove-btn" title="${escapeHtml(t("trakt_btn_fav_remove"))}">${iconHtml("trash", 14)}</button>`
     : "";
 
-  const removeWlHtml = options.showRemoveWatchlist
+  const canRemoveWl =
+    options.showRemoveWatchlist && item.onWatchlist !== false;
+  const removeWlHtml = canRemoveWl
     ? `<button type="button" class="btn btn-red btn-icon-only trakt-airing-wl-remove-btn" title="${escapeHtml(t("trakt_btn_remove_watchlist"))}">${iconHtml("trakt-watchlist-remove", 15)}</button>`
-    : "";
+    : options.showRemoveWatchlist && !isMobileCard
+      ? `<span class="airing-row-action-spacer" aria-hidden="true"></span>`
+      : "";
 
   if (isMobileCard) {
+    if (hideTitle) {
+      row.innerHTML = `
+        <div class="airing-mobile-card-top">
+          <div class="airing-mobile-card-meta">
+            <span class="start-badge trakt-airing-time-pill airing-row-time">${escapeHtml(startTimeStr)}</span>
+            <span class="${dayPillClass} airing-row-day" title="${escapeHtml(dayPillText)}">${escapeHtml(dayPillText)}</span>
+            <span class="trakt-airing-date airing-row-date" title="${escapeHtml(fullDateStr)}">${escapeHtml(compactDateStr)}</span>
+          </div>
+          <div class="airing-mobile-card-actions">
+            ${favBtnHtml}
+            ${removeFavHtml}
+            ${removeWlHtml}
+            <button type="button" class="trakt-airing-icon-btn trakt-airing-jump-btn" title="${escapeHtml(t("trakt_btn_jump_epg"))}">
+              ${iconHtml("trakt-jump-epg", 15)}
+            </button>
+          </div>
+        </div>
+        <div class="airing-mobile-card-bottom">
+          <div class="airing-mobile-card-channel">
+            <span class="channel-badge airing-row-channel" title="${escapeHtml(item.channelName || "")}">${escapeHtml(item.channelName || "")}</span>
+            <span class="channel-source-badge airing-row-source" title="${escapeHtml(item.sourceName || "")}">${escapeHtml(item.sourceName || "")}</span>
+          </div>
+        </div>
+      `;
+    } else {
+      row.innerHTML = `
+        <div class="airing-mobile-card-top">
+          <button type="button" class="airing-row-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</button>
+          <div class="airing-mobile-card-actions">
+            ${favBtnHtml}
+            ${removeFavHtml}
+            ${removeWlHtml}
+            <button type="button" class="trakt-airing-icon-btn trakt-airing-jump-btn" title="${escapeHtml(t("trakt_btn_jump_epg"))}">
+              ${iconHtml("trakt-jump-epg", 15)}
+            </button>
+          </div>
+        </div>
+        <div class="airing-mobile-card-bottom">
+          <div class="airing-mobile-card-meta">
+            <span class="start-badge trakt-airing-time-pill airing-row-time">${escapeHtml(startTimeStr)}</span>
+            <span class="${dayPillClass} airing-row-day" title="${escapeHtml(dayPillText)}">${escapeHtml(dayPillText)}</span>
+            <span class="trakt-airing-date airing-row-date" title="${escapeHtml(fullDateStr)}">${escapeHtml(compactDateStr)}</span>
+          </div>
+          <div class="airing-mobile-card-channel">
+            <span class="channel-badge airing-row-channel" title="${escapeHtml(item.channelName || "")}">${escapeHtml(item.channelName || "")}</span>
+            <span class="channel-source-badge airing-row-source" title="${escapeHtml(item.sourceName || "")}">${escapeHtml(item.sourceName || "")}</span>
+          </div>
+        </div>
+      `;
+    }
+  } else if (hideTitle) {
     row.innerHTML = `
-      <div class="airing-mobile-card-top">
-        <button type="button" class="airing-row-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</button>
-        <div class="airing-mobile-card-actions">
-          ${favBtnHtml}
-          ${removeFavHtml}
-          ${removeWlHtml}
-          <button type="button" class="trakt-airing-icon-btn trakt-airing-jump-btn" title="${escapeHtml(t("trakt_btn_jump_epg"))}">
-            ${iconHtml("trakt-jump-epg", 15)}
-          </button>
-        </div>
-      </div>
-      <div class="airing-mobile-card-bottom">
-        <div class="airing-mobile-card-meta">
-          <span class="start-badge trakt-airing-time-pill airing-row-time">${escapeHtml(startTimeStr)}</span>
-          <span class="${dayPillClass} airing-row-day" title="${escapeHtml(dayPillText)}">${escapeHtml(dayPillText)}</span>
-          <span class="trakt-airing-date airing-row-date" title="${escapeHtml(fullDateStr)}">${escapeHtml(compactDateStr)}</span>
-        </div>
-        <div class="airing-mobile-card-channel">
-          <span class="channel-badge airing-row-channel" title="${escapeHtml(item.channelName || "")}">${escapeHtml(item.channelName || "")}</span>
-          <span class="channel-source-badge airing-row-source" title="${escapeHtml(item.sourceName || "")}">${escapeHtml(item.sourceName || "")}</span>
-        </div>
-      </div>
+      <button type="button" class="trakt-airing-icon-btn trakt-airing-jump-btn" title="${escapeHtml(t("trakt_btn_jump_epg"))}">
+        ${iconHtml("trakt-jump-epg", 15)}
+      </button>
+      ${favBtnHtml}
+      <span class="trakt-airing-date airing-row-date" title="${escapeHtml(fullDateStr)}">${escapeHtml(fullDateStr)}</span>
+      <span class="${dayPillClass} airing-row-day" title="${escapeHtml(dayPillText)}">${escapeHtml(dayPillText)}</span>
+      <span class="start-badge trakt-airing-time-pill airing-row-time">${escapeHtml(startTimeStr)}</span>
+      <span class="channel-badge airing-row-channel" title="${escapeHtml(item.channelName || "")}">${escapeHtml(item.channelName || "")}</span>
+      <span class="channel-source-badge airing-row-source" title="${escapeHtml(item.sourceName || "")}">${escapeHtml(item.sourceName || "")}</span>
+      ${removeFavHtml}
+      ${removeWlHtml}
     `;
   } else {
     row.innerHTML = `
@@ -504,7 +592,7 @@ export function renderAiringRow(item, options = {}) {
     `;
   }
 
-  if (isMobileCard && typeof options.onOpenModal === "function") {
+  if ((isMobileCard || hideTitle) && typeof options.onOpenModal === "function") {
     row.onclick = () => options.onOpenModal(item);
   }
 
@@ -690,7 +778,11 @@ export function renderAiringGroups({
   if (!container) return;
   const activeLevels = normalizeSortLevels(levels);
   const sorted = sortAirings(items, activeLevels, lang);
-  const groups = groupAirings(sorted, activeLevels[0]);
+  const groups = groupAirings(sorted, activeLevels[0], lang);
+  const hideRowTitle =
+    rowOptions.hideTitle !== undefined
+      ? !!rowOptions.hideTitle
+      : activeLevels[0] === "program";
 
   const frag = appendFragment || document.createDocumentFragment();
 
@@ -708,7 +800,9 @@ export function renderAiringGroups({
     });
 
     for (const item of group.items) {
-      itemsWrap.appendChild(renderAiringRow(item, { ...rowOptions, lang }));
+      itemsWrap.appendChild(
+        renderAiringRow(item, { ...rowOptions, hideTitle: hideRowTitle, lang }),
+      );
     }
 
     frag.appendChild(groupDiv);

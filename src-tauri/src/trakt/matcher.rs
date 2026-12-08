@@ -1,7 +1,20 @@
+use crate::trakt::{iso_utc_to_epoch, now_epoch_secs};
 use crate::{clean_title, extract_year_hint, normalise_for_match, AppState};
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
+
+#[derive(Debug, Clone)]
+pub struct TrackedItem {
+    pub trakt_id: i64,
+    pub media_type: String,
+    pub title: String,
+    pub title_hu: Option<String>,
+    pub aliases: Vec<String>,
+    pub year: Option<i64>,
+    pub tmdb_id: Option<i64>,
+    pub on_watchlist: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct WatchlistRef {
@@ -9,6 +22,177 @@ pub struct WatchlistRef {
     pub tmdb_id: Option<i64>,
     pub media_type: String,
     pub year: Option<i64>,
+    pub on_watchlist: bool,
+}
+
+/// Loads all Trakt items tracked for EPG matching:
+/// 1. Watchlist items (`trakt_watchlist_cache`, `on_watchlist = true`)
+/// 2. Shows in the user's personal calendar (`trakt_calendar_cache WHERE scope = 'my'`,
+///    covering Today / Tomorrow / Further premieres and My Calendar)
+/// 3. Continue Watching shows (`trakt_show_progress` with an aired, unwatched next episode,
+///    appearing in Today's premieres)
+pub fn load_tracked_items(conn: &Connection, now_secs: i64) -> rusqlite::Result<Vec<TrackedItem>> {
+    let mut items: Vec<TrackedItem> = Vec::new();
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+
+    // 1. Watchlist items (shows & movies)
+    {
+        let mut stmt = conn.prepare(
+            "WITH tmdb_titles AS (
+                SELECT tmdb_id, media_type, MAX(NULLIF(hu_title, '')) AS hu_title
+                FROM tmdb_cache
+                WHERE tmdb_id IS NOT NULL AND media_type != 'none'
+                GROUP BY tmdb_id, media_type
+             )
+             SELECT w.trakt_id,
+                    w.media_type,
+                    w.title,
+                    COALESCE(NULLIF(w.title_hu, ''), tm.hu_title) AS title_hu,
+                    w.aliases_json,
+                    w.year,
+                    w.tmdb_id
+             FROM trakt_watchlist_cache w
+             LEFT JOIN tmdb_titles tm
+               ON tm.tmdb_id = w.tmdb_id
+              AND tm.media_type = CASE WHEN w.media_type = 'movie' THEN 'movie' ELSE 'tv' END",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let trakt_id: i64 = r.get(0)?;
+            let media_type: String = r.get(1)?;
+            let title: String = r.get(2)?;
+            let title_hu: Option<String> = r.get(3)?;
+            let aliases_str: Option<String> = r.get(4)?;
+            let aliases: Vec<String> = aliases_str
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let year: Option<i64> = r.get(5)?;
+            let tmdb_id: Option<i64> = r.get(6)?;
+            Ok(TrackedItem {
+                trakt_id,
+                media_type,
+                title,
+                title_hu,
+                aliases,
+                year,
+                tmdb_id,
+                on_watchlist: true,
+            })
+        })?;
+        for item in rows.flatten() {
+            if seen.insert((item.media_type.clone(), item.trakt_id)) {
+                items.push(item);
+            }
+        }
+    }
+
+    // 2. My Calendar shows (Today / Tomorrow / Further premieres & 30-day My Calendar)
+    {
+        let mut stmt = conn.prepare(
+            "WITH tmdb_tv AS (
+                SELECT tmdb_id, MAX(NULLIF(hu_title, '')) AS hu_title
+                FROM tmdb_cache
+                WHERE media_type = 'tv' AND tmdb_id IS NOT NULL
+                GROUP BY tmdb_id
+             )
+             SELECT DISTINCT
+                c.show_trakt_id,
+                COALESCE(NULLIF(tc.title, ''), NULLIF(c.show_title, ''), '') AS title,
+                tm.hu_title,
+                tc.year,
+                COALESCE(c.show_tmdb_id, tc.tmdb_id) AS tmdb_id
+             FROM trakt_calendar_cache c
+             LEFT JOIN trakt_cache tc ON tc.media_type = 'show' AND tc.trakt_id = c.show_trakt_id
+             LEFT JOIN tmdb_tv tm ON tm.tmdb_id = COALESCE(c.show_tmdb_id, tc.tmdb_id)
+             WHERE c.scope = 'my'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TrackedItem {
+                trakt_id: r.get(0)?,
+                media_type: "show".to_string(),
+                title: r.get(1)?,
+                title_hu: r.get(2)?,
+                aliases: Vec::new(),
+                year: r.get(3)?,
+                tmdb_id: r.get(4)?,
+                on_watchlist: false,
+            })
+        })?;
+        for item in rows.flatten() {
+            if item.title.is_empty() && item.tmdb_id.is_none() {
+                continue;
+            }
+            if seen.insert((item.media_type.clone(), item.trakt_id)) {
+                items.push(item);
+            }
+        }
+    }
+
+    // 3. Continue Watching shows (aired, unwatched next episode appearing in Today's premieres)
+    {
+        let mut stmt = conn.prepare(
+            "WITH tmdb_tv AS (
+                SELECT tmdb_id, MAX(NULLIF(hu_title, '')) AS hu_title
+                FROM tmdb_cache
+                WHERE media_type = 'tv' AND tmdb_id IS NOT NULL
+                GROUP BY tmdb_id
+             )
+             SELECT p.show_trakt_id,
+                    COALESCE(NULLIF(tc.title, ''), '') AS title,
+                    tm.hu_title,
+                    tc.year,
+                    tc.tmdb_id,
+                    COALESCE(
+                        p.next_episode_first_aired,
+                        (SELECT c.first_aired FROM trakt_calendar_cache c WHERE c.episode_trakt_id = p.next_episode_trakt_id LIMIT 1)
+                    ) AS first_aired
+             FROM trakt_show_progress p
+             LEFT JOIN trakt_cache tc ON tc.media_type = 'show' AND tc.trakt_id = p.show_trakt_id
+             LEFT JOIN tmdb_tv tm ON tm.tmdb_id = tc.tmdb_id
+             LEFT JOIN trakt_episodes e
+               ON e.show_trakt_id = p.show_trakt_id
+              AND e.season = p.next_season
+              AND e.episode = p.next_episode
+             WHERE p.hidden_from_progress = 0
+               AND COALESCE(p.completed, 0) > 0
+               AND p.next_episode_trakt_id IS NOT NULL
+               AND p.next_season IS NOT NULL
+               AND p.next_episode IS NOT NULL
+               AND e.watched_at IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let first_aired: Option<String> = r.get(5)?;
+            Ok((
+                TrackedItem {
+                    trakt_id: r.get(0)?,
+                    media_type: "show".to_string(),
+                    title: r.get(1)?,
+                    title_hu: r.get(2)?,
+                    aliases: Vec::new(),
+                    year: r.get(3)?,
+                    tmdb_id: r.get(4)?,
+                    on_watchlist: false,
+                },
+                first_aired,
+            ))
+        })?;
+        for (item, first_aired) in rows.flatten() {
+            let aired_ok = first_aired
+                .as_deref()
+                .and_then(iso_utc_to_epoch)
+                .is_some_and(|ts| ts <= now_secs);
+            if !aired_ok {
+                continue;
+            }
+            if item.title.is_empty() && item.tmdb_id.is_none() {
+                continue;
+            }
+            if seen.insert((item.media_type.clone(), item.trakt_id)) {
+                items.push(item);
+            }
+        }
+    }
+
+    Ok(items)
 }
 
 #[derive(Debug, Default)]
@@ -18,36 +202,12 @@ pub struct TitleIndex {
 
 impl TitleIndex {
     pub fn build_from_db(conn: &Connection) -> rusqlite::Result<Self> {
+        Self::build_from_db_at(conn, now_epoch_secs())
+    }
+
+    pub fn build_from_db_at(conn: &Connection, now_secs: i64) -> rusqlite::Result<Self> {
         let mut index: HashMap<String, Vec<WatchlistRef>> = HashMap::new();
-
-        let mut stmt = conn.prepare(
-            "SELECT trakt_id, media_type, title, title_hu, aliases_json, year, tmdb_id
-             FROM trakt_watchlist_cache",
-        )?;
-
-        type WatchlistRow = (
-            i64,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-        );
-        let rows: Vec<WatchlistRow> = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            })?
-            .flatten()
-            .collect();
+        let tracked = load_tracked_items(conn, now_secs)?;
 
         let mut tmdb_stmt = conn.prepare(
             "SELECT title, hu_title, en_title, original_title
@@ -55,26 +215,25 @@ impl TitleIndex {
              WHERE tmdb_id = ?1 AND media_type != 'none'",
         )?;
 
-        for (trakt_id, media_type, title, title_hu, aliases_json, year, tmdb_id) in rows {
+        for item in tracked {
             let wl_ref = WatchlistRef {
-                trakt_id,
-                tmdb_id,
-                media_type,
-                year,
+                trakt_id: item.trakt_id,
+                tmdb_id: item.tmdb_id,
+                media_type: item.media_type,
+                year: item.year,
+                on_watchlist: item.on_watchlist,
             };
 
             let mut variants: Vec<String> = Vec::new();
-            variants.push(title);
-            if let Some(hu) = title_hu {
+            if !item.title.is_empty() {
+                variants.push(item.title);
+            }
+            if let Some(hu) = item.title_hu {
                 variants.push(hu);
             }
-            if let Some(aj) = aliases_json {
-                if let Ok(aliases) = serde_json::from_str::<Vec<String>>(&aj) {
-                    variants.extend(aliases);
-                }
-            }
+            variants.extend(item.aliases);
 
-            if let Some(tid) = tmdb_id {
+            if let Some(tid) = item.tmdb_id {
                 if let Ok(mapped) = tmdb_stmt.query_map(params![tid], |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?,

@@ -8,7 +8,9 @@ use crate::trakt::calendar::{
     CalendarEpisodeItem, GlobalCalendarFilters,
 };
 use crate::trakt::client::{trakt_get_cached, trakt_post};
-use crate::trakt::matcher::{find_matching_watchlist_ref, rebuild_title_index, TitleIndex};
+use crate::trakt::matcher::{
+    find_matching_watchlist_ref, load_tracked_items, rebuild_title_index, TitleIndex,
+};
 use crate::trakt::secret::default_secret_store;
 use crate::trakt::sync::{
     enrich_missing_history_posters, get_sync_runtime_state, get_sync_state_val, is_sync_overdue,
@@ -199,6 +201,7 @@ pub struct WatchlistEpgAiring {
     pub watchlist_title_hu: Option<String>,
     pub aliases: Vec<String>,
     pub year: Option<i64>,
+    pub on_watchlist: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -721,6 +724,11 @@ pub async fn trakt_mark_watched(
 
     if !queued && outcome == HistoryPostOutcome::Added {
         maybe_record_mark_watched_activity(state.inner(), Some(&app), media_type).await;
+    }
+
+    if media_type == "episode" {
+        let new_ver = rebuild_title_index(state.inner()).await;
+        let _ = app.emit("trakt-watchlist-changed", new_ver);
     }
 
     Ok(MarkWatchedResult {
@@ -1420,6 +1428,7 @@ struct WatchlistMeta {
     aliases: Vec<String>,
     tmdb_id: Option<i64>,
     year: Option<i64>,
+    on_watchlist: bool,
 }
 
 pub fn query_watchlist_epg_airings(
@@ -1438,40 +1447,18 @@ pub fn query_watchlist_epg_airings(
     }
 
     let mut wl_meta: HashMap<(String, i64), WatchlistMeta> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT media_type, trakt_id, title, title_hu, aliases_json, tmdb_id, year
-                 FROM trakt_watchlist_cache",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                let mt: String = r.get(0)?;
-                let tid: i64 = r.get(1)?;
-                let title: String = r.get(2)?;
-                let title_hu: Option<String> = r.get(3)?;
-                let aliases_str: Option<String> = r.get(4)?;
-                let aliases: Vec<String> = aliases_str
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
-                let tmdb_id: Option<i64> = r.get(5)?;
-                let year: Option<i64> = r.get(6)?;
-                Ok((
-                    (mt, tid),
-                    WatchlistMeta {
-                        title,
-                        title_hu,
-                        aliases,
-                        tmdb_id,
-                        year,
-                    },
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        for (k, v) in rows.flatten() {
-            wl_meta.insert(k, v);
-        }
+    for item in load_tracked_items(conn, now_ts).map_err(|e| e.to_string())? {
+        wl_meta.insert(
+            (item.media_type, item.trakt_id),
+            WatchlistMeta {
+                title: item.title,
+                title_hu: item.title_hu,
+                aliases: item.aliases,
+                tmdb_id: item.tmdb_id,
+                year: item.year,
+                on_watchlist: item.on_watchlist,
+            },
+        );
     }
 
     let time_clause = if include_past {
@@ -1595,6 +1582,7 @@ pub fn query_watchlist_epg_airings(
                 watchlist_title_hu: meta.and_then(|m| m.title_hu.clone()),
                 aliases: meta.map(|m| m.aliases.clone()).unwrap_or_default(),
                 year: meta.and_then(|m| m.year).or(wl_ref.year),
+                on_watchlist: meta.map(|m| m.on_watchlist).unwrap_or(wl_ref.on_watchlist),
             });
         }
     }

@@ -4302,7 +4302,8 @@ body.trakt-mode #epgViewport {
 }
 
 .trakt-panel-list {
-  height: calc(var(--trakt-ep-card-h) * 2 + 10px + 20px);
+  min-height: calc(var(--trakt-ep-card-h) + 20px);
+  max-height: calc(var(--trakt-ep-card-h) * 2 + 10px + 20px);
   flex: 0 0 auto;
   overflow-y: auto;
   overflow-x: hidden;
@@ -6170,6 +6171,36 @@ body.trakt-mode #epgViewport {
     26px;
 }
 
+.airing-list-row.airing-row-no-title {
+  grid-template-columns:
+    26px
+    150px
+    92px
+    54px
+    minmax(140px, 1.2fr)
+    minmax(120px, 1fr)
+    26px;
+  cursor: pointer;
+}
+
+.airing-list-row.has-wl-remove.airing-row-no-title {
+  grid-template-columns:
+    26px
+    26px
+    150px
+    92px
+    54px
+    minmax(140px, 1.2fr)
+    minmax(120px, 1fr)
+    26px;
+}
+
+.airing-row-action-spacer {
+  display: inline-block;
+  width: 26px;
+  height: 24px;
+}
+
 .airing-row-title {
   background: transparent;
   border: none;
@@ -6283,10 +6314,15 @@ body.trakt-mode #epgViewport {
 
 @media (max-width: 900px) {
   .airing-list-row,
-  .airing-list-row.has-wl-remove {
+  .airing-list-row.has-wl-remove,
+  .airing-list-row.airing-row-no-title,
+  .airing-list-row.has-wl-remove.airing-row-no-title {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
+  }
+  .airing-row-action-spacer {
+    display: none;
   }
   .airing-row-title {
     flex: 1 1 200px;

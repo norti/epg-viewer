@@ -833,4 +833,67 @@ fn test_query_watchlist_epg_airings_respects_matcher_hidden_and_past() {
 
     let with_past = crate::trakt::commands::query_watchlist_epg_airings(&conn, &idx, true, now_ts).unwrap();
     assert_eq!(with_past.len(), 3);
+    assert!(with_past.iter().all(|a| a.on_watchlist));
+}
+
+#[test]
+fn test_query_watchlist_epg_airings_includes_my_calendar_and_continue_watching() {
+    let conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn, None).unwrap();
+
+    conn.execute_batch(
+        "INSERT INTO sources (id, name, url, country_code, time_offset, sort_position) VALUES
+            ('s1', 'port.hu', 'https://a', 'HU', 0, 0);
+         INSERT INTO channels (id, source_id, name, icon) VALUES
+            ('c1', 's1', 'SkyShowtime 1', '');
+         -- Watchlist show
+         INSERT INTO trakt_watchlist_cache (trakt_id, media_type, title, title_hu, aliases_json, year, tmdb_id, poster_path, listed_at, updated_at) VALUES
+            (101, 'show', 'Silo', 'A siló', NULL, 2023, 125988, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+         -- My Calendar show (NOT on watchlist, e.g. Tulsa King)
+         INSERT INTO trakt_cache (media_type, trakt_id, tmdb_id, title, year, not_found, updated_at) VALUES
+            ('show', 191758, 153312, 'Tulsa King', 2022, 0, '2026-12-01T00:00:00Z'),
+            ('show', 300001, 400001, 'Continue Show', 2024, 0, '2026-12-01T00:00:00Z'),
+            ('show', 300002, 400002, 'Future CW Show', 2024, 0, '2026-12-01T00:00:00Z'),
+            ('show', 300003, 400003, 'Hidden CW Show', 2024, 0, '2026-12-01T00:00:00Z'),
+            ('show', 300004, 400004, 'Global Only Show', 2024, 0, '2026-12-01T00:00:00Z');
+         INSERT INTO tmdb_cache (query_title, lang, tmdb_id, media_type, title, hu_title, en_title, original_title, is_manual, updated_at) VALUES
+            ('Tulsa King', 'hu-HU', 153312, 'tv', 'Tulsa királya', 'Tulsa királya', 'Tulsa King', 'Tulsa King', 0, '2026-12-01 00:00:00');
+         INSERT INTO trakt_calendar_cache (scope, episode_trakt_id, show_trakt_id, show_tmdb_id, show_title, season, number, episode_title, first_aired, fetched_at) VALUES
+            ('my', 9001, 191758, 153312, 'Tulsa King', 4, 9, 'Nerved Up', '2026-12-11T08:00:00.000Z', '2026-12-08T00:00:00Z'),
+            ('all', 9002, 300004, 400004, 'Global Only Show', 1, 1, 'Pilot', '2026-12-11T08:00:00.000Z', '2026-12-08T00:00:00Z');
+         -- Continue Watching shows:
+         -- 300001 aired before now -> INCLUDED
+         -- 300002 airs in the future -> EXCLUDED
+         -- 300003 hidden_from_progress = 1 -> EXCLUDED
+         INSERT INTO trakt_show_progress (show_trakt_id, aired, completed, last_watched_at, next_episode_trakt_id, next_season, next_episode, next_episode_title, next_episode_first_aired, hidden_from_progress, updated_at) VALUES
+            (300001, 5, 4, '2026-12-01T10:00:00Z', 8001, 1, 5, 'Ep 5', '2026-12-05T10:00:00.000Z', 0, '2026-12-08T00:00:00Z'),
+            (300002, 5, 4, '2026-12-01T10:00:00Z', 8002, 1, 5, 'Ep 5', '2026-12-20T10:00:00.000Z', 0, '2026-12-08T00:00:00Z'),
+            (300003, 5, 4, '2026-12-01T10:00:00Z', 8003, 1, 5, 'Ep 5', '2026-12-05T10:00:00.000Z', 1, '2026-12-08T00:00:00Z');
+         INSERT INTO programmes (channel_id, source_id, start, stop, title, desc, title_norm, start_ts, stop_ts) VALUES
+            ('c1', 's1', '20261208200000 +0000', '20261208210000 +0000', 'A siló', '', 'a silo', 1796760000, 1796763600),
+            ('c1', 's1', '20261208210000 +0000', '20261208220000 +0000', 'Tulsa királya', '', 'tulsa kiralya', 1796763600, 1796767200),
+            ('c1', 's1', '20261208220000 +0000', '20261208230000 +0000', 'Continue Show', '', 'continue show', 1796767200, 1796770800),
+            ('c1', 's1', '20261208230000 +0000', '20261209000000 +0000', 'Future CW Show', '', 'future cw show', 1796770800, 1796774400),
+            ('c1', 's1', '20261209000000 +0000', '20261209010000 +0000', 'Hidden CW Show', '', 'hidden cw show', 1796774400, 1796778000),
+            ('c1', 's1', '20261209010000 +0000', '20261209020000 +0000', 'Global Only Show', '', 'global only show', 1796778000, 1796781600);",
+    )
+    .unwrap();
+
+    // 2026-12-08T12:00:00Z
+    let now_ts = crate::trakt::iso_utc_to_epoch("2026-12-08T12:00:00Z").unwrap();
+    let idx = crate::trakt::matcher::TitleIndex::build_from_db_at(&conn, now_ts).unwrap();
+
+    let airings = crate::trakt::commands::query_watchlist_epg_airings(&conn, &idx, false, now_ts).unwrap();
+    let ids: Vec<(i64, bool, Option<String>)> = airings
+        .iter()
+        .map(|a| (a.trakt_id, a.on_watchlist, a.watchlist_title_hu.clone()))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            (101, true, Some("A siló".to_string())),
+            (191758, false, Some("Tulsa királya".to_string())),
+            (300001, false, None),
+        ]
+    );
 }

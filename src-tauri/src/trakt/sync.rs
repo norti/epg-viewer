@@ -1010,6 +1010,13 @@ pub async fn run_sync(
         return make_cancelled(wl_done, hist_done, calendar_updated, pending_flushed);
     }
 
+    if calendar_updated || hist_changed || !cw_synced || progress_total > 0 {
+        let new_ver = rebuild_title_index(state).await;
+        if let Some(handle) = app {
+            let _ = handle.emit("trakt-watchlist-changed", new_ver);
+        }
+    }
+
     let now_ok = now_iso_utc();
     {
         let conn = state.db.lock().await;

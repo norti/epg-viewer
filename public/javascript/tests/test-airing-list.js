@@ -141,6 +141,7 @@ function setupTestEnv() {
     sort_none: "-- Nincs --",
     sort_by_date: "Dátum",
     sort_by_title: "A-Z",
+    sort_by_program: "Program neve",
     sort_by_channel: "Csatorna szerint",
     sort_by_source: "Forrás szerint",
     airing_collapse_all: "Mind becsukása",
@@ -707,6 +708,112 @@ function testMobileAiringCardRow() {
   assert.strictEqual(openedTitle, "Dune");
 }
 
+function testProgramNameGroupingAndBroadcastOnlyRows() {
+  assert.deepStrictEqual(normalizeSortLevels(["program", "date", "channel"]), [
+    "program",
+    "date",
+    "channel",
+  ]);
+
+  const items = [
+    {
+      title: "Tulsa King (16)",
+      watchlistTitle: "Tulsa King",
+      watchlistTitleHu: "Tulsa királya",
+      traktId: 191758,
+      mediaType: "show",
+      onWatchlist: false,
+      channelName: "SkyShowtime 1",
+      sourceName: "port.hu",
+      startDate: new Date("2026-12-10T00:19:00"),
+      stopDate: new Date("2026-12-10T01:05:00"),
+    },
+    {
+      title: "Nocturne",
+      watchlistTitle: "Nocturne",
+      watchlistTitleHu: null,
+      traktId: 287248,
+      mediaType: "show",
+      onWatchlist: true,
+      channelName: "HBO",
+      sourceName: "port.hu",
+      startDate: new Date("2026-12-09T20:00:00"),
+      stopDate: new Date("2026-12-09T21:00:00"),
+    },
+    {
+      title: "Tulsa királya",
+      watchlistTitle: "Tulsa King",
+      watchlistTitleHu: "Tulsa királya",
+      traktId: 191758,
+      mediaType: "show",
+      onWatchlist: false,
+      channelName: "SkyShowtime 1",
+      sourceName: "port.hu",
+      startDate: new Date("2026-12-08T21:02:00"),
+      stopDate: new Date("2026-12-08T21:50:00"),
+    },
+  ];
+
+  const sortedHu = sortAirings(items, ["program", "date"], "hungarian");
+  const groupsHu = groupAirings(sortedHu, "program", "hungarian");
+  assert.deepStrictEqual(
+    groupsHu.map((g) => g.label),
+    ["Nocturne", "Tulsa királya"],
+  );
+  assert.strictEqual(groupsHu[1].items.length, 2);
+  assert.strictEqual(
+    groupsHu[1].items[0].startDate.getDate(),
+    8,
+    "Within Tulsa királya group, earlier airing comes first",
+  );
+
+  const sortedEn = sortAirings(items, ["program", "date"], "english");
+  const groupsEn = groupAirings(sortedEn, "program", "english");
+  assert.deepStrictEqual(
+    groupsEn.map((g) => g.label),
+    ["Nocturne", "Tulsa King"],
+  );
+
+  // Broadcast-only desktop row: hides title, hides remove-watchlist button when onWatchlist === false, opens modal on row click
+  let modalOpened = null;
+  const desktopRow = renderAiringRow(items[2], {
+    mobileCard: false,
+    hideTitle: true,
+    showFavoriteToggle: true,
+    showRemoveWatchlist: true,
+    lang: "hungarian",
+    onOpenModal: (it) => {
+      modalOpened = it.title;
+    },
+  });
+  assert.strictEqual(desktopRow.classList.contains("airing-row-no-title"), true);
+  assert.strictEqual(desktopRow.innerHTML.includes("airing-row-title"), false);
+  assert.strictEqual(
+    desktopRow.innerHTML.includes("trakt-airing-wl-remove-btn"),
+    false,
+    "Non-watchlist calendar item must not show remove-from-watchlist button",
+  );
+  assert.ok(desktopRow.innerHTML.includes("airing-row-action-spacer"));
+  assert.ok(desktopRow.innerHTML.includes("SkyShowtime 1"));
+  assert.ok(desktopRow.innerHTML.includes("port.hu"));
+  assert.strictEqual(typeof desktopRow.onclick, "function");
+  desktopRow.onclick();
+  assert.strictEqual(modalOpened, "Tulsa királya");
+
+  // Broadcast-only mobile row for watchlist item: hides title, keeps remove-watchlist button
+  const mobileRow = renderAiringRow(items[1], {
+    mobileCard: true,
+    hideTitle: true,
+    showFavoriteToggle: true,
+    showRemoveWatchlist: true,
+    lang: "hungarian",
+  });
+  assert.strictEqual(mobileRow.classList.contains("airing-row-no-title"), true);
+  assert.strictEqual(mobileRow.innerHTML.includes("airing-row-title"), false);
+  assert.ok(mobileRow.innerHTML.includes("trakt-airing-wl-remove-btn"));
+  assert.ok(mobileRow.innerHTML.includes("HBO"));
+}
+
 setupTestEnv();
 testNormalizeAndParseSortLevels();
 testMultiLevelSorting();
@@ -717,4 +824,5 @@ testMultiSortControlsCollisionHandling();
 await testLiveSearchBoxBehavior();
 testCollapsibleGroupsAndFoldButton();
 testMobileAiringCardRow();
+testProgramNameGroupingAndBroadcastOnlyRows();
 console.log("All airing-list tests passed!");
