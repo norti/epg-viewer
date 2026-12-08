@@ -3372,6 +3372,139 @@ input[type="text"].channel-edit-input:focus {
   font-weight: 500;
 }
 
+/* Failed Logo Caching List */
+.logos-failed-container {
+  background: var(--accent-red-card-bg);
+  border: 1px solid var(--accent-red-card-border);
+  border-radius: 8px;
+  padding: 16px;
+  margin-bottom: 20px;
+}
+
+.logos-failed-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--accent-red-card-border);
+}
+
+.logos-failed-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.logos-failed-title-group h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--accent-red-lighter);
+}
+
+.logos-failed-summary {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.logos-failed-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.logos-failed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.logos-failed-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--bg-panel-sub);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent-red);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.logos-failed-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.logos-failed-channels-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.logos-failed-channels {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.logos-failed-url {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
+  user-select: text;
+}
+
+.logos-failed-reason {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 5px;
+  align-self: flex-start;
+  max-width: 100%;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--accent-red-light);
+  background: var(--accent-red-tint);
+  border: 1px solid var(--accent-red-border-alpha);
+  border-radius: 4px;
+  padding: 2px 7px;
+  word-break: break-word;
+}
+
+.logos-failed-reason svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.logos-failed-reason-label {
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.logos-failed-item-actions {
+  flex-shrink: 0;
+}
+
+.btn-delete-failed-logo-url {
+  white-space: nowrap;
+}
+
 /* Logos Results Grid */
 .logos-results-container {
   background: var(--bg-panel);

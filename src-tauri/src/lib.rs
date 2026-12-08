@@ -2670,6 +2670,160 @@ pub(crate) fn detect_and_validate_image_mime(
 const FAILED_LOGO_PERMANENT_TTL_SECS: i64 = 14 * 86_400;
 const FAILED_LOGO_TRANSIENT_TTL_SECS: i64 = 5 * 60;
 
+/// Wikimedia requires a descriptive app User-Agent (without browser `Mozilla/5.0` spoofing)
+/// to avoid aggressive HTTP 429 rate-limiting on `upload.wikimedia.org` and `commons.wikimedia.org`.
+const WIKIMEDIA_USER_AGENT: &str = concat!(
+    "EPGViewer/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/norti/epg-viewer)"
+);
+const WIKIMEDIA_IMAGE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1200);
+const WIKIMEDIA_API_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+const ADAPTIVE_RATE_LIMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1200);
+const ADAPTIVE_RATE_LIMIT_STEP: std::time::Duration = std::time::Duration::from_millis(400);
+const MAX_ADAPTIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(3000);
+const MAX_LOGO_RETRY_AFTER_SECS: u64 = 15;
+const LOGO_MAX_ATTEMPTS: usize = 4;
+
+fn is_wikimedia_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "wikimedia.org"
+        || h.ends_with(".wikimedia.org")
+        || h == "wikipedia.org"
+        || h.ends_with(".wikipedia.org")
+}
+
+fn logo_host_key(url: &str) -> (String, bool) {
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            let lower = host.to_ascii_lowercase();
+            let wikimedia = is_wikimedia_host(&lower);
+            // Isolate local mock servers by port so parallel unit tests never interfere.
+            let key = if matches!(lower.as_str(), "127.0.0.1" | "localhost" | "::1") {
+                if let Some(port) = parsed.port() {
+                    format!("{lower}:{port}")
+                } else {
+                    lower
+                }
+            } else {
+                lower
+            };
+            return (key, wikimedia);
+        }
+    }
+    ("unknown".to_string(), false)
+}
+
+fn compute_rate_limit_wait(
+    retry_after: Option<&reqwest::header::HeaderValue>,
+    attempt: usize,
+    is_wikimedia: bool,
+) -> std::time::Duration {
+    if let Some(secs) = retry_after
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return std::time::Duration::from_secs(secs.clamp(1, MAX_LOGO_RETRY_AFTER_SECS));
+    }
+    let base_ms: u64 = if is_wikimedia { 3000 } else { 2000 };
+    let shift = (attempt as u32).min(3);
+    let backoff_ms = base_ms.saturating_mul(1u64 << shift);
+    std::time::Duration::from_millis(backoff_ms.min(MAX_LOGO_RETRY_AFTER_SECS * 1000))
+}
+
+struct HostPaceState {
+    next_allowed_at: std::time::Instant,
+    min_interval: std::time::Duration,
+    base_interval: std::time::Duration,
+    consecutive_ok: u32,
+}
+
+struct LogoHostPacer {
+    hosts: std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<HostPaceState>>>>,
+}
+
+impl LogoHostPacer {
+    fn new() -> Self {
+        Self {
+            hosts: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn host_state(
+        &self,
+        host_key: &str,
+        base_interval: std::time::Duration,
+    ) -> std::sync::Arc<tokio::sync::Mutex<HostPaceState>> {
+        let mut map = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(host_key.to_string())
+            .or_insert_with(|| {
+                std::sync::Arc::new(tokio::sync::Mutex::new(HostPaceState {
+                    next_allowed_at: std::time::Instant::now(),
+                    min_interval: base_interval,
+                    base_interval,
+                    consecutive_ok: 0,
+                }))
+            })
+            .clone()
+    }
+
+    async fn wait_turn(&self, host_key: &str, base_interval: std::time::Duration) {
+        let state = self.host_state(host_key, base_interval);
+        loop {
+            let wait_dur = {
+                let mut st = state.lock().await;
+                let now = std::time::Instant::now();
+                if now >= st.next_allowed_at {
+                    st.next_allowed_at = now + st.min_interval;
+                    return;
+                }
+                st.next_allowed_at.saturating_duration_since(now)
+            };
+            tokio::time::sleep(wait_dur).await;
+        }
+    }
+
+    async fn record_rate_limit(
+        &self,
+        host_key: &str,
+        base_interval: std::time::Duration,
+        cooldown: std::time::Duration,
+    ) {
+        let state = self.host_state(host_key, base_interval);
+        let mut st = state.lock().await;
+        let now = std::time::Instant::now();
+        let target = now + cooldown;
+        if target > st.next_allowed_at {
+            st.next_allowed_at = target;
+        }
+        st.consecutive_ok = 0;
+        let bumped = st
+            .min_interval
+            .saturating_add(ADAPTIVE_RATE_LIMIT_STEP)
+            .max(ADAPTIVE_RATE_LIMIT_INTERVAL)
+            .min(MAX_ADAPTIVE_INTERVAL);
+        st.min_interval = bumped;
+    }
+
+    async fn record_success(&self, host_key: &str, base_interval: std::time::Duration) {
+        let state = self.host_state(host_key, base_interval);
+        let mut st = state.lock().await;
+        if st.min_interval > st.base_interval {
+            st.consecutive_ok = st.consecutive_ok.saturating_add(1);
+            if st.consecutive_ok >= 3 {
+                st.consecutive_ok = 0;
+                st.min_interval = st
+                    .min_interval
+                    .saturating_sub(ADAPTIVE_RATE_LIMIT_STEP)
+                    .max(st.base_interval);
+            }
+        }
+    }
+}
+
+static LOGO_HOST_PACER: std::sync::LazyLock<LogoHostPacer> =
+    std::sync::LazyLock::new(LogoHostPacer::new);
+
 fn read_negative_logo_cache(conn: &Connection, url: &str) -> Option<String> {
     let now_ts = trakt::now_epoch_secs();
     conn.query_row(
@@ -2776,27 +2930,47 @@ async fn cache_logo_with_type_inner(
             }
         }
 
+        let (host_key, is_wikimedia) = logo_host_key(&clean_url);
+        let base_interval = if is_wikimedia {
+            WIKIMEDIA_IMAGE_MIN_INTERVAL
+        } else {
+            std::time::Duration::ZERO
+        };
+
         let mut resp = None;
-        for attempt in 0..2 {
-            match state.http.get(&clean_url).send().await {
+        let mut network_retries = 0usize;
+        for attempt in 0..LOGO_MAX_ATTEMPTS {
+            LOGO_HOST_PACER.wait_turn(&host_key, base_interval).await;
+
+            let mut req = state.http.get(&clean_url);
+            if is_wikimedia {
+                req = req.header(reqwest::header::USER_AGENT, WIKIMEDIA_USER_AGENT);
+            }
+
+            match req.send().await {
                 Ok(r) => {
                     let status_code = r.status().as_u16();
-                    if attempt == 0 && matches!(status_code, 429 | 503) {
-                        let wait_ms = r
-                            .headers()
-                            .get(reqwest::header::RETRY_AFTER)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.trim().parse::<u64>().ok())
-                            .map(|secs| secs.clamp(1, 3) * 1000)
-                            .unwrap_or(600);
-                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                        continue;
+                    if matches!(status_code, 429 | 503) {
+                        let wait_dur = compute_rate_limit_wait(
+                            r.headers().get(reqwest::header::RETRY_AFTER),
+                            attempt,
+                            is_wikimedia,
+                        );
+                        LOGO_HOST_PACER
+                            .record_rate_limit(&host_key, base_interval, wait_dur)
+                            .await;
+                        if attempt + 1 < LOGO_MAX_ATTEMPTS {
+                            continue;
+                        }
+                    } else if r.status().is_success() {
+                        LOGO_HOST_PACER.record_success(&host_key, base_interval).await;
                     }
                     resp = Some(r);
                     break;
                 }
                 Err(e) => {
-                    if attempt == 0 {
+                    if network_retries == 0 {
+                        network_retries += 1;
                         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                         continue;
                     }
@@ -3729,6 +3903,23 @@ struct UncachedLogoChannel {
     logo_url: String,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FailedLogoChannelRef {
+    pub id: String,
+    pub source_id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FailedLogoUrlGroup {
+    pub url: String,
+    pub reason: String,
+    pub status_code: Option<i64>,
+    pub channels: Vec<FailedLogoChannelRef>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 struct MissingChannelInfo {
@@ -4509,24 +4700,60 @@ async fn search_wikimedia_commons(state: &AppState, clean_name: &str, country_na
 
     let client = &state.http;
 
-    let resp = client
-        .get("https://commons.wikimedia.org/w/api.php")
-        .query(&[
-            ("action", "query"),
-            ("generator", "search"),
-            ("gsrsearch", query.as_str()),
-            ("gsrnamespace", "6"),
-            ("prop", "imageinfo"),
-            ("iiprop", "url|mime"),
-            ("iiurlwidth", "200"),
-            ("format", "json"),
-        ])
-        .send()
-        .await;
+    let mut resp = None;
+    for attempt in 0..3 {
+        LOGO_HOST_PACER
+            .wait_turn("commons.wikimedia.org", WIKIMEDIA_API_MIN_INTERVAL)
+            .await;
+        match client
+            .get("https://commons.wikimedia.org/w/api.php")
+            .header(reqwest::header::USER_AGENT, WIKIMEDIA_USER_AGENT)
+            .query(&[
+                ("action", "query"),
+                ("generator", "search"),
+                ("gsrsearch", query.as_str()),
+                ("gsrnamespace", "6"),
+                ("prop", "imageinfo"),
+                ("iiprop", "url|mime"),
+                ("iiurlwidth", "200"),
+                ("format", "json"),
+            ])
+            .send()
+            .await
+        {
+            Ok(r) => {
+                let status_code = r.status().as_u16();
+                if matches!(status_code, 429 | 503) {
+                    let wait_dur = compute_rate_limit_wait(
+                        r.headers().get(reqwest::header::RETRY_AFTER),
+                        attempt,
+                        true,
+                    );
+                    LOGO_HOST_PACER
+                        .record_rate_limit(
+                            "commons.wikimedia.org",
+                            WIKIMEDIA_API_MIN_INTERVAL,
+                            wait_dur,
+                        )
+                        .await;
+                    if attempt < 2 {
+                        continue;
+                    }
+                } else if r.status().is_success() {
+                    LOGO_HOST_PACER
+                        .record_success("commons.wikimedia.org", WIKIMEDIA_API_MIN_INTERVAL)
+                        .await;
+                }
+                resp = Some(r);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
 
     let mut results = Vec::new();
     let mut got_valid_response = false;
-    if let Ok(r) = resp {
+    if let Some(r) = resp {
         if r.status().is_success() {
             if let Ok(text) = r.text().await {
                 if let Ok(data) = serde_json::from_str::<MwQueryResponse>(&text) {
@@ -5115,6 +5342,237 @@ async fn clear_channel_logo_urls(
 ) -> Result<usize, String> {
     let conn = state.db.lock().await;
     clear_channel_logo_urls_in_conn(&conn, source_id.as_deref())
+}
+
+pub(crate) fn get_failed_logo_channels_inner(
+    conn: &Connection,
+    source_id: Option<&str>,
+) -> Result<Vec<FailedLogoUrlGroup>, String> {
+    if !is_images_db_attached(conn) {
+        return Ok(Vec::new());
+    }
+    let filter_source = source_id.filter(|s| !s.is_empty() && *s != "__ALL_SOURCES__");
+    let now_ts = trakt::now_epoch_secs();
+    let source_filter = if filter_source.is_some() {
+        "c.source_id = ?2 AND "
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT c.id,
+                c.source_id,
+                COALESCE(NULLIF(cus.custom_name, ''), c.name) AS display_name,
+                COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) AS effective_url,
+                flc.error,
+                flc.status_code
+         FROM channels c
+         LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+         LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), ''))
+         LEFT JOIN images_db.images img ON img.id = iu.image_id
+         INNER JOIN images_db.failed_logo_cache flc
+            ON flc.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), ''))
+           AND flc.expires_at > ?1
+         WHERE {source_filter}COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NOT NULL
+           AND (COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'http://%'
+                OR COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'https://%')
+           AND img.id IS NULL
+         ORDER BY display_name ASC, effective_url ASC"
+    );
+
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut groups: Vec<FailedLogoUrlGroup> = Vec::new();
+    let mut url_to_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    let mut push_row = |id: String,
+                        sid: String,
+                        name: String,
+                        url: String,
+                        reason: String,
+                        status_code: Option<i64>| {
+        if let Some(&idx) = url_to_idx.get(&url) {
+            groups[idx].channels.push(FailedLogoChannelRef {
+                id,
+                source_id: sid,
+                name,
+            });
+        } else {
+            let idx = groups.len();
+            url_to_idx.insert(url.clone(), idx);
+            groups.push(FailedLogoUrlGroup {
+                url,
+                reason,
+                status_code,
+                channels: vec![FailedLogoChannelRef {
+                    id,
+                    source_id: sid,
+                    name,
+                }],
+            });
+        }
+    };
+
+    let map_row = |r: &rusqlite::Row| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<i64>>(5)?,
+        ))
+    };
+
+    if let Some(sid) = filter_source {
+        let rows = stmt
+            .query_map(params![now_ts, sid], map_row)
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            push_row(row.0, row.1, row.2, row.3, row.4, row.5);
+        }
+    } else {
+        let rows = stmt
+            .query_map(params![now_ts], map_row)
+            .map_err(|e| e.to_string())?;
+        for row in rows.flatten() {
+            push_row(row.0, row.1, row.2, row.3, row.4, row.5);
+        }
+    }
+
+    Ok(groups)
+}
+
+#[tauri::command]
+async fn get_failed_logo_channels(
+    state: tauri::State<'_, AppState>,
+    source_id: Option<String>,
+) -> Result<Vec<FailedLogoUrlGroup>, String> {
+    state
+        .run_ro(move |conn| get_failed_logo_channels_inner(conn, source_id.as_deref()))
+        .await
+}
+
+pub(crate) fn clear_specific_channel_logo_urls_in_conn(
+    conn: &Connection,
+    urls: &[String],
+    source_id: Option<&str>,
+) -> Result<usize, String> {
+    let mut unique_urls: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in urls {
+        let clean = raw.trim();
+        if !clean.is_empty() && seen.insert(clean.to_string()) {
+            unique_urls.push(clean.to_string());
+        }
+    }
+    if unique_urls.is_empty() {
+        return Ok(0);
+    }
+
+    let filter_source = source_id.filter(|s| !s.is_empty() && *s != "__ALL_SOURCES__");
+    let images_attached = is_images_db_attached(conn);
+
+    let mut affected_channels: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+
+    for url in &unique_urls {
+        if let Some(sid) = filter_source {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT source_id, channel_id FROM channel_user_settings
+                     WHERE source_id = ?1 AND custom_icon IS NOT NULL AND TRIM(custom_icon) = ?2
+                     UNION
+                     SELECT source_id, id FROM channels
+                     WHERE source_id = ?1 AND icon IS NOT NULL AND TRIM(icon) = ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![sid, url], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for pair in rows.flatten() {
+                affected_channels.insert(pair);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT source_id, channel_id FROM channel_user_settings
+                     WHERE custom_icon IS NOT NULL AND TRIM(custom_icon) = ?1
+                     UNION
+                     SELECT source_id, id FROM channels
+                     WHERE icon IS NOT NULL AND TRIM(icon) = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![url], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for pair in rows.flatten() {
+                affected_channels.insert(pair);
+            }
+        }
+    }
+
+    for url in &unique_urls {
+        if let Some(sid) = filter_source {
+            conn.execute(
+                "UPDATE channel_user_settings SET custom_icon = NULL
+                 WHERE source_id = ?1 AND custom_icon IS NOT NULL AND TRIM(custom_icon) = ?2",
+                params![sid, url],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE channels SET icon = ''
+                 WHERE source_id = ?1 AND icon IS NOT NULL AND TRIM(icon) = ?2",
+                params![sid, url],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE channel_user_settings SET custom_icon = NULL
+                 WHERE custom_icon IS NOT NULL AND TRIM(custom_icon) = ?1",
+                params![url],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE channels SET icon = ''
+                 WHERE icon IS NOT NULL AND TRIM(icon) = ?1",
+                params![url],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        if images_attached {
+            let _ = conn.execute(
+                "DELETE FROM images_db.failed_logo_cache
+                 WHERE url = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM channels c
+                       LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+                       WHERE TRIM(COALESCE(cus.custom_icon, '')) = ?1
+                          OR TRIM(COALESCE(c.icon, '')) = ?1
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM channel_user_settings cus
+                       WHERE cus.custom_icon IS NOT NULL AND TRIM(cus.custom_icon) = ?1
+                   )",
+                params![url],
+            );
+        }
+    }
+
+    Ok(affected_channels.len())
+}
+
+#[tauri::command]
+async fn clear_specific_channel_logo_urls(
+    state: tauri::State<'_, AppState>,
+    urls: Vec<String>,
+    source_id: Option<String>,
+) -> Result<usize, String> {
+    let conn = state.db.lock().await;
+    clear_specific_channel_logo_urls_in_conn(&conn, &urls, source_id.as_deref())
 }
 
 #[tauri::command]
@@ -9020,8 +9478,10 @@ pub fn run() {
             maintain_database,
             get_channel_logo_stats,
             get_uncached_logo_channels,
+            get_failed_logo_channels,
             get_restored_uncached_logo_urls,
             clear_channel_logo_urls,
+            clear_specific_channel_logo_urls,
             get_missing_logo_channels,
             preload_logo_sources,
             find_channel_logo_github,
@@ -10605,6 +11065,93 @@ mod tests {
     }
 
     #[test]
+    fn test_wikimedia_host_detection_and_retry_after_backoff() {
+        assert!(is_wikimedia_host("upload.wikimedia.org"));
+        assert!(is_wikimedia_host("commons.wikimedia.org"));
+        assert!(is_wikimedia_host("en.wikipedia.org"));
+        assert!(!is_wikimedia_host("raw.githubusercontent.com"));
+        assert!(!is_wikimedia_host("notwikimedia.org"));
+        assert!(WIKIMEDIA_USER_AGENT.starts_with("EPGViewer/"));
+        assert!(!WIKIMEDIA_USER_AGENT.contains("Mozilla/5.0"));
+
+        let hdr_2 = reqwest::header::HeaderValue::from_static("2");
+        assert_eq!(
+            compute_rate_limit_wait(Some(&hdr_2), 0, true),
+            std::time::Duration::from_secs(2)
+        );
+        let hdr_huge = reqwest::header::HeaderValue::from_static("120");
+        assert_eq!(
+            compute_rate_limit_wait(Some(&hdr_huge), 0, true),
+            std::time::Duration::from_secs(MAX_LOGO_RETRY_AFTER_SECS)
+        );
+        assert_eq!(
+            compute_rate_limit_wait(None, 0, true),
+            std::time::Duration::from_millis(3000)
+        );
+        assert_eq!(
+            compute_rate_limit_wait(None, 1, true),
+            std::time::Duration::from_millis(6000)
+        );
+        assert_eq!(
+            compute_rate_limit_wait(None, 0, false),
+            std::time::Duration::from_millis(2000)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cache_logo_retries_429_with_retry_after_and_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let h = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let n = h.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body: &[u8] = b"\x89PNG\r\n\x1a\nretryok";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let state = trakt::tests::make_test_state("http://127.0.0.1:1".into(), "http://127.0.0.1:1".into());
+        {
+            let conn = state.db.lock().await;
+            conn.execute("ATTACH DATABASE ':memory:' AS images_db", []).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE images_db.images (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE, mime_type TEXT NOT NULL, byte_size INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
+                 CREATE TABLE images_db.image_urls (url TEXT PRIMARY KEY, image_id INTEGER NOT NULL, image_type TEXT NOT NULL, created_at TEXT NOT NULL);
+                 CREATE TABLE images_db.failed_logo_cache (url TEXT PRIMARY KEY, status_code INTEGER, error TEXT NOT NULL, failed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+        }
+
+        let url = format!("http://{}/rate-limited.png", addr);
+        let res = cache_logo_with_type_inner(&state, url, None, true).await;
+        assert!(res.is_ok(), "Expected 429 retry to succeed, got {:?}", res);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "Should hit 429 once then succeed on retry");
+    }
+
+    #[test]
     fn test_update_setting_key_is_protected() {
         assert!(is_internal_or_protected_setting_key(updater::SETTING_LAST_CHECKED_AT));
         assert!(!is_internal_or_protected_setting_key("language"));
@@ -11310,6 +11857,126 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM images_db.images", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cached_imgs, 1);
+    }
+
+    #[tokio::test]
+    async fn test_get_failed_logo_channels_and_clear_specific_urls() {
+        let state = trakt::tests::make_test_state(
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+        );
+        let conn = state.db.lock().await;
+        conn.execute("ATTACH DATABASE ':memory:' AS images_db", [])
+            .unwrap();
+        let now_ts = trakt::now_epoch_secs();
+        conn.execute_batch(&format!(
+            "CREATE TABLE images_db.images (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE, mime_type TEXT NOT NULL, byte_size INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.image_urls (url TEXT PRIMARY KEY, image_id INTEGER NOT NULL, image_type TEXT NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.failed_logo_cache (url TEXT PRIMARY KEY, status_code INTEGER, error TEXT NOT NULL, failed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+
+             INSERT INTO sources (id, name, url, country_code, time_offset) VALUES
+                ('s1', 'Src 1', 'https://s1', 'HU', 0),
+                ('s2', 'Src 2', 'https://s2', 'HU', 0);
+             INSERT INTO channels (id, source_id, name, icon) VALUES
+                ('c1', 's1', 'Alpha TV', 'https://broken.example.com/404.png'),
+                ('c2', 's1', 'Beta TV', ''),
+                ('c3', 's1', 'Gamma TV', 'https://ok.example.com/good.png'),
+                ('c4', 's1', 'Delta TV', 'https://expired.example.com/old.png'),
+                ('c5', 's2', 'Epsilon TV', 'https://broken.example.com/404.png');
+             INSERT INTO channel_user_settings (source_id, channel_id, is_favorite, is_hidden, custom_icon, custom_name) VALUES
+                ('s1', 'c2', 1, 0, ' https://broken.example.com/invalid.png ', 'Beta Custom');
+             INSERT INTO images_db.images (id, sha256, mime_type, byte_size, data, created_at)
+                VALUES (1, '3333333333333333333333333333333333333333333333333333333333333333', 'image/png', 16, X'89504E47', datetime('now'));
+             INSERT INTO images_db.image_urls (url, image_id, image_type, created_at) VALUES
+                ('https://ok.example.com/good.png', 1, 'logo', datetime('now'));
+             INSERT INTO images_db.failed_logo_cache (url, status_code, error, failed_at, expires_at) VALUES
+                ('https://broken.example.com/404.png', 404, 'HTTP hiba: 404 Not Found', {now_ts}, {future}),
+                ('https://broken.example.com/invalid.png', 200, 'A válasz nem érvényes képformátum', {now_ts}, {future}),
+                ('https://expired.example.com/old.png', 500, 'HTTP hiba: 500', {past}, {past});",
+            now_ts = now_ts,
+            future = now_ts + 3600,
+            past = now_ts - 60,
+        ))
+        .unwrap();
+
+        // Single source query returns only active failed URLs in s1
+        let failed_s1 = get_failed_logo_channels_inner(&conn, Some("s1")).unwrap();
+        assert_eq!(failed_s1.len(), 2);
+        assert_eq!(failed_s1[0].url, "https://broken.example.com/404.png");
+        assert_eq!(failed_s1[0].reason, "HTTP hiba: 404 Not Found");
+        assert_eq!(failed_s1[0].status_code, Some(404));
+        assert_eq!(failed_s1[0].channels.len(), 1);
+        assert_eq!(failed_s1[0].channels[0].name, "Alpha TV");
+
+        assert_eq!(failed_s1[1].url, "https://broken.example.com/invalid.png");
+        assert_eq!(failed_s1[1].channels[0].name, "Beta Custom");
+
+        // All sources query groups c1 (s1) and c5 (s2) under the same broken URL
+        let failed_all = get_failed_logo_channels_inner(&conn, None).unwrap();
+        assert_eq!(failed_all.len(), 2);
+        assert_eq!(failed_all[0].url, "https://broken.example.com/404.png");
+        assert_eq!(failed_all[0].channels.len(), 2);
+
+        // Delete only 404.png in s1: clears c1, keeps c5 in s2 and keeps failed_logo_cache entry for s2
+        let cleared_s1 = clear_specific_channel_logo_urls_in_conn(
+            &conn,
+            &["https://broken.example.com/404.png".to_string()],
+            Some("s1"),
+        )
+        .unwrap();
+        assert_eq!(cleared_s1, 1);
+
+        let failed_s1_after = get_failed_logo_channels_inner(&conn, Some("s1")).unwrap();
+        assert_eq!(failed_s1_after.len(), 1);
+        assert_eq!(failed_s1_after[0].url, "https://broken.example.com/invalid.png");
+
+        let failed_s2_after = get_failed_logo_channels_inner(&conn, Some("s2")).unwrap();
+        assert_eq!(failed_s2_after.len(), 1);
+        assert_eq!(failed_s2_after[0].url, "https://broken.example.com/404.png");
+
+        // Working logo URL on c3 is completely untouched
+        let c3_icon: String = conn
+            .query_row(
+                "SELECT icon FROM channels WHERE source_id = 's1' AND id = 'c3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(c3_icon, "https://ok.example.com/good.png");
+
+        // Delete remaining broken URLs across all sources (including whitespace trimming on custom_icon)
+        let cleared_rest = clear_specific_channel_logo_urls_in_conn(
+            &conn,
+            &[
+                "https://broken.example.com/invalid.png".to_string(),
+                "https://broken.example.com/404.png".to_string(),
+            ],
+            Some("__ALL_SOURCES__"),
+        )
+        .unwrap();
+        assert_eq!(cleared_rest, 2); // c2 (s1) and c5 (s2)
+
+        // Custom name and favorite flag on c2 are preserved
+        let (is_fav, custom_icon, custom_name): (i64, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT is_favorite, custom_icon, custom_name FROM channel_user_settings WHERE source_id = 's1' AND channel_id = 'c2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(is_fav, 1);
+        assert_eq!(custom_icon, None);
+        assert_eq!(custom_name.as_deref(), Some("Beta Custom"));
+
+        // Both deleted URLs are also pruned from failed_logo_cache since no channel references them
+        let remaining_neg: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM images_db.failed_logo_cache WHERE url IN ('https://broken.example.com/404.png', 'https://broken.example.com/invalid.png')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_neg, 0);
     }
 
     #[test]

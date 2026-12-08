@@ -791,6 +791,22 @@
                 <div class="logo-status-text" id="logosStatusText">Keresés folyamatban...</div>
               </div>
 
+              <div class="logos-failed-container u-hidden" id="logosCacheFailedContainer">
+                <div class="logos-failed-header">
+                  <div class="logos-failed-title-group">
+                    <h4 id="logosCacheFailedTitle" data-i18n="logos_cache_failed_title">Sikertelen logó gyorsítótárazás</h4>
+                    <span class="logos-failed-summary" id="logosCacheFailedSummary"></span>
+                  </div>
+                  <div class="logos-failed-actions">
+                    <button type="button" class="btn btn-red btn-small" id="deleteAllFailedLogoUrlsBtn">
+                      <span data-icon="trash" data-icon-size="14"></span>
+                      <span data-i18n="btn_delete_all_failed_logo_urls">Összes sikertelen URL törlése</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="logos-failed-list custom-scroll" id="logosCacheFailedList"></div>
+              </div>
+
               <div class="logos-results-container u-hidden" id="logosResultsContainer">
                 <h4 id="logosResultsTitle" data-i18n="logos_results_title">Eredmények</h4>
                 <div class="logos-results-summary" id="logosResultsSummary"></div>
