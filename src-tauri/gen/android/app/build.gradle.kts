@@ -168,3 +168,21 @@ dependencies {
 }
 
 apply(from = file("tauri.build.gradle.kts"))
+
+val releaseApkVersionName = resolvedVersionName
+val releaseApkVariants = listOf(
+    "arm64" to "assembleArm64Release",
+    "universal" to "assembleUniversalRelease",
+)
+
+releaseApkVariants.forEach { (abi, assembleTaskName) ->
+    val copyTask = tasks.register<Copy>("copyReleaseApk_${abi}") {
+        val apkDir = layout.buildDirectory.dir("outputs/apk/$abi/release")
+        from(apkDir.map { it.file("app-$abi-release.apk") })
+        into(apkDir)
+        rename("app-$abi-release.apk", "epg-viewer-$releaseApkVersionName-$abi-release.apk")
+    }
+    tasks.matching { it.name == assembleTaskName }.configureEach {
+        finalizedBy(copyTask)
+    }
+}
