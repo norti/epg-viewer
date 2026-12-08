@@ -65,6 +65,7 @@ export const state = {
   favoritesSet: new Set(),
   settings: {},
   downloadingSources: new Set(),
+  deletingSources: new Set(),
   isUpdatingAllSources: false,
   settingsEpgDirty: false,
 };

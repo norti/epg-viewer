@@ -2,6 +2,8 @@ import assert from "node:assert";
 import {
   saveExportedText,
   readImportedText,
+  summarizeSettingsBackup,
+  summarizeChannelDataImport,
 } from "../application/settings-io-helper.js";
 
 async function runTests() {
@@ -81,6 +83,44 @@ async function runTests() {
       content: "h1;h2\n1;2",
       name: "ch.csv",
     });
+  }
+
+  // 4. summarizeSettingsBackup & summarizeChannelDataImport compute exact counts
+  {
+    const summary = summarizeSettingsBackup({
+      exportedAt: "2026-12-08 10:00:00",
+      sources: [{ id: "s1" }, { id: "s2" }],
+      favorites: ["Show A", "Show B"],
+      channelUserSettings: [
+        { sourceId: "s1", channelId: "c1", isFavorite: true, isHidden: false, customIcon: "https://a/1.png", customName: "Custom 1" },
+        { sourceId: "s1", channelId: "c2", isFavorite: false, isHidden: true, customIcon: "  ", customName: null },
+      ],
+      channelOrders: [
+        { sourceId: "s1", channelId: "c1", position: 0 },
+        { sourceId: "s1", channelId: "c3", position: 1 },
+        { sourceId: "__ALL_FAVORITES__", channelId: "s1::c1", position: 0 },
+      ],
+      channelSortPresets: [{ id: 1, name: "P1" }],
+      settings: { language: "hungarian", tmdb_secure_key: "hidden", update_last_checked: "1" },
+    });
+    assert.deepStrictEqual(summary, {
+      sourcesCount: 2,
+      channelDataCount: 4, // c1, c2, c3 + 1 preset (excludes __ALL_FAVORITES__)
+      logoUrlsCount: 1,
+      favoriteChannelsCount: 1,
+      favoriteProgrammesCount: 2,
+      appSettingsCount: 1, // excludes tmdb_secure_key & update_last_checked
+      presetsCount: 1,
+      exportedAt: "2026-12-08 10:00:00",
+    });
+
+    const csvSummary = summarizeChannelDataImport([
+      { sourceId: "s1", channelId: "c1", isFavorite: 1, isHidden: 0, position: 0, customIcon: "https://a/1.png", customName: null },
+      { sourceId: "s1", channelId: "c2", isFavorite: 0, isHidden: 1, position: null, customIcon: null, customName: "Two" },
+    ]);
+    assert.strictEqual(csvSummary.channelDataCount, 2);
+    assert.strictEqual(csvSummary.logoUrlsCount, 1);
+    assert.strictEqual(csvSummary.favoriteChannelsCount, 1);
   }
 
   console.log("All settings-io-helper tests passed!");

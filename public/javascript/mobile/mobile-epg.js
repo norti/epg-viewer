@@ -147,20 +147,42 @@ export function updateMobileChannelBar() {
   const nextBtn = document.getElementById("mobileNextChannelBtn");
 
   if (pickerLogo) {
-    pickerLogo.innerHTML = "";
-    const logoSrc = ch.cachedIcon || "";
-    if (logoSrc) {
-      const img = appendSafeImage(pickerLogo, logoSrc, {
+    const mountPickerLogo = (src) => {
+      pickerLogo.innerHTML = "";
+      const img = appendSafeImage(pickerLogo, src, {
         className: "mobile-channel-bar-img",
       });
       if (!img) {
         pickerLogo.innerHTML = iconHtml("device-tv", 18);
+        return;
       }
+      img.onerror = () => {
+        img.onerror = null;
+        pickerLogo.innerHTML = iconHtml("device-tv", 18);
+        if (!ch._logoRetried) {
+          ch._logoRetried = true;
+          ch.cachedIcon = null;
+          ensureChannelLogoCached(
+            ch,
+            (freshSrc) => {
+              if (getActiveMobileChannel()?.id === ch.id && freshSrc) {
+                mountPickerLogo(freshSrc);
+              }
+            },
+            { forceRetry: true },
+          );
+        }
+      };
+    };
+
+    const logoSrc = ch.cachedIcon || "";
+    if (logoSrc) {
+      mountPickerLogo(logoSrc);
     } else {
       pickerLogo.innerHTML = iconHtml("device-tv", 18);
-      ensureChannelLogoCached(ch, () => {
-        if (getActiveMobileChannel()?.id === ch.id) {
-          updateMobileChannelBar();
+      ensureChannelLogoCached(ch, (cachedSrc) => {
+        if (getActiveMobileChannel()?.id === ch.id && cachedSrc) {
+          mountPickerLogo(cachedSrc);
         }
       });
     }

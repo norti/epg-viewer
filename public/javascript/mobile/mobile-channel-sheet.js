@@ -148,25 +148,41 @@ function updateSheetVirtualWindow() {
 
       const logoWrap = document.createElement("div");
       logoWrap.className = "mobile-channel-row-logo";
-      const logoSrc = ch.cachedIcon || "";
-      if (logoSrc) {
-        const img = appendSafeImage(logoWrap, logoSrc, {
+      const mountRowLogo = (src) => {
+        logoWrap.innerHTML = "";
+        const img = appendSafeImage(logoWrap, src, {
           className: "mobile-channel-row-img",
         });
         if (!img) {
           logoWrap.innerHTML = iconHtml("device-tv", 20);
+          return;
         }
+        img.onerror = () => {
+          img.onerror = null;
+          logoWrap.innerHTML = iconHtml("device-tv", 20);
+          if (!ch._logoRetried) {
+            ch._logoRetried = true;
+            ch.cachedIcon = null;
+            ensureChannelLogoCached(
+              ch,
+              (freshSrc) => {
+                if (logoWrap.isConnected && freshSrc) {
+                  mountRowLogo(freshSrc);
+                }
+              },
+              { forceRetry: true },
+            );
+          }
+        };
+      };
+      const logoSrc = ch.cachedIcon || "";
+      if (logoSrc) {
+        mountRowLogo(logoSrc);
       } else {
         logoWrap.innerHTML = iconHtml("device-tv", 20);
         ensureChannelLogoCached(ch, (cachedSrc) => {
           if (logoWrap.isConnected && cachedSrc) {
-            logoWrap.innerHTML = "";
-            const img = appendSafeImage(logoWrap, cachedSrc, {
-              className: "mobile-channel-row-img",
-            });
-            if (!img) {
-              logoWrap.innerHTML = iconHtml("device-tv", 20);
-            }
+            mountRowLogo(cachedSrc);
           }
         });
       }

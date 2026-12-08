@@ -5,7 +5,7 @@ use crate::google::calendar::{
     CalendarSyncResult, TrackedCalendarEvent,
 };
 use crate::trakt::secret::default_secret_store;
-use crate::{set_setting_in_conn, AppState};
+use crate::{set_setting_in_conn, summarize_backup_data, AppState, RestoreOptions};
 use serde::Serialize;
 
 #[derive(Serialize, Debug)]
@@ -42,6 +42,10 @@ pub struct DriveBackupPreview {
     pub app_version: String,
     pub settings_count: usize,
     pub sources_count: usize,
+    pub channel_data_count: usize,
+    pub logo_urls_count: usize,
+    pub favorite_channels_count: usize,
+    pub favorite_programmes_count: usize,
     pub favorites_count: usize,
     pub presets_count: usize,
 }
@@ -132,20 +136,28 @@ pub async fn google_load_from_drive(
     state: tauri::State<'_, AppState>,
 ) -> Result<DriveBackupPreview, String> {
     let payload = google::drive::load_and_stage_from_drive(&state).await?;
+    let counts = summarize_backup_data(&payload.backup);
     Ok(DriveBackupPreview {
         timestamp: payload.timestamp,
         client_name: payload.client_name,
         app_version: payload.app_version,
-        settings_count: payload.backup.settings.len(),
-        sources_count: payload.backup.sources.len(),
-        favorites_count: payload.backup.favorites.len(),
-        presets_count: payload.backup.channel_sort_presets.len(),
+        settings_count: counts.app_settings_count,
+        sources_count: counts.sources_count,
+        channel_data_count: counts.channel_data_count,
+        logo_urls_count: counts.logo_urls_count,
+        favorite_channels_count: counts.favorite_channels_count,
+        favorite_programmes_count: counts.favorite_programmes_count,
+        favorites_count: counts.favorite_programmes_count,
+        presets_count: counts.presets_count,
     })
 }
 
 #[tauri::command]
-pub async fn google_apply_drive_data(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    google::drive::apply_staged_drive_data(&state).await
+pub async fn google_apply_drive_data(
+    state: tauri::State<'_, AppState>,
+    options: Option<RestoreOptions>,
+) -> Result<(), String> {
+    google::drive::apply_staged_drive_data(&state, options.unwrap_or_default()).await
 }
 
 #[tauri::command]

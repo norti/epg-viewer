@@ -7,11 +7,17 @@ import {
   shareTextFile,
   setSyncWakeLock,
 } from "./platform.js";
-import { saveExportedText, readImportedText } from "./settings-io-helper.js";
+import {
+  saveExportedText,
+  readImportedText,
+  summarizeSettingsBackup,
+  summarizeChannelDataImport,
+} from "./settings-io-helper.js";
 import {
   iconHtml,
   showConfirm,
   showAlert,
+  showRestoreOptionsModal,
   formatByteSize,
   setExportImportStatus,
 } from "./ui.js";
@@ -150,28 +156,75 @@ function desktopDownloadText(fileName, mimeType, content) {
   URL.revokeObjectURL(url);
 }
 
-async function applyImportedSettingsJson(text) {
+async function applyImportedSettingsJson(text, fileName = "") {
   const backup = JSON.parse(text);
-  await invoke("import_settings", { backup });
+  if (!backup || typeof backup !== "object" || Array.isArray(backup)) {
+    throw new Error("Érvénytelen biztonsági mentés formátum.");
+  }
+
+  const counts = summarizeSettingsBackup(backup);
+  const options = await showRestoreOptionsModal({
+    mode: "full",
+    sourceLabel: fileName || t("restore_source_local_file"),
+    timestamp: counts.exportedAt || "",
+    counts,
+  });
+  if (!options) {
+    setExportImportStatus(
+      "settingsDataStatus",
+      t("restore_cancelled"),
+      "info",
+    );
+    return;
+  }
+
+  setExportImportStatus(
+    "settingsDataStatus",
+    t("status_importing"),
+    "loading",
+  );
+  await invoke("import_settings", { backup, options });
   setExportImportStatus(
     "settingsDataStatus",
     t("alert_import_success"),
     "success",
   );
   await showAlert(t("alert_success_title"), t("alert_import_success"));
-  clearChannelLogoPreviewCache();
-  invalidateChannelOrderCache();
-  invalidateEpgSourceCache();
-  await refreshSourcesFromDb();
-  setFavoritesList(await invoke("get_favorites"));
-  state.settings = await invoke("get_settings");
-  if (isAndroid()) {
-    state.currentLayout = "vertical";
+
+  const touchedChannelsOrSources =
+    options.sources ||
+    options.channelData ||
+    options.logoUrls ||
+    options.favoriteChannels;
+  if (touchedChannelsOrSources) {
+    clearChannelLogoPreviewCache();
+    invalidateChannelOrderCache();
+    invalidateEpgSourceCache();
+    await refreshSourcesFromDb();
   }
-  await fetchEPG({ forceReload: true });
-  refreshFavoritesModalIfOpen();
-  await renderChannelOrderList();
-  ensureRestoredLogosCached();
+  if (options.favoriteProgrammes) {
+    setFavoritesList(await invoke("get_favorites"));
+    refreshFavoritesModalIfOpen();
+  }
+  if (options.appSettings) {
+    state.settings = await invoke("get_settings");
+    if (isAndroid()) {
+      state.currentLayout = "vertical";
+    }
+    await setLanguage(state.settings.language || "hungarian", {
+      persist: false,
+      notify: true,
+    });
+  }
+  if (touchedChannelsOrSources || options.favoriteProgrammes || options.appSettings) {
+    await fetchEPG({ forceReload: true });
+  }
+  if (touchedChannelsOrSources) {
+    await renderChannelOrderList();
+  }
+  if (options.logoUrls || options.sources) {
+    ensureRestoredLogosCached();
+  }
 }
 
 function initSettingsExportHandlers() {
@@ -260,8 +313,7 @@ function initSettingsExportHandlers() {
           mimeTypes: ["application/json", "text/plain", "*/*"],
         });
         if (res.cancelled) return;
-        setExportImportStatus("settingsDataStatus", t("status_importing"), "loading");
-        await applyImportedSettingsJson(res.content);
+        await applyImportedSettingsJson(res.content, res.name);
       } catch (err) {
         setExportImportStatus("settingsDataStatus", t("alert_import_error"), "error");
         await showAlert(t("alert_error_title"), t("alert_import_error") + ": " + err);
@@ -273,13 +325,8 @@ function initSettingsExportHandlers() {
     const file = e.target.files[0];
     if (!file) return;
     try {
-      setExportImportStatus(
-        "settingsDataStatus",
-        t("status_importing"),
-        "loading",
-      );
       const text = await file.text();
-      await applyImportedSettingsJson(text);
+      await applyImportedSettingsJson(text, file.name);
     } catch (err) {
       setExportImportStatus(
         "settingsDataStatus",
@@ -486,12 +533,33 @@ async function applyImportedChannelText(text, fileName = "") {
     });
   }
 
+  const counts = summarizeChannelDataImport(channels);
+  const options = await showRestoreOptionsModal({
+    mode: "channels",
+    sourceLabel: fileName || t("restore_source_channel_file"),
+    counts,
+  });
+  if (!options) {
+    setExportImportStatus(
+      "channelDataStatus",
+      t("restore_cancelled"),
+      "info",
+    );
+    return;
+  }
+
+  setExportImportStatus(
+    "channelDataStatus",
+    t("status_importing"),
+    "loading",
+  );
   await invoke("import_channel_data", {
     data: {
       version: 1,
       exportedAt: new Date().toISOString(),
       channels,
     },
+    options,
   });
   setExportImportStatus(
     "channelDataStatus",
@@ -508,7 +576,9 @@ async function applyImportedChannelText(text, fileName = "") {
   await refreshSourcesFromDb();
   await fetchEPG({ forceReload: true });
   await renderChannelOrderList();
-  ensureRestoredLogosCached();
+  if (options.logoUrls) {
+    ensureRestoredLogosCached();
+  }
 }
 
 function initChannelExportImportHandlers() {
@@ -592,7 +662,6 @@ function initChannelExportImportHandlers() {
           mimeTypes: ["text/csv", "text/comma-separated-values", "application/json", "text/plain", "*/*"],
         });
         if (res.cancelled) return;
-        setExportImportStatus("channelDataStatus", t("status_importing"), "loading");
         await applyImportedChannelText(res.content, res.name);
       } catch (err) {
         setExportImportStatus("channelDataStatus", t("alert_channel_import_error"), "error");
@@ -605,11 +674,6 @@ function initChannelExportImportHandlers() {
     const file = e.target.files[0];
     if (!file) return;
     try {
-      setExportImportStatus(
-        "channelDataStatus",
-        t("status_importing"),
-        "loading",
-      );
       const text = await file.text();
       await applyImportedChannelText(text, file.name);
     } catch (err) {

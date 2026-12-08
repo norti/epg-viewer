@@ -2643,6 +2643,25 @@ body.platform-android .source-url {
   overflow-wrap: anywhere;
 }
 
+body.platform-android .restore-options-dialog {
+  width: calc(100vw - 24px);
+  max-height: 82dvh;
+}
+
+body.platform-android .restore-options-list {
+  max-height: 44dvh;
+}
+
+body.platform-android .restore-option-row {
+  min-height: 48px;
+  padding: 11px 12px;
+}
+
+body.platform-android .restore-option-checkbox {
+  width: 20px;
+  height: 20px;
+}
+
 /* Channels Tab (Option A: Touch Arrow Ordering & Smooth Scroll) */
 body.platform-android .channels-source-row,
 body.platform-android .channels-presets-row,

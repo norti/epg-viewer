@@ -327,6 +327,16 @@ export async function openMissingLogosModal(sourceId, onStatsChanged) {
 
 let isAutoMatchRunning = false;
 let isLogoCachingRunning = false;
+let activeLogosTabUpdateStats = null;
+
+export function refreshLogoStatsIfVisible() {
+  if (
+    typeof activeLogosTabUpdateStats === "function" &&
+    document.getElementById("tabPaneLogos")?.classList.contains("active")
+  ) {
+    activeLogosTabUpdateStats().catch(() => {});
+  }
+}
 
 export async function loadChannelLogosTab() {
   const select = document.getElementById("logoSourceSelect");
@@ -400,6 +410,7 @@ export async function loadChannelLogosTab() {
       console.error("Hiba a statisztika lekérésekor:", e);
     }
   };
+  activeLogosTabUpdateStats = updateStats;
 
   select.onchange = () => {
     if (isAutoMatchRunning || isLogoCachingRunning) return;
@@ -438,10 +449,14 @@ export async function loadChannelLogosTab() {
       const targetSource =
         select.value === "__ALL_SOURCES__" ? null : select.value;
 
+      // Stop any background restore-logo caching so it cannot race with manual caching
+      restoreLogoCacheSeq++;
+
       let uncachedList = [];
       try {
         uncachedList = await invoke("get_uncached_logo_channels", {
           sourceId: targetSource,
+          includeFailed: true,
         });
       } catch (err) {
         await showAlert(
@@ -470,10 +485,21 @@ export async function loadChannelLogosTab() {
       let doneCount = 0;
       let wasStopped = false;
       const totalCount = uncachedList.length;
-      let currentWithLogo = parseInt(statsWith.textContent, 10) || 0;
-      let currentUncached =
-        (statsUncached ? parseInt(statsUncached.textContent, 10) : NaN) ||
-        totalCount;
+
+      // Deduplicate downloads by URL while keeping exact per-channel counts
+      const urlGroups = [];
+      const urlGroupMap = new Map();
+      for (const item of uncachedList) {
+        const cleanUrl = (item?.logoUrl || "").trim();
+        if (!cleanUrl) continue;
+        let group = urlGroupMap.get(cleanUrl);
+        if (!group) {
+          group = { url: cleanUrl, items: [] };
+          urlGroupMap.set(cleanUrl, group);
+          urlGroups.push(group);
+        }
+        group.items.push(item);
+      }
 
       try {
         progressContainer.classList.remove("u-hidden");
@@ -488,34 +514,35 @@ export async function loadChannelLogosTab() {
         });
 
         const BATCH_SIZE = 4;
-        for (let i = 0; i < totalCount; i += BATCH_SIZE) {
+        for (let i = 0; i < urlGroups.length; i += BATCH_SIZE) {
           if (!isLogoCachingRunning) {
             wasStopped = true;
             break;
           }
-          const batch = uncachedList.slice(i, i + BATCH_SIZE);
-          let lastChannelName = batch[batch.length - 1]?.name || "";
+          const batch = urlGroups.slice(i, i + BATCH_SIZE);
+          let lastChannelName =
+            batch[batch.length - 1]?.items[0]?.name || "";
           await Promise.all(
-            batch.map(async (item) => {
+            batch.map(async (group) => {
               if (!isLogoCachingRunning) return;
+              const groupLen = group.items.length;
               try {
-                const uri = await invoke("cache_logo", { url: item.logoUrl });
+                const uri = await invoke("cache_logo", {
+                  url: group.url,
+                  forceRetry: true,
+                });
                 if (uri) {
-                  cachedCount++;
-                  currentWithLogo++;
-                  currentUncached = Math.max(0, currentUncached - 1);
-                  statsWith.textContent = currentWithLogo;
-                  if (statsUncached) {
-                    statsUncached.textContent = currentUncached;
-                  }
+                  resolvedChannelLogoCache.set(group.url, uri);
+                  cachedCount += groupLen;
                 } else {
-                  failedCount++;
+                  failedCount += groupLen;
                 }
               } catch (_) {
-                failedCount++;
+                failedCount += groupLen;
               } finally {
-                doneCount++;
-                lastChannelName = item.name || lastChannelName;
+                doneCount += groupLen;
+                lastChannelName =
+                  group.items[groupLen - 1]?.name || lastChannelName;
               }
             }),
           );
@@ -530,6 +557,7 @@ export async function loadChannelLogosTab() {
             cached: cachedCount,
             failed: failedCount,
           });
+          await updateStats();
         }
 
         progressFill.style.width = "100%";
@@ -690,6 +718,9 @@ export async function loadChannelLogosTab() {
     const targetSource =
       select.value === "__ALL_SOURCES__" ? null : select.value;
 
+    // Stop any background restore-logo caching so it cannot race with auto-match
+    restoreLogoCacheSeq++;
+
     let missingChannels = [];
     try {
       missingChannels = await invoke("get_missing_logo_channels", {
@@ -708,6 +739,7 @@ export async function loadChannelLogosTab() {
       return;
     }
 
+    await updateStats();
     setButtonRunningState(true);
     if (isAndroid()) {
       setSyncWakeLock(true).catch(() => {});
@@ -785,11 +817,15 @@ export async function loadChannelLogosTab() {
         if (match) {
           matchedList.push(match);
 
-          // Keresési fázisban még csak az URL került beállításra, letöltés a 3. lépésben történik
-          currentUncached++;
           currentMissing = Math.max(0, currentMissing - 1);
-          if (statsUncached) {
-            statsUncached.textContent = currentUncached;
+          if (match.cachedData) {
+            currentWithLogo++;
+            statsWith.textContent = currentWithLogo;
+          } else {
+            currentUncached++;
+            if (statsUncached) {
+              statsUncached.textContent = currentUncached;
+            }
           }
           statsMissing.textContent = currentMissing;
 
@@ -810,6 +846,13 @@ export async function loadChannelLogosTab() {
         round2Channels.push(ch);
       }
     }
+
+    await updateStats();
+    currentWithLogo = parseInt(statsWith.textContent, 10) || currentWithLogo;
+    currentUncached =
+      (statsUncached ? parseInt(statsUncached.textContent, 10) : NaN) ||
+      currentUncached;
+    currentMissing = parseInt(statsMissing.textContent, 10) || 0;
 
     // 2.b LÉPÉS: 2. KÖR - Online keresés a Wikimédián a GitHubon nem talált logókhoz
     if (round2Channels.length > 0 && includeWiki && isAutoMatchRunning) {
@@ -849,10 +892,15 @@ export async function loadChannelLogosTab() {
           if (match) {
             matchedList.push(match);
 
-            currentUncached++;
             currentMissing = Math.max(0, currentMissing - 1);
-            if (statsUncached) {
-              statsUncached.textContent = currentUncached;
+            if (match.cachedData) {
+              currentWithLogo++;
+              statsWith.textContent = currentWithLogo;
+            } else {
+              currentUncached++;
+              if (statsUncached) {
+                statsUncached.textContent = currentUncached;
+              }
             }
             statsMissing.textContent = currentMissing;
 
@@ -881,56 +929,75 @@ export async function loadChannelLogosTab() {
       failedCount += round2Channels.length;
     }
 
-    // 3. LÉPÉS: Amint végzett a kereséssel, letölti és gyorstárazza a logókat (5 párhuzamos batch-ben)
-    if (matchedList.length > 0 && isAutoMatchRunning) {
+    // 3. LÉPÉS: Amint végzett a kereséssel, letölti és gyorstárazza az újonnan talált, még nem cache-elt logókat
+    const itemsToDownload = matchedList.filter((m) => !m.cachedData);
+    await updateStats();
+    if (itemsToDownload.length > 0 && isAutoMatchRunning) {
       statusText.textContent = (
         t("logos_search_phase_done") ||
         "Keresés kész. {count} logó letöltése folyamatban..."
-      ).replace("{count}", matchedList.length);
+      ).replace("{count}", itemsToDownload.length);
       progressFill.style.width = "0%";
 
-      const batchSize = 5;
+      // URL alapú deduplikáció: azonos logót egyszer töltünk le, minden érintett csatornán frissítjük
+      const dlGroups = [];
+      const dlGroupMap = new Map();
+      for (const item of itemsToDownload) {
+        const cleanUrl = (item.logoUrl || "").trim();
+        if (!cleanUrl) continue;
+        let grp = dlGroupMap.get(cleanUrl);
+        if (!grp) {
+          grp = { url: cleanUrl, items: [] };
+          dlGroupMap.set(cleanUrl, grp);
+          dlGroups.push(grp);
+        }
+        grp.items.push(item);
+      }
+
+      const batchSize = 4;
       let completedDownloads = 0;
-      for (let j = 0; j < matchedList.length; j += batchSize) {
+      for (let j = 0; j < dlGroups.length; j += batchSize) {
         if (!isAutoMatchRunning) {
           wasStopped = true;
           break;
         }
 
-        const batch = matchedList.slice(j, j + batchSize);
+        const batch = dlGroups.slice(j, j + batchSize);
         await Promise.all(
-          batch.map(async (item) => {
+          batch.map(async (grp) => {
             if (!isAutoMatchRunning) return;
             try {
-              const dataUri = await invoke("cache_logo", { url: item.logoUrl });
-              item.cachedData = dataUri;
+              const dataUri = await invoke("cache_logo", {
+                url: grp.url,
+                forceRetry: true,
+              });
               if (dataUri) {
-                currentWithLogo++;
-                currentUncached = Math.max(0, currentUncached - 1);
-                statsWith.textContent = currentWithLogo;
-                if (statsUncached) {
-                  statsUncached.textContent = currentUncached;
-                }
+                resolvedChannelLogoCache.set(grp.url, dataUri);
+              }
+              for (const item of grp.items) {
+                item.cachedData = dataUri || null;
               }
             } catch (dlErr) {
-              console.warn("Hiba a logó letöltésekor:", item.logoUrl, dlErr);
+              console.warn("Hiba a logó letöltésekor:", grp.url, dlErr);
             } finally {
-              completedDownloads++;
+              completedDownloads += grp.items.length;
               const dlPercent = Math.round(
-                (completedDownloads / matchedList.length) * 100,
+                (completedDownloads / itemsToDownload.length) * 100,
               );
               progressFill.style.width = dlPercent + "%";
+              const lastItem = grp.items[grp.items.length - 1];
               const dlMsg = (
                 t("logos_downloading_progress") ||
                 "Logók letöltése: [{current}/{total}] {channel}..."
               )
                 .replace("{current}", completedDownloads)
-                .replace("{total}", matchedList.length)
-                .replace("{channel}", item.channelName);
+                .replace("{total}", itemsToDownload.length)
+                .replace("{channel}", lastItem?.channelName || "");
               statusText.textContent = dlMsg;
             }
           }),
         );
+        await updateStats();
       }
     }
 
@@ -962,22 +1029,30 @@ export async function loadChannelLogosTab() {
       invalidateEpgSourceCache(targetSource);
     }
     if (state.epgData && state.epgData.channels && matchedList.length > 0) {
-      matchedList.forEach((m) => {
-        const liveCh = state.epgData.channels.find(
-          (c) => c.id === m.channelId || c.id.endsWith("::" + m.channelId),
+      const matchesEpgChannel = (c, m) => {
+        const sameSource =
+          !m.sourceId ||
+          (c.sourceId ? c.sourceId === m.sourceId : state.currentSourceId === m.sourceId);
+        return (
+          sameSource &&
+          (c.id === m.channelId ||
+            (m.sourceId && c.id === `${m.sourceId}::${m.channelId}`))
         );
+      };
+      matchedList.forEach((m) => {
+        const liveCh = state.epgData.channels.find((c) => matchesEpgChannel(c, m));
         if (liveCh) {
           liveCh.customIcon = m.logoUrl;
-          liveCh.cachedIcon = m.cachedData || m.logoUrl;
+          liveCh.cachedIcon = m.cachedData || null;
           liveCh.iconFailed = false;
         }
         if (state.epgData.rawChannels) {
-          const rawCh = state.epgData.rawChannels.find(
-            (c) => c.id === m.channelId || c.id.endsWith("::" + m.channelId),
+          const rawCh = state.epgData.rawChannels.find((c) =>
+            matchesEpgChannel(c, m),
           );
           if (rawCh) {
             rawCh.customIcon = m.logoUrl;
-            rawCh.cachedIcon = m.cachedData || m.logoUrl;
+            rawCh.cachedIcon = m.cachedData || null;
             rawCh.iconFailed = false;
           }
         }
@@ -1207,7 +1282,7 @@ function pumpLogoCacheQueue() {
   while (activeLogoCacheJobs < MAX_CONCURRENT_LOGO_CACHE && logoCacheQueue.length > 0) {
     const job = logoCacheQueue.shift();
     activeLogoCacheJobs++;
-    invoke("cache_logo", { url: job.url })
+    invoke("cache_logo", { url: job.url, forceRetry: !!job.forceRetry })
       .then((res) => job.resolve(res || null))
       .catch(() => job.resolve(null))
       .finally(() => {
@@ -1217,15 +1292,17 @@ function pumpLogoCacheQueue() {
   }
 }
 
-function enqueueLogoCacheRequest(url) {
-  if (resolvedChannelLogoCache.has(url)) {
+function enqueueLogoCacheRequest(url, options = {}) {
+  const forceRetry = !!options.forceRetry;
+  const bypassMemoryCache = !!options.bypassMemoryCache;
+  if (!bypassMemoryCache && resolvedChannelLogoCache.has(url)) {
     return Promise.resolve(resolvedChannelLogoCache.get(url));
   }
-  if (pendingChannelLogoPromises.has(url)) {
+  if (!forceRetry && pendingChannelLogoPromises.has(url)) {
     return pendingChannelLogoPromises.get(url);
   }
   const p = new Promise((resolve) => {
-    logoCacheQueue.push({ url, resolve });
+    logoCacheQueue.push({ url, forceRetry, resolve });
     pumpLogoCacheQueue();
   })
     .then((dataUri) => {
@@ -1235,7 +1312,9 @@ function enqueueLogoCacheRequest(url) {
       return dataUri;
     })
     .finally(() => {
-      pendingChannelLogoPromises.delete(url);
+      if (pendingChannelLogoPromises.get(url) === p) {
+        pendingChannelLogoPromises.delete(url);
+      }
     });
   pendingChannelLogoPromises.set(url, p);
   return p;
@@ -1256,7 +1335,10 @@ export function ensureChannelLogoCached(ch, onResolved, options = {}) {
     return;
   }
 
-  enqueueLogoCacheRequest(rawUrl).then((dataUri) => {
+  enqueueLogoCacheRequest(rawUrl, {
+    forceRetry: !!options.forceRetry,
+    bypassMemoryCache: !!options.forceRetry,
+  }).then((dataUri) => {
     const currentUrl = (ch.customIcon || ch.icon || "").trim();
     if (currentUrl !== rawUrl) return;
     if (dataUri) {
@@ -1273,35 +1355,56 @@ let restoreLogoCacheSeq = 0;
 
 export async function ensureRestoredLogosCached() {
   const seq = ++restoreLogoCacheSeq;
+  let wakeLockAcquired = false;
   try {
-    const uncached = await invoke("get_uncached_logo_channels", { sourceId: null });
-    if (seq !== restoreLogoCacheSeq || !Array.isArray(uncached) || uncached.length === 0) {
+    const rawUrls = await invoke("get_restored_uncached_logo_urls");
+    if (
+      seq !== restoreLogoCacheSeq ||
+      isLogoCachingRunning ||
+      isAutoMatchRunning ||
+      !Array.isArray(rawUrls) ||
+      rawUrls.length === 0
+    ) {
       return;
     }
 
     const uniqueUrls = Array.from(
       new Set(
-        uncached
-          .map((item) => (item?.logoUrl || "").trim())
+        rawUrls
+          .map((u) => (typeof u === "string" ? u.trim() : ""))
           .filter((u) => u.startsWith("http://") || u.startsWith("https://")),
       ),
     );
     if (uniqueUrls.length === 0) return;
 
+    if (isAndroid()) {
+      await setSyncWakeLock(true).catch(() => {});
+      wakeLockAcquired = true;
+    }
+
     let cachedAny = false;
     const BATCH_SIZE = 4;
+    let batchesDone = 0;
     for (let i = 0; i < uniqueUrls.length; i += BATCH_SIZE) {
-      if (seq !== restoreLogoCacheSeq) return;
+      if (seq !== restoreLogoCacheSeq || isLogoCachingRunning || isAutoMatchRunning) {
+        return;
+      }
       const batch = uniqueUrls.slice(i, i + BATCH_SIZE);
       const results = await Promise.all(
-        batch.map((url) => enqueueLogoCacheRequest(url)),
+        batch.map((url) => enqueueLogoCacheRequest(url, { forceRetry: true })),
       );
       if (results.some(Boolean)) {
         cachedAny = true;
       }
+      batchesDone++;
+      if (batchesDone % 3 === 0) {
+        refreshLogoStatsIfVisible();
+      }
     }
 
-    if (seq !== restoreLogoCacheSeq || !cachedAny) return;
+    if (seq !== restoreLogoCacheSeq) return;
+    refreshLogoStatsIfVisible();
+    if (!cachedAny) return;
     invalidateChannelOrderCache();
     invalidateEpgSourceCache();
     if (state.currentSourceId) {
@@ -1309,9 +1412,14 @@ export async function ensureRestoredLogosCached() {
     }
     if (document.getElementById("settingsOverlay")?.classList.contains("active")) {
       renderChannelOrderList();
+      refreshLogoStatsIfVisible();
     }
   } catch (err) {
     console.warn("[Logos] ensureRestoredLogosCached hiba:", err);
+  } finally {
+    if (wakeLockAcquired) {
+      setSyncWakeLock(false).catch(() => {});
+    }
   }
 }
 

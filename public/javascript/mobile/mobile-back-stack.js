@@ -32,6 +32,10 @@ export function createBackHandler({
       clickButton("customPromptCancelBtn");
       return true;
     }
+    if (isOverlayActive("restoreOptionsOverlay")) {
+      clickButton("restoreOptionsCancelBtn");
+      return true;
+    }
     if (isOverlayActive("logoSearchModal")) {
       clickButton("logoSearchClose");
       return true;

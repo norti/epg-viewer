@@ -84,17 +84,21 @@ export function loadSourcesDropdown() {
     sourceSelect.appendChild(opt);
 
     const isDownloading = state.downloadingSources.has(s.id);
-    const lastDateHtml = isDownloading
-      ? `<span class="source-updating-status">${escapeHtml(t("status_updating"))}</span>`
-      : escapeHtml(
-          s.lastDownloaded
-            ? new Date(s.lastDownloaded).toLocaleString(
-                getCurrentLang() === "english" ? "en-US" : "hu-HU",
-              )
-            : t("never_updated"),
-        );
+    const isDeleting = state.deletingSources.has(s.id);
+    const lastDateHtml = isDeleting
+      ? `<span class="source-deleting-status"><span class="spinner-small"></span><span>${escapeHtml(t("status_deleting_source_db"))}</span></span>`
+      : isDownloading
+        ? `<span class="source-updating-status">${escapeHtml(t("status_updating"))}</span>`
+        : escapeHtml(
+            s.lastDownloaded
+              ? new Date(s.lastDownloaded).toLocaleString(
+                  getCurrentLang() === "english" ? "en-US" : "hu-HU",
+                )
+              : t("never_updated"),
+          );
 
     const isUpdatingAll = state.isUpdatingAllSources;
+    const isRowBusy = isDownloading || isDeleting || isUpdatingAll;
     const allCount =
       s.channelCount !== undefined && s.channelCount !== null
         ? s.channelCount
@@ -107,7 +111,7 @@ export function loadSourcesDropdown() {
       s.hiddenCount !== undefined && s.hiddenCount !== null ? s.hiddenCount : 0;
 
     const item = document.createElement("div");
-    item.className = "source-item";
+    item.className = `source-item${isDeleting ? " is-deleting" : ""}`;
     item.dataset.sourceId = s.id;
     item.innerHTML = `
                     <div class="source-row-header">
@@ -118,18 +122,18 @@ export function loadSourcesDropdown() {
                         </div>
                         <div class="source-header-actions">
                             <div class="source-reorder-btns">
-                                <button class="btn-order-arrow btn-up" title="${escapeHtml(t("btn_move_up"))}">${iconHtml("caret-up-filled", 13)}</button>
-                                <button class="btn-order-arrow btn-down" title="${escapeHtml(t("btn_move_down"))}">${iconHtml("caret-down-filled", 13)}</button>
+                                <button class="btn-order-arrow btn-up" title="${escapeHtml(t("btn_move_up"))}"${isRowBusy ? " disabled" : ""}>${iconHtml("caret-up-filled", 13)}</button>
+                                <button class="btn-order-arrow btn-down" title="${escapeHtml(t("btn_move_down"))}"${isRowBusy ? " disabled" : ""}>${iconHtml("caret-down-filled", 13)}</button>
                             </div>
                             <div class="source-actions">
-                                <button class="btn btn-green btn-source-update"${isDownloading || isUpdatingAll ? " disabled" : ""}>${escapeHtml(isDownloading ? t("status_updating") : t("btn_update"))}</button>
-                                <button class="btn btn-blue btn-source-edit"${isDownloading || isUpdatingAll ? " disabled" : ""}>${escapeHtml(t("btn_edit"))}</button>
-                                <button class="btn btn-red btn-source-delete"${isDownloading || isUpdatingAll ? " disabled" : ""}>${escapeHtml(t("btn_delete"))}</button>
+                                <button class="btn btn-green btn-source-update"${isRowBusy ? " disabled" : ""}>${escapeHtml(isDownloading ? t("status_updating") : t("btn_update"))}</button>
+                                <button class="btn btn-blue btn-source-edit"${isRowBusy ? " disabled" : ""}>${escapeHtml(t("btn_edit"))}</button>
+                                <button class="btn btn-red btn-source-delete"${isRowBusy ? " disabled" : ""}>${escapeHtml(isDeleting ? t("btn_deleting") : t("btn_delete"))}</button>
                             </div>
                         </div>
                     </div>
                     <div class="source-url" title="${escapeHtml(s.url)}">${escapeHtml(s.url)}</div>
-                    <div class="source-update-info">${escapeHtml(t("last_updated"))} ${lastDateHtml}</div>
+                    <div class="source-update-info">${isDeleting ? lastDateHtml : `${escapeHtml(t("last_updated"))} ${lastDateHtml}`}</div>
                     <div class="source-stats-row">
                         <span class="source-stat-badge source-stat-all">${escapeHtml(t("source_stat_all"))}: ${allCount}</span>
                         <span class="source-stat-badge source-stat-fav">${escapeHtml(t("source_stat_fav"))}: ${favCount}</span>
@@ -167,7 +171,7 @@ export function loadSourcesDropdown() {
     // Drag-and-drop (disabled on Android Option A in favor of ↑ / ↓ buttons & smooth scroll)
     const handle = item.querySelector(".source-drag-handle");
     handle.addEventListener("pointerdown", (e) => {
-      if (isAndroid() || e.button !== 0) return;
+      if (isAndroid() || e.button !== 0 || state.deletingSources.has(s.id)) return;
       item.classList.add("dragging");
       try {
         handle.setPointerCapture(e.pointerId);
@@ -209,6 +213,16 @@ export function loadSourcesDropdown() {
 
     sourcesList.appendChild(item);
   });
+
+  const anyDeleting = state.deletingSources.size > 0;
+  const updateAllBtnEl = document.getElementById("updateAllSourcesBtn");
+  if (updateAllBtnEl) {
+    updateAllBtnEl.disabled = anyDeleting || state.isUpdatingAllSources;
+  }
+  const clearDbBtnEl = document.getElementById("clearDbBtn");
+  if (clearDbBtnEl) {
+    clearDbBtnEl.disabled = anyDeleting || state.isUpdatingAllSources;
+  }
 
   if (!state.currentSourceId && state.sources.length > 0) {
     state.currentSourceId = "__ALL_FAVORITES__";
@@ -278,7 +292,7 @@ export function loadSourcesDropdown() {
 
 export async function downloadSource(id, options = {}) {
   const src = state.sources.find((s) => s.id === id);
-  if (!src || state.downloadingSources.has(id)) return false;
+  if (!src || state.downloadingSources.has(id) || state.deletingSources.has(id)) return false;
 
   state.downloadingSources.add(id);
   loadSourcesDropdown();
@@ -312,7 +326,8 @@ export async function downloadSource(id, options = {}) {
           sourceId: id,
         });
         const missingCnt = Number(logoStats?.missingLogoCount) || 0;
-        const uncachedCnt = Number(logoStats?.uncachedLogoCount) || 0;
+        const uncachedCnt =
+          Number(logoStats?.retryableUncachedCount ?? logoStats?.uncachedLogoCount) || 0;
         if (missingCnt > 0 || uncachedCnt > 0) {
           const accepted = await showConfirm(
             t("logo_prompt_title"),
@@ -364,7 +379,7 @@ export async function downloadSource(id, options = {}) {
 }
 
 export async function updateAllSources() {
-  if (state.isUpdatingAllSources) return;
+  if (state.isUpdatingAllSources || state.deletingSources.size > 0) return;
   if (!state.sources || state.sources.length === 0) {
     await showAlert(t("alert_warning_title"), t("no_sources_to_update"));
     return;
@@ -377,15 +392,16 @@ export async function updateAllSources() {
   const btn = document.getElementById("updateAllSourcesBtn");
   const originalText = btn ? btn.textContent : t("btn_update_all");
 
+  const sourcesToUpdate = [...state.sources];
   loadSourcesDropdown();
 
   let updatedCount = 0;
   let hasErrors = false;
 
   try {
-    for (let i = 0; i < state.sources.length; i++) {
-      const s = state.sources[i];
-      const progressLabel = `${t("btn_update_all_progress")} (${i + 1}/${state.sources.length}): ${s.name}...`;
+    for (let i = 0; i < sourcesToUpdate.length; i++) {
+      const s = sourcesToUpdate[i];
+      const progressLabel = `${t("btn_update_all_progress")} (${i + 1}/${sourcesToUpdate.length}): ${s.name}...`;
       if (btn) btn.textContent = progressLabel;
       const statusEl = document.getElementById("status");
       if (statusEl) {
@@ -400,11 +416,16 @@ export async function updateAllSources() {
       try {
         await invoke("update_source_epg", { sourceId: s.id, url: s.url });
         updatedCount++;
+        invalidateEpgSourceCache(s.id);
       } catch (err) {
         console.error(`Hiba a(z) ${s.name} forrás frissítésekor:`, err);
         hasErrors = true;
       } finally {
         state.downloadingSources.delete(s.id);
+        try {
+          state.sources = await invoke("get_sources");
+        } catch (_) {}
+        loadSourcesDropdown();
       }
     }
   } finally {
@@ -425,7 +446,7 @@ export async function updateAllSources() {
       t("alert_error_title"),
       t("status_update_all_done_errors", {
         count: updatedCount,
-        total: state.sources.length,
+        total: sourcesToUpdate.length,
       }),
     );
   } else {
@@ -464,14 +485,34 @@ export function editSource(id) {
 }
 
 export async function deleteSource(id) {
+  if (
+    state.deletingSources.has(id) ||
+    state.downloadingSources.has(id) ||
+    state.isUpdatingAllSources
+  ) {
+    return;
+  }
+
   const confirmed = await showConfirm(
     t("confirm_delete_source_title"),
     t("confirm_delete_source"),
   );
   if (!confirmed) return;
 
+  const srcName = state.sources.find((s) => s.id === id)?.name || id;
+  const statusEl = document.getElementById("status");
+  state.deletingSources.add(id);
+  loadSourcesDropdown();
+  if (statusEl) {
+    statusEl.textContent = t("status_deleting_source_bar", { name: srcName });
+  }
+  if (isAndroid()) {
+    setSyncWakeLock(true).catch(() => {});
+  }
+
   try {
     await invoke("delete_source", { sourceId: id });
+    state.deletingSources.delete(id);
     invalidateEpgSourceCache(id);
     if (document.getElementById("editSourceId")?.value === id) {
       resetSourceForm();
@@ -500,9 +541,21 @@ export async function deleteSource(id) {
       state.epgData = { channels: [], programmes: [] };
       renderEmptySourcesState();
     }
+    if (statusEl) statusEl.textContent = t("status_ready");
   } catch (err) {
+    state.deletingSources.delete(id);
+    loadSourcesDropdown();
+    if (statusEl) statusEl.textContent = t("status_error");
     console.error(err);
     await showAlert(t("alert_error_title"), err);
+  } finally {
+    if (state.deletingSources.has(id)) {
+      state.deletingSources.delete(id);
+      loadSourcesDropdown();
+    }
+    if (isAndroid()) {
+      setSyncWakeLock(false).catch(() => {});
+    }
   }
 }
 

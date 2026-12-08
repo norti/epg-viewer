@@ -913,6 +913,7 @@ async function renderSingleChannelMultiDay(
   filterText,
   isHorizontal,
   minuteScale,
+  { preserveScroll = false } = {},
 ) {
   const myEpoch = renderEpoch;
   const channelsContainer = document.getElementById("channelsContainer");
@@ -1079,6 +1080,8 @@ async function renderSingleChannelMultiDay(
     } else {
       viewport.scrollTop = Math.max(0, firstMatchEl.offsetTop - 150);
     }
+  } else if (!preserveScroll) {
+    scrollToNow();
   }
 }
 
@@ -1491,15 +1494,20 @@ export function renderEPG(options = {}) {
     }
   }
 
+  epgGridEl.classList.toggle("is-single-channel", !!state.activeSingleChannelId);
+
   if (state.activeSingleChannelId) {
     const channel = state.epgData.channels.find(
       (c) => c.id === state.activeSingleChannelId,
     );
     if (channel) {
-      renderSingleChannelMultiDay(channel, filterText, isHorizontal, minuteScale);
+      renderSingleChannelMultiDay(channel, filterText, isHorizontal, minuteScale, {
+        preserveScroll,
+      });
       return;
     }
     state.activeSingleChannelId = null;
+    epgGridEl.classList.remove("is-single-channel");
     if (activeBadge) activeBadge.classList.add("u-hidden");
   }
 

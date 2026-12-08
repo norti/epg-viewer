@@ -1481,6 +1481,33 @@
       </div>
     </div>
 
+    <!-- SZELEKTÍV VISSZAÁLLÍTÁS MODAL -->
+    <div class="modal-overlay" id="restoreOptionsOverlay">
+      <div class="custom-dialog-card restore-options-dialog">
+        <div class="custom-dialog-header">
+          <span class="custom-dialog-title" id="restoreOptionsTitle" data-i18n="restore_modal_title">Biztonsági mentés visszaállítása</span>
+          <button type="button" class="modal-close" id="restoreOptionsClose"><span data-icon="x" data-icon-size="18"></span></button>
+        </div>
+        <div class="custom-dialog-body restore-options-body">
+          <div class="restore-options-meta u-hidden" id="restoreOptionsMeta"></div>
+          <div class="restore-options-hint" id="restoreOptionsHint" data-i18n="restore_modal_hint">Válassza ki, mely adatokat szeretné visszaállítani a mentésből:</div>
+          <div class="restore-options-toolbar">
+            <button type="button" class="btn btn-blue btn-sm" id="restoreSelectAllBtn" data-i18n="restore_select_all">Összes kijelölése</button>
+            <button type="button" class="btn btn-sm restore-btn-ghost" id="restoreSelectNoneBtn" data-i18n="restore_select_none">Kijelölés törlése</button>
+          </div>
+          <div class="restore-options-list custom-scroll" id="restoreOptionsList"></div>
+        </div>
+        <div class="custom-dialog-actions">
+          <button type="button" class="btn btn-blue" id="restoreOptionsCancelBtn" data-i18n="btn_cancel">
+            Mégse
+          </button>
+          <button type="button" class="btn btn-green" id="restoreOptionsConfirmBtn" data-i18n="restore_confirm_btn">
+            Visszaállítás
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- CSATORNA SZERKESZTÉSE MODAL -->
     <div
       class="modal-overlay"

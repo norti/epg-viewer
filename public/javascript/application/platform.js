@@ -90,13 +90,33 @@ export async function shareTextFile(fileName, mimeType, content) {
   });
 }
 
+let syncWakeLockRefCount = 0;
+
 export async function setSyncWakeLock(enabled) {
   if (!isAndroid()) return { active: false };
+  const want = !!enabled;
+  if (want) {
+    syncWakeLockRefCount++;
+    if (syncWakeLockRefCount > 1) {
+      return { active: true };
+    }
+  } else {
+    if (syncWakeLockRefCount <= 0) {
+      return { active: false };
+    }
+    syncWakeLockRefCount--;
+    if (syncWakeLockRefCount > 0) {
+      return { active: true };
+    }
+  }
   try {
     return await invoke("plugin:epg-android-bridge|set_sync_wake_lock", {
-      payload: { enabled: !!enabled },
+      payload: { enabled: want },
     });
   } catch (_) {
+    if (want) {
+      syncWakeLockRefCount = Math.max(0, syncWakeLockRefCount - 1);
+    }
     return { active: false };
   }
 }

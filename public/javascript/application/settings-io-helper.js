@@ -34,3 +34,108 @@ export async function readImportedText({ safRead, mimeTypes = [] }) {
     name: res.name || "",
   };
 }
+
+function isProtectedSettingKey(key) {
+  return (
+    key === "tmdb_api_key" ||
+    key.startsWith("trakt_secure_") ||
+    key.startsWith("tmdb_secure_") ||
+    key.startsWith("google_secure_") ||
+    key.startsWith("lng_hash_") ||
+    key.startsWith("migration_") ||
+    key.startsWith("update_")
+  );
+}
+
+export function summarizeSettingsBackup(backup) {
+  const b = backup && typeof backup === "object" ? backup : {};
+  const sources = Array.isArray(b.sources) ? b.sources : [];
+  const favorites = Array.isArray(b.favorites) ? b.favorites : [];
+  const cusList = Array.isArray(b.channelUserSettings)
+    ? b.channelUserSettings
+    : [];
+  const orders = Array.isArray(b.channelOrders) ? b.channelOrders : [];
+  const presets = Array.isArray(b.channelSortPresets)
+    ? b.channelSortPresets
+    : [];
+  const settingsObj =
+    b.settings && typeof b.settings === "object" ? b.settings : {};
+
+  const channelDataKeys = new Set();
+  let logoUrlsCount = 0;
+  let favoriteChannelsCount = 0;
+
+  for (const cus of cusList) {
+    if (!cus || typeof cus !== "object") continue;
+    const srcId = String(cus.sourceId || "");
+    const chId = String(cus.channelId || "");
+    const hasCustomName =
+      typeof cus.customName === "string" && cus.customName.trim().length > 0;
+    if (cus.isHidden || hasCustomName) {
+      channelDataKeys.add(`${srcId}::${chId}`);
+    }
+    if (typeof cus.customIcon === "string" && cus.customIcon.trim().length > 0) {
+      logoUrlsCount++;
+    }
+    if (cus.isFavorite) {
+      favoriteChannelsCount++;
+    }
+  }
+
+  for (const co of orders) {
+    if (!co || typeof co !== "object") continue;
+    if (co.sourceId && co.sourceId !== "__ALL_FAVORITES__") {
+      channelDataKeys.add(`${co.sourceId}::${co.channelId || ""}`);
+    }
+  }
+
+  const appSettingsCount = Object.keys(settingsObj).filter(
+    (k) => !isProtectedSettingKey(k),
+  ).length;
+
+  return {
+    sourcesCount: sources.length,
+    channelDataCount: channelDataKeys.size + presets.length,
+    logoUrlsCount,
+    favoriteChannelsCount,
+    favoriteProgrammesCount: favorites.length,
+    appSettingsCount,
+    presetsCount: presets.length,
+    exportedAt: typeof b.exportedAt === "string" ? b.exportedAt : "",
+  };
+}
+
+export function summarizeChannelDataImport(channels) {
+  const list = Array.isArray(channels) ? channels : [];
+  const channelDataKeys = new Set();
+  let logoUrlsCount = 0;
+  let favoriteChannelsCount = 0;
+
+  for (const ch of list) {
+    if (!ch || typeof ch !== "object") continue;
+    const srcId = String(ch.sourceId || "");
+    const chId = String(ch.channelId || "");
+    const hasCustomName =
+      typeof ch.customName === "string" && ch.customName.trim().length > 0;
+    const hasPos = ch.position !== null && ch.position !== undefined;
+    if (ch.isHidden || hasCustomName || hasPos) {
+      channelDataKeys.add(`${srcId}::${chId}`);
+    }
+    if (typeof ch.customIcon === "string" && ch.customIcon.trim().length > 0) {
+      logoUrlsCount++;
+    }
+    if (ch.isFavorite) {
+      favoriteChannelsCount++;
+    }
+  }
+
+  return {
+    sourcesCount: 0,
+    channelDataCount: channelDataKeys.size,
+    logoUrlsCount,
+    favoriteChannelsCount,
+    favoriteProgrammesCount: 0,
+    appSettingsCount: 0,
+    presetsCount: 0,
+  };
+}

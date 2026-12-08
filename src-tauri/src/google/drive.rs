@@ -1,7 +1,10 @@
 use crate::google::auth::{ensure_valid_google_token, force_refresh_google_token};
 use crate::google::StagedDriveDownload;
 use crate::trakt::now_iso_utc;
-use crate::{export_settings_from_conn, import_settings_into_conn, AppState, BackupData};
+use crate::{
+    export_settings_from_conn, import_settings_into_conn_with_options, AppState, BackupData,
+    RestoreOptions,
+};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
@@ -308,7 +311,10 @@ pub(crate) async fn load_and_stage_from_drive(state: &AppState) -> Result<SyncPa
     Err("GOOGLE_SESSION_EXPIRED".to_string())
 }
 
-pub async fn apply_staged_drive_data(state: &AppState) -> Result<(), String> {
+pub async fn apply_staged_drive_data(
+    state: &AppState,
+    options: RestoreOptions,
+) -> Result<(), String> {
     let staged = {
         let mut guard = state.google.staged_download.lock().await;
         guard.take()
@@ -327,7 +333,7 @@ pub async fn apply_staged_drive_data(state: &AppState) -> Result<(), String> {
     let _sync_guard = state.google.sync_lock.lock().await;
     let loaded_at = now_iso_utc();
     let mut conn = state.db.lock().await;
-    import_settings_into_conn(&mut conn, staged.payload.backup)?;
+    import_settings_into_conn_with_options(&mut conn, staged.payload.backup, &options)?;
 
     set_sync_state(&conn, "drive_file_id", &staged.file_id);
     set_sync_state(&conn, "last_drive_load_at", &loaded_at);

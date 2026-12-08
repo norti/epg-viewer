@@ -2403,6 +2403,9 @@ async fn set_channel_logo(state: tauri::State<'_, AppState>, source_id: String, 
          ON CONFLICT(source_id, channel_id) DO UPDATE SET custom_icon = excluded.custom_icon",
         params![source_id, channel_id, custom_icon],
     ).map_err(|e| e.to_string())?;
+    if !clean_url.is_empty() && is_images_db_attached(&conn) {
+        clear_negative_logo_cache_entry(&conn, clean_url);
+    }
     Ok(())
 }
 
@@ -2665,7 +2668,7 @@ pub(crate) fn detect_and_validate_image_mime(
 }
 
 const FAILED_LOGO_PERMANENT_TTL_SECS: i64 = 14 * 86_400;
-const FAILED_LOGO_TRANSIENT_TTL_SECS: i64 = 6 * 3600;
+const FAILED_LOGO_TRANSIENT_TTL_SECS: i64 = 5 * 60;
 
 fn read_negative_logo_cache(conn: &Connection, url: &str) -> Option<String> {
     let now_ts = trakt::now_epoch_secs();
@@ -2706,13 +2709,14 @@ fn clear_negative_logo_cache_entry(conn: &Connection, url: &str) {
 }
 
 pub(crate) async fn cache_logo_inner(state: &AppState, url: String) -> Result<String, String> {
-    cache_logo_with_type_inner(state, url, None).await
+    cache_logo_with_type_inner(state, url, None, false).await
 }
 
 async fn cache_logo_with_type_inner(
     state: &AppState,
     url: String,
     image_type_override: Option<&str>,
+    force_retry: bool,
 ) -> Result<String, String> {
     let clean_url = url.trim().to_string();
     if clean_url.is_empty() {
@@ -2745,7 +2749,9 @@ async fn cache_logo_with_type_inner(
             }
             return Ok(proto_url);
         }
-        if let Some(cached_err) = read_negative_logo_cache(&conn, &clean_url) {
+        if force_retry {
+            clear_negative_logo_cache_entry(&conn, &clean_url);
+        } else if let Some(cached_err) = read_negative_logo_cache(&conn, &clean_url) {
             return Err(cached_err);
         }
     }
@@ -2763,15 +2769,49 @@ async fn cache_logo_with_type_inner(
             if let Some(proto_url) = read_cached_image_url(&conn, &clean_url) {
                 return Ok(proto_url);
             }
-            if let Some(cached_err) = read_negative_logo_cache(&conn, &clean_url) {
-                return Err(cached_err);
+            if !force_retry {
+                if let Some(cached_err) = read_negative_logo_cache(&conn, &clean_url) {
+                    return Err(cached_err);
+                }
             }
         }
 
-        let resp = match state.http.get(&clean_url).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                let err_msg = e.to_string();
+        let mut resp = None;
+        for attempt in 0..2 {
+            match state.http.get(&clean_url).send().await {
+                Ok(r) => {
+                    let status_code = r.status().as_u16();
+                    if attempt == 0 && matches!(status_code, 429 | 503) {
+                        let wait_ms = r
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .map(|secs| secs.clamp(1, 3) * 1000)
+                            .unwrap_or(600);
+                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                        continue;
+                    }
+                    resp = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        continue;
+                    }
+                    let err_msg = e.to_string();
+                    let conn = state.db.lock().await;
+                    write_negative_logo_cache(&conn, &clean_url, None, &err_msg, FAILED_LOGO_TRANSIENT_TTL_SECS);
+                    return Err(err_msg);
+                }
+            }
+        }
+
+        let resp = match resp {
+            Some(r) => r,
+            None => {
+                let err_msg = "HTTP letöltési hiba".to_string();
                 let conn = state.db.lock().await;
                 write_negative_logo_cache(&conn, &clean_url, None, &err_msg, FAILED_LOGO_TRANSIENT_TTL_SECS);
                 return Err(err_msg);
@@ -3662,6 +3702,7 @@ struct LogoSearchResult {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 struct MatchedChannelItem {
+    source_id: String,
     channel_id: String,
     channel_name: String,
     logo_url: String,
@@ -3676,6 +3717,7 @@ struct ChannelLogoStats {
     with_logo_count: usize,
     missing_logo_count: usize,
     uncached_logo_count: usize,
+    retryable_uncached_count: usize,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -4577,8 +4619,7 @@ async fn get_missing_logo_channels_inner(state: &AppState, source_id: Option<Str
              JOIN sources s ON s.id = c.source_id
              LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
              WHERE c.source_id = ?1
-               AND (cus.custom_icon IS NULL OR cus.custom_icon = '')
-               AND (c.icon IS NULL OR c.icon = '')
+               AND COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NULL
              ORDER BY c.name ASC",
         ).map_err(|e| e.to_string())?;
 
@@ -4598,8 +4639,7 @@ async fn get_missing_logo_channels_inner(state: &AppState, source_id: Option<Str
              FROM channels c
              JOIN sources s ON s.id = c.source_id
              LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
-             WHERE (cus.custom_icon IS NULL OR cus.custom_icon = '')
-               AND (c.icon IS NULL OR c.icon = '')
+             WHERE COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NULL
              ORDER BY c.name ASC",
         ).map_err(|e| e.to_string())?;
 
@@ -4703,19 +4743,30 @@ async fn find_channel_logo_github_inner(state: &AppState,
         }
     }
 
-    if let Some((logo_url, src_name)) = candidate {
+    if let Some((raw_url, src_name)) = candidate {
+        let logo_url = raw_url.trim().to_string();
         let conn = state.db.lock().await;
         let _ = conn.execute(
             "INSERT INTO channel_user_settings (source_id, channel_id, custom_icon) VALUES (?1, ?2, ?3)
              ON CONFLICT(source_id, channel_id) DO UPDATE SET custom_icon = excluded.custom_icon",
             params![source_id, channel_id, logo_url],
         );
+        let cached_data = if is_images_db_attached(&conn) {
+            let existing = read_cached_image_url(&conn, &logo_url);
+            if existing.is_none() {
+                clear_negative_logo_cache_entry(&conn, &logo_url);
+            }
+            existing
+        } else {
+            None
+        };
 
         return Ok(Some(MatchedChannelItem {
+            source_id,
             channel_id,
             channel_name,
             logo_url,
-            cached_data: None,
+            cached_data,
             source_name: src_name,
         }));
     }
@@ -4759,19 +4810,30 @@ async fn find_channel_logo_wikimedia_inner(state: &AppState,
         }
     }
 
-    if let Some((logo_url, src_name)) = candidate {
+    if let Some((raw_url, src_name)) = candidate {
+        let logo_url = raw_url.trim().to_string();
         let conn = state.db.lock().await;
         let _ = conn.execute(
             "INSERT INTO channel_user_settings (source_id, channel_id, custom_icon) VALUES (?1, ?2, ?3)
              ON CONFLICT(source_id, channel_id) DO UPDATE SET custom_icon = excluded.custom_icon",
             params![source_id, channel_id, logo_url],
         );
+        let cached_data = if is_images_db_attached(&conn) {
+            let existing = read_cached_image_url(&conn, &logo_url);
+            if existing.is_none() {
+                clear_negative_logo_cache_entry(&conn, &logo_url);
+            }
+            existing
+        } else {
+            None
+        };
 
         return Ok(Some(MatchedChannelItem {
+            source_id,
             channel_id,
             channel_name,
             logo_url,
-            cached_data: None,
+            cached_data,
             source_name: src_name,
         }));
     }
@@ -4784,8 +4846,15 @@ async fn cache_logo(
     state: tauri::State<'_, AppState>,
     url: String,
     image_type: Option<String>,
+    force_retry: Option<bool>,
 ) -> Result<String, String> {
-    cache_logo_with_type_inner(state.inner(), url, image_type.as_deref()).await
+    cache_logo_with_type_inner(
+        state.inner(),
+        url,
+        image_type.as_deref(),
+        force_retry.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -4828,8 +4897,13 @@ pub(crate) fn get_channel_logo_stats_inner(
                           AND (COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'http://%'
                                OR COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'https://%')
                           AND img.id IS NULL
+                         THEN 1 ELSE 0 END) as uncached,
+                SUM(CASE WHEN COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NOT NULL
+                          AND (COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'http://%'
+                               OR COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'https://%')
+                          AND img.id IS NULL
                           AND flc.url IS NULL
-                         THEN 1 ELSE 0 END) as uncached
+                         THEN 1 ELSE 0 END) as retryable_uncached
              FROM channels c
              LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
              LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), ''))
@@ -4844,15 +4918,16 @@ pub(crate) fn get_channel_logo_stats_inner(
             r.get::<_, i64>(1).unwrap_or(0),
             r.get::<_, i64>(2).unwrap_or(0),
             r.get::<_, i64>(3).unwrap_or(0),
+            r.get::<_, i64>(4).unwrap_or(0),
         ))
     };
 
-    let (total, with_logo, missing, uncached) = if let Some(sid) = filter_source {
+    let (total, with_logo, missing, uncached, retryable_uncached) = if let Some(sid) = filter_source {
         conn.query_row(&sql, params![now_ts, sid], map_row)
-            .unwrap_or((0, 0, 0, 0))
+            .unwrap_or((0, 0, 0, 0, 0))
     } else {
         conn.query_row(&sql, params![now_ts], map_row)
-            .unwrap_or((0, 0, 0, 0))
+            .unwrap_or((0, 0, 0, 0, 0))
     };
 
     Ok(ChannelLogoStats {
@@ -4860,6 +4935,7 @@ pub(crate) fn get_channel_logo_stats_inner(
         with_logo_count: with_logo.max(0) as usize,
         missing_logo_count: missing.max(0) as usize,
         uncached_logo_count: uncached.max(0) as usize,
+        retryable_uncached_count: retryable_uncached.max(0) as usize,
     })
 }
 
@@ -4870,57 +4946,110 @@ async fn get_channel_logo_stats(state: tauri::State<'_, AppState>, source_id: Op
         .await
 }
 
-#[tauri::command]
-async fn get_uncached_logo_channels(state: tauri::State<'_, AppState>, source_id: Option<String>) -> Result<Vec<UncachedLogoChannel>, String> {
-    state.run_ro(move |conn| {
-        let filter_source = source_id.as_deref().filter(|s| !s.is_empty() && *s != "__ALL_SOURCES__").map(|s| s.to_string());
-        let now_ts = trakt::now_epoch_secs();
-        let source_filter = if filter_source.is_some() {
-            "c.source_id = ?2 AND "
-        } else {
-            ""
-        };
-        let sql = format!(
-            "SELECT c.id,
-                    c.source_id,
-                    COALESCE(NULLIF(cus.custom_name, ''), c.name) AS display_name,
-                    COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) AS effective_url
-             FROM channels c
-             LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
-             LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), ''))
-             LEFT JOIN images_db.images img ON img.id = iu.image_id
-             LEFT JOIN images_db.failed_logo_cache flc ON flc.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) AND flc.expires_at > ?1
-             WHERE {source_filter}COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NOT NULL
-               AND (COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'http://%'
-                    OR COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'https://%')
-               AND img.id IS NULL
-               AND flc.url IS NULL
-             ORDER BY display_name ASC"
-        );
+pub(crate) fn get_uncached_logo_channels_inner(
+    conn: &Connection,
+    source_id: Option<&str>,
+    include_failed: bool,
+) -> Result<Vec<UncachedLogoChannel>, String> {
+    let filter_source = source_id.filter(|s| !s.is_empty() && *s != "__ALL_SOURCES__");
+    let now_ts = trakt::now_epoch_secs();
+    let source_filter = if filter_source.is_some() {
+        "c.source_id = ?2 AND "
+    } else {
+        ""
+    };
+    let failed_filter = if include_failed {
+        ""
+    } else {
+        " AND flc.url IS NULL"
+    };
+    let sql = format!(
+        "SELECT c.id,
+                c.source_id,
+                COALESCE(NULLIF(cus.custom_name, ''), c.name) AS display_name,
+                COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) AS effective_url
+         FROM channels c
+         LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+         LEFT JOIN images_db.image_urls iu ON iu.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), ''))
+         LEFT JOIN images_db.images img ON img.id = iu.image_id
+         LEFT JOIN images_db.failed_logo_cache flc ON flc.url = COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) AND flc.expires_at > ?1
+         WHERE {source_filter}COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NOT NULL
+           AND (COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'http://%'
+                OR COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'https://%')
+           AND img.id IS NULL{failed_filter}
+         ORDER BY display_name ASC"
+    );
 
-        let mut items = Vec::new();
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let map_row = |r: &rusqlite::Row| {
-            Ok(UncachedLogoChannel {
-                id: r.get(0)?,
-                source_id: r.get(1)?,
-                name: r.get(2)?,
-                logo_url: r.get(3)?,
-            })
-        };
-        if let Some(sid) = filter_source {
-            let rows = stmt.query_map(params![now_ts, sid], map_row).map_err(|e| e.to_string())?;
-            for item in rows.flatten() {
-                items.push(item);
-            }
-        } else {
-            let rows = stmt.query_map(params![now_ts], map_row).map_err(|e| e.to_string())?;
-            for item in rows.flatten() {
-                items.push(item);
-            }
+    let mut items = Vec::new();
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let map_row = |r: &rusqlite::Row| {
+        Ok(UncachedLogoChannel {
+            id: r.get(0)?,
+            source_id: r.get(1)?,
+            name: r.get(2)?,
+            logo_url: r.get(3)?,
+        })
+    };
+    if let Some(sid) = filter_source {
+        let rows = stmt.query_map(params![now_ts, sid], map_row).map_err(|e| e.to_string())?;
+        for item in rows.flatten() {
+            items.push(item);
         }
-        Ok(items)
-    }).await
+    } else {
+        let rows = stmt.query_map(params![now_ts], map_row).map_err(|e| e.to_string())?;
+        for item in rows.flatten() {
+            items.push(item);
+        }
+    }
+    Ok(items)
+}
+
+#[tauri::command]
+async fn get_uncached_logo_channels(
+    state: tauri::State<'_, AppState>,
+    source_id: Option<String>,
+    include_failed: Option<bool>,
+) -> Result<Vec<UncachedLogoChannel>, String> {
+    let include = include_failed.unwrap_or(false);
+    state
+        .run_ro(move |conn| get_uncached_logo_channels_inner(conn, source_id.as_deref(), include))
+        .await
+}
+
+pub(crate) fn get_restored_uncached_logo_urls_inner(conn: &Connection) -> Result<Vec<String>, String> {
+    let sql = "
+        SELECT DISTINCT candidate.url FROM (
+            SELECT TRIM(cus.custom_icon) AS url
+            FROM channel_user_settings cus
+            WHERE cus.custom_icon IS NOT NULL
+              AND (TRIM(cus.custom_icon) LIKE 'http://%' OR TRIM(cus.custom_icon) LIKE 'https://%')
+            UNION
+            SELECT COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) AS url
+            FROM channels c
+            LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+            WHERE COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NOT NULL
+              AND (COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'http://%'
+                   OR COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) LIKE 'https://%')
+        ) candidate
+        LEFT JOIN images_db.image_urls iu ON iu.url = candidate.url
+        LEFT JOIN images_db.images img ON img.id = iu.image_id
+        WHERE img.id IS NULL
+        ORDER BY candidate.url ASC
+    ";
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    Ok(rows.flatten().filter(|u| !u.is_empty()).collect())
+}
+
+#[tauri::command]
+async fn get_restored_uncached_logo_urls(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    state
+        .run_ro(get_restored_uncached_logo_urls_inner)
+        .await
 }
 
 pub(crate) fn clear_channel_logo_urls_in_conn(
@@ -5072,6 +5201,101 @@ pub(crate) struct ChannelOrderExport {
     position: i64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreOptions {
+    #[serde(default = "default_true")]
+    pub sources: bool,
+    #[serde(default = "default_true")]
+    pub channel_data: bool,
+    #[serde(default = "default_true")]
+    pub logo_urls: bool,
+    #[serde(default = "default_true")]
+    pub favorite_channels: bool,
+    #[serde(default = "default_true")]
+    pub favorite_programmes: bool,
+    #[serde(default = "default_true")]
+    pub app_settings: bool,
+}
+
+impl Default for RestoreOptions {
+    fn default() -> Self {
+        Self {
+            sources: true,
+            channel_data: true,
+            logo_urls: true,
+            favorite_channels: true,
+            favorite_programmes: true,
+            app_settings: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackupSummaryCounts {
+    pub sources_count: usize,
+    pub channel_data_count: usize,
+    pub logo_urls_count: usize,
+    pub favorite_channels_count: usize,
+    pub favorite_programmes_count: usize,
+    pub app_settings_count: usize,
+    pub presets_count: usize,
+}
+
+pub(crate) fn summarize_backup_data(backup: &BackupData) -> BackupSummaryCounts {
+    let mut channel_data_keys: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut logo_urls_count = 0usize;
+    let mut favorite_channels_count = 0usize;
+
+    for cus in &backup.channel_user_settings {
+        let has_custom_name = cus
+            .custom_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if cus.is_hidden || has_custom_name {
+            channel_data_keys.insert((cus.source_id.clone(), cus.channel_id.clone()));
+        }
+        if cus
+            .custom_icon
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            logo_urls_count += 1;
+        }
+        if cus.is_favorite {
+            favorite_channels_count += 1;
+        }
+    }
+
+    for co in &backup.channel_orders {
+        if co.source_id != "__ALL_FAVORITES__" {
+            channel_data_keys.insert((co.source_id.clone(), co.channel_id.clone()));
+        }
+    }
+
+    let app_settings_count = backup
+        .settings
+        .keys()
+        .filter(|k| !is_internal_or_protected_setting_key(k))
+        .count();
+
+    BackupSummaryCounts {
+        sources_count: backup.sources.len(),
+        channel_data_count: channel_data_keys.len() + backup.channel_sort_presets.len(),
+        logo_urls_count,
+        favorite_channels_count,
+        favorite_programmes_count: backup.favorites.len(),
+        app_settings_count,
+        presets_count: backup.channel_sort_presets.len(),
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackupData {
@@ -5197,9 +5421,70 @@ async fn export_channel_data(state: tauri::State<'_, AppState>) -> Result<Channe
     })
 }
 
-#[tauri::command]
-async fn import_channel_data(state: tauri::State<'_, AppState>, data: ChannelDataExport) -> Result<(), String> {
-    let mut conn = state.db.lock().await;
+fn apply_channel_user_setting_selective(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
+    channel_id: &str,
+    is_fav: i32,
+    is_hid: i32,
+    trimmed_icon: Option<&str>,
+    custom_name: Option<&str>,
+    options: &RestoreOptions,
+) -> Result<(), rusqlite::Error> {
+    let fav_flag = if options.favorite_channels { 1 } else { 0 };
+    let data_flag = if options.channel_data { 1 } else { 0 };
+    let logo_flag = if options.logo_urls { 1 } else { 0 };
+
+    if fav_flag == 0 && data_flag == 0 && logo_flag == 0 {
+        return Ok(());
+    }
+
+    let ins_fav = if options.favorite_channels { is_fav } else { 0 };
+    let ins_hid = if options.channel_data { is_hid } else { 0 };
+    let ins_icon = if options.logo_urls { trimmed_icon } else { None };
+    let ins_name = if options.channel_data { custom_name } else { None };
+
+    if ins_fav == 0 && ins_hid == 0 && ins_icon.is_none() && ins_name.is_none() {
+        tx.execute(
+            "UPDATE channel_user_settings
+             SET is_favorite = CASE WHEN ?3 = 1 THEN 0 ELSE is_favorite END,
+                 is_hidden   = CASE WHEN ?4 = 1 THEN 0 ELSE is_hidden END,
+                 custom_icon = CASE WHEN ?5 = 1 THEN NULL ELSE custom_icon END,
+                 custom_name = CASE WHEN ?4 = 1 THEN NULL ELSE custom_name END
+             WHERE source_id = ?1 AND channel_id = ?2",
+            params![source_id, channel_id, fav_flag, data_flag, logo_flag],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO channel_user_settings
+                (source_id, channel_id, is_favorite, is_hidden, custom_icon, custom_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(source_id, channel_id) DO UPDATE SET
+                is_favorite = CASE WHEN ?7 = 1 THEN excluded.is_favorite ELSE channel_user_settings.is_favorite END,
+                is_hidden   = CASE WHEN ?8 = 1 THEN excluded.is_hidden ELSE channel_user_settings.is_hidden END,
+                custom_icon = CASE WHEN ?9 = 1 THEN excluded.custom_icon ELSE channel_user_settings.custom_icon END,
+                custom_name = CASE WHEN ?8 = 1 THEN excluded.custom_name ELSE channel_user_settings.custom_name END",
+            params![
+                source_id,
+                channel_id,
+                ins_fav,
+                ins_hid,
+                ins_icon,
+                ins_name,
+                fav_flag,
+                data_flag,
+                logo_flag,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn import_channel_data_into_conn_with_options(
+    conn: &mut Connection,
+    data: ChannelDataExport,
+    options: &RestoreOptions,
+) -> Result<(), String> {
     let tx = conn.transaction().map_err(|e| format!("DB tranzakció hiba: {}", e))?;
 
     let mut imported_icon_urls: Vec<String> = Vec::new();
@@ -5210,48 +5495,54 @@ async fn import_channel_data(state: tauri::State<'_, AppState>, data: ChannelDat
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if let Some(ref url) = trimmed_icon {
-            imported_icon_urls.push(url.clone());
+        if options.logo_urls {
+            if let Some(ref url) = trimmed_icon {
+                imported_icon_urls.push(url.clone());
+            }
         }
-        // Upsert channel_user_settings
-        tx.execute(
-            "INSERT INTO channel_user_settings
-                (source_id, channel_id, is_favorite, is_hidden, custom_icon, custom_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(source_id, channel_id) DO UPDATE SET
-                is_favorite = excluded.is_favorite,
-                is_hidden   = excluded.is_hidden,
-                custom_icon = excluded.custom_icon,
-                custom_name = excluded.custom_name",
-            params![
-                row.source_id,
-                row.channel_id,
-                row.is_favorite,
-                row.is_hidden,
-                trimmed_icon,
-                row.custom_name,
-            ],
-        ).ok();
+        let _ = apply_channel_user_setting_selective(
+            &tx,
+            &row.source_id,
+            &row.channel_id,
+            row.is_favorite,
+            row.is_hidden,
+            trimmed_icon.as_deref(),
+            row.custom_name.as_deref(),
+            options,
+        );
 
-        // Upsert channel_orders (only if position is specified)
-        if let Some(pos) = row.position {
-            tx.execute(
-                "INSERT INTO channel_orders (source_id, channel_id, position)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(source_id, channel_id) DO UPDATE SET
-                    position = excluded.position",
-                params![row.source_id, row.channel_id, pos],
-            ).ok();
+        // Upsert channel_orders (only if position is specified and channel_data is selected)
+        if options.channel_data {
+            if let Some(pos) = row.position {
+                tx.execute(
+                    "INSERT INTO channel_orders (source_id, channel_id, position)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(source_id, channel_id) DO UPDATE SET
+                        position = excluded.position",
+                    params![row.source_id, row.channel_id, pos],
+                ).ok();
+            }
         }
     }
 
     tx.commit().map_err(|e| format!("Import mentési hiba: {}", e))?;
-    if !imported_icon_urls.is_empty() && is_images_db_attached(&conn) {
+    if !imported_icon_urls.is_empty() && is_images_db_attached(conn) {
         for url in imported_icon_urls {
-            clear_negative_logo_cache_entry(&conn, &url);
+            clear_negative_logo_cache_entry(conn, &url);
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn import_channel_data(
+    state: tauri::State<'_, AppState>,
+    data: ChannelDataExport,
+    options: Option<RestoreOptions>,
+) -> Result<(), String> {
+    let opts = options.unwrap_or_default();
+    let mut conn = state.db.lock().await;
+    import_channel_data_into_conn_with_options(&mut conn, data, &opts)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -5380,74 +5671,99 @@ async fn export_settings(state: tauri::State<'_, AppState>) -> Result<BackupData
     export_settings_from_conn(&conn)
 }
 
+#[cfg(test)]
 pub(crate) fn import_settings_into_conn(conn: &mut Connection, backup: BackupData) -> Result<(), String> {
+    import_settings_into_conn_with_options(conn, backup, &RestoreOptions::default())
+}
+
+pub(crate) fn import_settings_into_conn_with_options(
+    conn: &mut Connection,
+    backup: BackupData,
+    options: &RestoreOptions,
+) -> Result<(), String> {
     let tx = conn.transaction().map_err(|e| format!("DB tranzakció hiba: {}", e))?;
 
-    // Sources
-    for (idx, s) in backup.sources.into_iter().enumerate() {
-        let sort_pos = s.sort_position.unwrap_or(idx as i64);
-        tx.execute(
-            "INSERT INTO sources (id, name, url, last_downloaded, country_code, time_offset, sort_position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET 
-                name = excluded.name, 
-                url = excluded.url, 
-                last_downloaded = COALESCE(excluded.last_downloaded, sources.last_downloaded),
-                country_code = excluded.country_code,
-                time_offset = excluded.time_offset,
-                sort_position = excluded.sort_position",
-            params![s.id, s.name, s.url, s.last_downloaded, s.country_code, s.time_offset, sort_pos],
-        ).map_err(|e| format!("Forrás importálási hiba: {}", e))?;
-    }
-
-    // Favorites
-    tx.execute("DELETE FROM favorites", [])
-        .map_err(|e| format!("Kedvencek törlési hiba: {}", e))?;
-    for fav in backup.favorites {
-        tx.execute(
-            "INSERT OR REPLACE INTO favorites (title) VALUES (?1)",
-            params![fav],
-        ).map_err(|e| format!("Kedvenc importálási hiba: {}", e))?;
-    }
-
-    // Channel user settings
-    let mut imported_icon_urls: Vec<String> = Vec::new();
-    for cus in backup.channel_user_settings {
-        let is_fav = if cus.is_favorite { 1 } else { 0 };
-        let is_hid = if cus.is_hidden { 1 } else { 0 };
-        let trimmed_icon = cus
-            .custom_icon
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if let Some(ref url) = trimmed_icon {
-            imported_icon_urls.push(url.clone());
+    // Sources (never copy remote last_downloaded onto a fresh local source with no downloaded channels)
+    if options.sources {
+        for (idx, s) in backup.sources.into_iter().enumerate() {
+            let sort_pos = s.sort_position.unwrap_or(idx as i64);
+            tx.execute(
+                "INSERT INTO sources (id, name, url, last_downloaded, country_code, time_offset, sort_position) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    url = excluded.url,
+                    last_downloaded = sources.last_downloaded,
+                    country_code = excluded.country_code,
+                    time_offset = excluded.time_offset,
+                    sort_position = excluded.sort_position",
+                params![s.id, s.name, s.url, s.country_code, s.time_offset, sort_pos],
+            ).map_err(|e| format!("Forrás importálási hiba: {}", e))?;
         }
-        tx.execute(
-            "INSERT INTO channel_user_settings (source_id, channel_id, is_favorite, is_hidden, custom_icon, custom_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(source_id, channel_id) DO UPDATE SET
-                is_favorite = excluded.is_favorite,
-                is_hidden = excluded.is_hidden,
-                custom_icon = excluded.custom_icon,
-                custom_name = excluded.custom_name",
-            params![cus.source_id, cus.channel_id, is_fav, is_hid, trimmed_icon, cus.custom_name],
-        ).map_err(|e| format!("Csatorna beállítás importálási hiba: {}", e))?;
+    }
+
+    // Favorite programmes
+    if options.favorite_programmes {
+        tx.execute("DELETE FROM favorites", [])
+            .map_err(|e| format!("Kedvencek törlési hiba: {}", e))?;
+        for fav in backup.favorites {
+            tx.execute(
+                "INSERT OR REPLACE INTO favorites (title) VALUES (?1)",
+                params![fav],
+            ).map_err(|e| format!("Kedvenc importálási hiba: {}", e))?;
+        }
+    }
+
+    // Channel user settings (column-level selective upsert)
+    let mut imported_icon_urls: Vec<String> = Vec::new();
+    if options.channel_data || options.logo_urls || options.favorite_channels {
+        for cus in backup.channel_user_settings {
+            let is_fav = if cus.is_favorite { 1 } else { 0 };
+            let is_hid = if cus.is_hidden { 1 } else { 0 };
+            let trimmed_icon = cus
+                .custom_icon
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if options.logo_urls {
+                if let Some(ref url) = trimmed_icon {
+                    imported_icon_urls.push(url.clone());
+                }
+            }
+            apply_channel_user_setting_selective(
+                &tx,
+                &cus.source_id,
+                &cus.channel_id,
+                is_fav,
+                is_hid,
+                trimmed_icon.as_deref(),
+                cus.custom_name.as_deref(),
+                options,
+            )
+            .map_err(|e| format!("Csatorna beállítás importálási hiba: {}", e))?;
+        }
     }
 
     // Channel orders
-    for co in backup.channel_orders {
-        tx.execute(
-            "INSERT INTO channel_orders (source_id, channel_id, position)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(source_id, channel_id) DO UPDATE SET
-                position = excluded.position",
-            params![co.source_id, co.channel_id, co.position],
-        ).map_err(|e| format!("Csatornasorrend importálási hiba: {}", e))?;
+    if options.channel_data || options.favorite_channels {
+        for co in backup.channel_orders {
+            let is_all_fav = co.source_id == "__ALL_FAVORITES__";
+            if (is_all_fav && (options.channel_data || options.favorite_channels))
+                || (!is_all_fav && options.channel_data)
+            {
+                tx.execute(
+                    "INSERT INTO channel_orders (source_id, channel_id, position)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(source_id, channel_id) DO UPDATE SET
+                        position = excluded.position",
+                    params![co.source_id, co.channel_id, co.position],
+                ).map_err(|e| format!("Csatornasorrend importálási hiba: {}", e))?;
+            }
+        }
     }
 
     // Channel sort presets
-    if !backup.channel_sort_presets.is_empty() {
+    if options.channel_data && !backup.channel_sort_presets.is_empty() {
         tx.execute("DELETE FROM channel_sort_presets", [])
             .map_err(|e| format!("Rendezési preset törlési hiba: {}", e))?;
         for csp in backup.channel_sort_presets {
@@ -5459,20 +5775,22 @@ pub(crate) fn import_settings_into_conn(conn: &mut Connection, backup: BackupDat
         }
     }
 
-    // Settings
-    for (k, v) in backup.settings {
-        if is_internal_or_protected_setting_key(&k) {
-            continue;
+    // App settings
+    if options.app_settings {
+        for (k, v) in backup.settings {
+            if is_internal_or_protected_setting_key(&k) {
+                continue;
+            }
+            #[cfg(target_os = "android")]
+            if k == "view_layout" {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            ).map_err(|e| format!("Beállítás importálási hiba: {}", e))?;
         }
-        #[cfg(target_os = "android")]
-        if k == "view_layout" {
-            continue;
-        }
-        tx.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![k, v],
-        ).map_err(|e| format!("Beállítás importálási hiba: {}", e))?;
     }
 
     tx.commit().map_err(|e| format!("Import mentési hiba: {}", e))?;
@@ -5485,9 +5803,14 @@ pub(crate) fn import_settings_into_conn(conn: &mut Connection, backup: BackupDat
 }
 
 #[tauri::command]
-async fn import_settings(state: tauri::State<'_, AppState>, backup: BackupData) -> Result<(), String> {
+async fn import_settings(
+    state: tauri::State<'_, AppState>,
+    backup: BackupData,
+    options: Option<RestoreOptions>,
+) -> Result<(), String> {
+    let opts = options.unwrap_or_default();
     let mut conn = state.db.lock().await;
-    import_settings_into_conn(&mut conn, backup)
+    import_settings_into_conn_with_options(&mut conn, backup, &opts)
 }
 
 pub(crate) fn get_settings_from_conn(conn: &Connection) -> Result<HashMap<String, String>, String> {
@@ -8464,6 +8787,7 @@ pub fn run() {
                     tauri::http::Response::builder()
                         .status(404)
                         .header("Content-Type", "text/plain")
+                        .header("Cache-Control", "no-store")
                         .header("Access-Control-Allow-Origin", "*")
                         .body(Vec::new())
                         .unwrap()
@@ -8696,6 +9020,7 @@ pub fn run() {
             maintain_database,
             get_channel_logo_stats,
             get_uncached_logo_channels,
+            get_restored_uncached_logo_urls,
             clear_channel_logo_urls,
             get_missing_logo_channels,
             preload_logo_sources,
@@ -10268,11 +10593,15 @@ mod tests {
         assert!(r1.is_ok() && r2.is_ok() && r3.is_ok());
         assert_eq!(ok_hits.load(Ordering::SeqCst), 1, "Concurrent identical logo downloads must coalesce");
 
-        // 403 error is stored in negative cache -> second call skips HTTP completely
+        // 403 error is stored in negative cache -> second passive call skips HTTP completely
         let bad_url = format!("http://{}/missing.png", addr);
         assert!(cache_logo_inner(&state, bad_url.clone()).await.is_err());
         assert!(cache_logo_inner(&state, bad_url.clone()).await.is_err());
-        assert_eq!(err_hits.load(Ordering::SeqCst), 1, "403 logo must be served from negative cache on retry");
+        assert_eq!(err_hits.load(Ordering::SeqCst), 1, "403 logo must be served from negative cache on passive retry");
+
+        // Explicit force_retry bypasses negative cache and hits HTTP again
+        assert!(cache_logo_with_type_inner(&state, bad_url.clone(), None, true).await.is_err());
+        assert_eq!(err_hits.load(Ordering::SeqCst), 2, "force_retry must bypass negative cache");
     }
 
     #[test]
@@ -10844,7 +11173,19 @@ mod tests {
         assert_eq!(stats_before.total_channels, 5);
         assert_eq!(stats_before.with_logo_count, 2); // c1 (cached) + c4 (data URI)
         assert_eq!(stats_before.missing_logo_count, 1); // c5 (no URL)
-        assert_eq!(stats_before.uncached_logo_count, 1); // c2 (uncached & not failed)
+        assert_eq!(stats_before.uncached_logo_count, 2); // c2 + c3 (all uncached, invariant: 2 + 2 + 1 == 5)
+        assert_eq!(stats_before.retryable_uncached_count, 1); // c2 only (excludes failed c3 for passive prompts)
+        assert_eq!(
+            stats_before.with_logo_count + stats_before.uncached_logo_count + stats_before.missing_logo_count,
+            stats_before.total_channels
+        );
+
+        let passive_uncached = get_uncached_logo_channels_inner(&conn, Some("s1"), false).unwrap();
+        assert_eq!(passive_uncached.len(), 1);
+        assert_eq!(passive_uncached[0].id, "c2");
+
+        let all_uncached = get_uncached_logo_channels_inner(&conn, Some("s1"), true).unwrap();
+        assert_eq!(all_uncached.len(), 2);
 
         clear_logo_cache_in_conn(&conn).unwrap();
 
@@ -10853,6 +11194,41 @@ mod tests {
         assert_eq!(stats_after.with_logo_count, 1); // only c4 (data URI) remains available
         assert_eq!(stats_after.missing_logo_count, 1); // c5 still missing URL
         assert_eq!(stats_after.uncached_logo_count, 3); // c1 + c2 + c3 now all uncached
+        assert_eq!(stats_after.retryable_uncached_count, 3);
+        assert_eq!(
+            stats_after.with_logo_count + stats_after.uncached_logo_count + stats_after.missing_logo_count,
+            stats_after.total_channels
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_restored_uncached_logo_urls_includes_custom_icons_before_epg_download() {
+        let state = trakt::tests::make_test_state(
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1".into(),
+        );
+        let conn = state.db.lock().await;
+        conn.execute("ATTACH DATABASE ':memory:' AS images_db", [])
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE images_db.images (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE, mime_type TEXT NOT NULL, byte_size INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.image_urls (url TEXT PRIMARY KEY, image_id INTEGER NOT NULL, image_type TEXT NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.failed_logo_cache (url TEXT PRIMARY KEY, status_code INTEGER, error TEXT NOT NULL, failed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+
+             -- Fresh restore: channels table is completely empty, only channel_user_settings has restored custom_icon URLs
+             INSERT INTO channel_user_settings (source_id, channel_id, is_favorite, is_hidden, custom_icon) VALUES
+                ('s1', 'c1', 1, 0, 'https://cdn.example.com/restored_uncached.png'),
+                ('s1', 'c2', 0, 0, '  https://cdn.example.com/restored_cached.png  '),
+                ('s1', 'c3', 0, 0, 'data:image/png;base64,AAAA');
+             INSERT INTO images_db.images (id, sha256, mime_type, byte_size, data, created_at)
+                VALUES (1, '3333333333333333333333333333333333333333333333333333333333333333', 'image/png', 16, X'89504E47', datetime('now'));
+             INSERT INTO images_db.image_urls (url, image_id, image_type, created_at)
+                VALUES ('https://cdn.example.com/restored_cached.png', 1, 'logo', datetime('now'));",
+        )
+        .unwrap();
+
+        let urls = get_restored_uncached_logo_urls_inner(&conn).unwrap();
+        assert_eq!(urls, vec!["https://cdn.example.com/restored_uncached.png".to_string()]);
     }
 
     #[tokio::test]
@@ -11027,6 +11403,228 @@ mod tests {
         assert_eq!(stats.uncached_logo_count, 1);
         assert_eq!(stats.with_logo_count, 0);
         assert_eq!(stats.missing_logo_count, 0);
+    }
+
+    #[test]
+    fn test_selective_restore_options_preserve_unselected_categories() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "ATTACH DATABASE ':memory:' AS images_db;
+             CREATE TABLE sources (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                last_downloaded TEXT,
+                country_code TEXT DEFAULT 'HU',
+                time_offset INTEGER DEFAULT 0,
+                sort_position INTEGER
+             );
+             CREATE TABLE favorites (title TEXT PRIMARY KEY);
+             CREATE TABLE channel_user_settings (
+                source_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                is_favorite INTEGER DEFAULT 0,
+                is_hidden INTEGER DEFAULT 0,
+                custom_icon TEXT,
+                custom_name TEXT,
+                PRIMARY KEY (source_id, channel_id)
+             );
+             CREATE TABLE channel_orders (
+                source_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (source_id, channel_id)
+             );
+             CREATE TABLE channel_sort_presets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                channel_order TEXT NOT NULL,
+                created_at TEXT
+             );
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE images_db.images (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE, mime_type TEXT NOT NULL, byte_size INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.image_urls (url TEXT PRIMARY KEY, image_id INTEGER NOT NULL, image_type TEXT NOT NULL, created_at TEXT NOT NULL);
+             CREATE TABLE images_db.failed_logo_cache (url TEXT PRIMARY KEY, status_code INTEGER, error TEXT NOT NULL, failed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+
+             INSERT INTO sources (id, name, url, last_downloaded, country_code, time_offset, sort_position)
+                VALUES ('s1', 'Local Src', 'https://local', '2026-01-01 10:00:00', 'HU', 0, 0);
+             INSERT INTO favorites (title) VALUES ('Local Fav Show');
+             INSERT INTO channel_user_settings (source_id, channel_id, is_favorite, is_hidden, custom_icon, custom_name)
+                VALUES ('s1', 'c1', 1, 1, 'https://local.example/old.png', 'Local Name');
+             INSERT INTO channel_orders (source_id, channel_id, position) VALUES ('s1', 'c1', 5);
+             INSERT INTO settings (key, value) VALUES ('language', 'hungarian');",
+        )
+        .unwrap();
+
+        let mut backup_settings = HashMap::new();
+        backup_settings.insert("language".to_string(), "english".to_string());
+        backup_settings.insert("tmdb_secure_key".to_string(), "secret".to_string());
+
+        let backup = BackupData {
+            version: 1,
+            exported_at: "2026-12-08".to_string(),
+            sources: vec![
+                Source {
+                    id: "s1".to_string(),
+                    name: "Backup Src 1".to_string(),
+                    url: "https://backup1".to_string(),
+                    last_downloaded: Some("2026-12-07 12:00:00".to_string()),
+                    country_code: Some("HU".to_string()),
+                    time_offset: Some(1),
+                    sort_position: Some(0),
+                    channel_count: None,
+                    favorite_count: None,
+                    hidden_count: None,
+                },
+                Source {
+                    id: "s2".to_string(),
+                    name: "Backup Src 2".to_string(),
+                    url: "https://backup2".to_string(),
+                    last_downloaded: Some("2026-12-07 12:00:00".to_string()),
+                    country_code: Some("DE".to_string()),
+                    time_offset: Some(0),
+                    sort_position: Some(1),
+                    channel_count: None,
+                    favorite_count: None,
+                    hidden_count: None,
+                },
+            ],
+            favorites: vec!["Backup Show".to_string()],
+            channel_user_settings: vec![ChannelUserSettingExport {
+                source_id: "s1".to_string(),
+                channel_id: "c1".to_string(),
+                is_favorite: false,
+                is_hidden: false,
+                custom_icon: Some("https://backup.example/new.png".to_string()),
+                custom_name: Some("Backup Name".to_string()),
+            }],
+            channel_orders: vec![
+                ChannelOrderExport {
+                    source_id: "s1".to_string(),
+                    channel_id: "c1".to_string(),
+                    position: 1,
+                },
+                ChannelOrderExport {
+                    source_id: "__ALL_FAVORITES__".to_string(),
+                    channel_id: "s1::c1".to_string(),
+                    position: 0,
+                },
+            ],
+            channel_sort_presets: vec![SortPreset {
+                id: 1,
+                name: "Preset 1".to_string(),
+                source_id: "s1".to_string(),
+                channel_order: vec!["c1".to_string()],
+                created_at: None,
+            }],
+            settings: backup_settings,
+        };
+
+        let summary = summarize_backup_data(&backup);
+        assert_eq!(summary.sources_count, 2);
+        assert_eq!(summary.channel_data_count, 2); // 1 unique channel (s1, c1) + 1 preset
+        assert_eq!(summary.logo_urls_count, 1);
+        assert_eq!(summary.favorite_channels_count, 0);
+        assert_eq!(summary.favorite_programmes_count, 1);
+        assert_eq!(summary.app_settings_count, 1); // excludes protected tmdb_secure_key
+
+        // 1) Restore ONLY logo_urls -> only custom_icon changes; everything else stays local
+        let only_logos = RestoreOptions {
+            sources: false,
+            channel_data: false,
+            logo_urls: true,
+            favorite_channels: false,
+            favorite_programmes: false,
+            app_settings: false,
+        };
+        import_settings_into_conn_with_options(&mut conn, backup.clone(), &only_logos).unwrap();
+
+        let (fav, hid, icon, name): (i32, i32, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT is_favorite, is_hidden, custom_icon, custom_name FROM channel_user_settings WHERE source_id = 's1' AND channel_id = 'c1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(fav, 1);
+        assert_eq!(hid, 1);
+        assert_eq!(icon.as_deref(), Some("https://backup.example/new.png"));
+        assert_eq!(name.as_deref(), Some("Local Name"));
+
+        let src_count: i64 = conn.query_row("SELECT COUNT(*) FROM sources", [], |r| r.get(0)).unwrap();
+        assert_eq!(src_count, 1);
+        let fav_prog: String = conn.query_row("SELECT title FROM favorites", [], |r| r.get(0)).unwrap();
+        assert_eq!(fav_prog, "Local Fav Show");
+        let lang: String = conn.query_row("SELECT value FROM settings WHERE key = 'language'", [], |r| r.get(0)).unwrap();
+        assert_eq!(lang, "hungarian");
+
+        // 2) Restore ONLY sources -> preserves local s1.last_downloaded, inserts s2 with NULL last_downloaded
+        let only_sources = RestoreOptions {
+            sources: true,
+            channel_data: false,
+            logo_urls: false,
+            favorite_channels: false,
+            favorite_programmes: false,
+            app_settings: false,
+        };
+        import_settings_into_conn_with_options(&mut conn, backup.clone(), &only_sources).unwrap();
+
+        let s1_dl: Option<String> = conn
+            .query_row("SELECT last_downloaded FROM sources WHERE id = 's1'", [], |r| r.get(0))
+            .unwrap();
+        let s2_dl: Option<String> = conn
+            .query_row("SELECT last_downloaded FROM sources WHERE id = 's2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(s1_dl.as_deref(), Some("2026-01-01 10:00:00"));
+        assert_eq!(s2_dl, None);
+
+        // 3) Selective CSV/channel import: only favorite_channels -> updates is_favorite without overwriting custom_icon/custom_name
+        let csv_data = ChannelDataExport {
+            version: 1,
+            exported_at: "2026-12-08".to_string(),
+            channels: vec![ChannelExportRow {
+                source_id: "s1".to_string(),
+                source_name: "Src".to_string(),
+                source_url: "https://backup1".to_string(),
+                channel_id: "c1".to_string(),
+                channel_name: "Ch 1".to_string(),
+                is_favorite: 0,
+                is_hidden: 0,
+                position: Some(99),
+                custom_icon: Some("https://csv.example/should_not_apply.png".to_string()),
+                custom_name: Some("CSV Should Not Apply".to_string()),
+            }],
+        };
+        let only_fav_ch = RestoreOptions {
+            sources: false,
+            channel_data: false,
+            logo_urls: false,
+            favorite_channels: true,
+            favorite_programmes: false,
+            app_settings: false,
+        };
+        import_channel_data_into_conn_with_options(&mut conn, csv_data, &only_fav_ch).unwrap();
+
+        let (fav2, hid2, icon2, name2): (i32, i32, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT is_favorite, is_hidden, custom_icon, custom_name FROM channel_user_settings WHERE source_id = 's1' AND channel_id = 'c1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(fav2, 0);
+        assert_eq!(hid2, 1);
+        assert_eq!(icon2.as_deref(), Some("https://backup.example/new.png"));
+        assert_eq!(name2.as_deref(), Some("Local Name"));
+        let pos: i64 = conn
+            .query_row(
+                "SELECT position FROM channel_orders WHERE source_id = 's1' AND channel_id = 'c1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pos, 5);
     }
 }
 

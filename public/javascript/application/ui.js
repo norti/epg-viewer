@@ -109,6 +109,213 @@ export function showPrompt(title, message, defaultValue = "") {
   });
 }
 
+export function showRestoreOptionsModal({
+  mode = "full",
+  sourceLabel = "",
+  timestamp = "",
+  clientName = "",
+  counts = {},
+} = {}) {
+  return new Promise((resolve) => {
+    const overlay = document.getElementById("restoreOptionsOverlay");
+    const titleEl = document.getElementById("restoreOptionsTitle");
+    const metaEl = document.getElementById("restoreOptionsMeta");
+    const hintEl = document.getElementById("restoreOptionsHint");
+    const listEl = document.getElementById("restoreOptionsList");
+    const selectAllBtn = document.getElementById("restoreSelectAllBtn");
+    const selectNoneBtn = document.getElementById("restoreSelectNoneBtn");
+    const cancelBtn = document.getElementById("restoreOptionsCancelBtn");
+    const closeBtn = document.getElementById("restoreOptionsClose");
+    const confirmBtn = document.getElementById("restoreOptionsConfirmBtn");
+
+    if (!overlay || !listEl || !confirmBtn) {
+      resolve({
+        sources: mode === "full",
+        channelData: true,
+        logoUrls: true,
+        favoriteChannels: true,
+        favoriteProgrammes: mode === "full",
+        appSettings: mode === "full",
+      });
+      return;
+    }
+
+    if (titleEl) {
+      titleEl.textContent =
+        mode === "channels"
+          ? t("restore_modal_title_channels")
+          : t("restore_modal_title");
+    }
+    if (hintEl) hintEl.textContent = t("restore_modal_hint");
+    if (selectAllBtn) selectAllBtn.textContent = t("restore_select_all");
+    if (selectNoneBtn) selectNoneBtn.textContent = t("restore_select_none");
+    if (cancelBtn) cancelBtn.textContent = t("btn_cancel");
+    confirmBtn.textContent = t("restore_confirm_btn");
+
+    if (metaEl) {
+      const metaParts = [];
+      if (sourceLabel) {
+        metaParts.push(t("restore_meta_source", { source: sourceLabel }));
+      }
+      if (timestamp) {
+        metaParts.push(t("restore_meta_date", { date: timestamp }));
+      }
+      if (clientName) {
+        metaParts.push(t("restore_meta_client", { client: clientName }));
+      }
+      if (metaParts.length > 0) {
+        metaEl.innerHTML = metaParts
+          .map((p) => `<span class="restore-meta-chip">${escapeHtml(p)}</span>`)
+          .join("");
+        metaEl.classList.remove("u-hidden");
+      } else {
+        metaEl.innerHTML = "";
+        metaEl.classList.add("u-hidden");
+      }
+    }
+
+    const allCategories = [
+      {
+        key: "sources",
+        title: t("restore_cat_sources_title"),
+        desc: t("restore_cat_sources_desc"),
+        count: Number(counts.sourcesCount) || 0,
+        fullOnly: true,
+      },
+      {
+        key: "channelData",
+        title: t("restore_cat_channel_data_title"),
+        desc: t("restore_cat_channel_data_desc"),
+        count: Number(counts.channelDataCount) || 0,
+        fullOnly: false,
+      },
+      {
+        key: "logoUrls",
+        title: t("restore_cat_logo_urls_title"),
+        desc: t("restore_cat_logo_urls_desc"),
+        count: Number(counts.logoUrlsCount) || 0,
+        fullOnly: false,
+      },
+      {
+        key: "favoriteChannels",
+        title: t("restore_cat_fav_channels_title"),
+        desc: t("restore_cat_fav_channels_desc"),
+        count: Number(counts.favoriteChannelsCount) || 0,
+        fullOnly: false,
+      },
+      {
+        key: "favoriteProgrammes",
+        title: t("restore_cat_fav_programmes_title"),
+        desc: t("restore_cat_fav_programmes_desc"),
+        count: Number(counts.favoriteProgrammesCount) || 0,
+        fullOnly: true,
+      },
+      {
+        key: "appSettings",
+        title: t("restore_cat_app_settings_title"),
+        desc: t("restore_cat_app_settings_desc"),
+        count: Number(counts.appSettingsCount) || 0,
+        fullOnly: true,
+      },
+    ];
+
+    const visibleCategories =
+      mode === "channels"
+        ? allCategories.filter((c) => !c.fullOnly)
+        : allCategories;
+    const anyNonEmpty = visibleCategories.some((c) => c.count > 0);
+
+    listEl.innerHTML = "";
+    const checkboxByKey = new Map();
+
+    for (const cat of visibleCategories) {
+      const isEmpty = cat.count === 0;
+      const defaultChecked = anyNonEmpty ? !isEmpty : true;
+      const row = document.createElement("label");
+      row.className = `restore-option-row${isEmpty ? " is-empty" : ""}`;
+      row.innerHTML = `
+        <input type="checkbox" class="restore-option-checkbox" data-key="${cat.key}" ${defaultChecked ? "checked" : ""} />
+        <div class="restore-option-text">
+          <div class="restore-option-top">
+            <span class="restore-option-title">${escapeHtml(cat.title)}</span>
+            <span class="restore-option-count">${escapeHtml(t("restore_count_badge", { count: cat.count }))}</span>
+          </div>
+          <div class="restore-option-desc">${escapeHtml(cat.desc)}</div>
+        </div>
+      `;
+      const cb = row.querySelector(".restore-option-checkbox");
+      checkboxByKey.set(cat.key, cb);
+      listEl.appendChild(row);
+    }
+
+    const syncConfirmDisabled = () => {
+      let anyChecked = false;
+      for (const cb of checkboxByKey.values()) {
+        if (cb.checked) {
+          anyChecked = true;
+          break;
+        }
+      }
+      confirmBtn.disabled = !anyChecked;
+    };
+
+    for (const cb of checkboxByKey.values()) {
+      cb.onchange = syncConfirmDisabled;
+    }
+    syncConfirmDisabled();
+
+    const cleanup = (result) => {
+      overlay.classList.remove("active");
+      overlay.onclick = null;
+      if (selectAllBtn) selectAllBtn.onclick = null;
+      if (selectNoneBtn) selectNoneBtn.onclick = null;
+      if (cancelBtn) cancelBtn.onclick = null;
+      if (closeBtn) closeBtn.onclick = null;
+      confirmBtn.onclick = null;
+      document.removeEventListener("keydown", onKeyDown);
+      resolve(result);
+    };
+
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        cleanup(null);
+      }
+    };
+
+    if (selectAllBtn) {
+      selectAllBtn.onclick = () => {
+        for (const cb of checkboxByKey.values()) cb.checked = true;
+        syncConfirmDisabled();
+      };
+    }
+    if (selectNoneBtn) {
+      selectNoneBtn.onclick = () => {
+        for (const cb of checkboxByKey.values()) cb.checked = false;
+        syncConfirmDisabled();
+      };
+    }
+    if (cancelBtn) cancelBtn.onclick = () => cleanup(null);
+    if (closeBtn) closeBtn.onclick = () => cleanup(null);
+    overlay.onclick = (e) => {
+      if (e.target === overlay) cleanup(null);
+    };
+    confirmBtn.onclick = () => {
+      const getVal = (k) => !!checkboxByKey.get(k)?.checked;
+      cleanup({
+        sources: mode === "full" ? getVal("sources") : false,
+        channelData: getVal("channelData"),
+        logoUrls: getVal("logoUrls"),
+        favoriteChannels: getVal("favoriteChannels"),
+        favoriteProgrammes: mode === "full" ? getVal("favoriteProgrammes") : false,
+        appSettings: mode === "full" ? getVal("appSettings") : false,
+      });
+    };
+
+    document.addEventListener("keydown", onKeyDown);
+    overlay.classList.add("active");
+  });
+}
+
 export async function openLogoSearchModal(channelName, countryCode = "HU") {
   const modal = document.getElementById("logoSearchModal");
   const closeBtn = document.getElementById("logoSearchClose");

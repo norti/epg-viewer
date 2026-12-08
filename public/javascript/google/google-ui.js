@@ -14,6 +14,7 @@ import {
   iconHtml,
   showConfirm,
   showAlert,
+  showRestoreOptionsModal,
   setExportImportStatus,
 } from "../application/ui.js";
 import { refreshSourcesFromDb } from "../application/sources.js";
@@ -546,61 +547,88 @@ async function loadFromDrive() {
 
   try {
     const preview = await invoke("google_load_from_drive");
-    const confirmed = await showConfirm(
-      t("google_load_confirm_title"),
-      t("google_load_confirm_body", {
-        date: formatLocaleDate(preview.timestamp),
-        client: preview.clientName,
-        settings: preview.settingsCount,
-        sources: preview.sourcesCount,
-        favorites: preview.favoritesCount,
-        presets: preview.presetsCount,
-      }),
-    );
-    if (!confirmed) {
+    const options = await showRestoreOptionsModal({
+      mode: "full",
+      sourceLabel: "Google Drive",
+      timestamp: formatLocaleDate(preview.timestamp),
+      clientName: preview.clientName || "",
+      counts: {
+        sourcesCount: preview.sourcesCount,
+        channelDataCount: preview.channelDataCount,
+        logoUrlsCount: preview.logoUrlsCount,
+        favoriteChannelsCount: preview.favoriteChannelsCount,
+        favoriteProgrammesCount:
+          preview.favoriteProgrammesCount ?? preview.favoritesCount,
+        appSettingsCount: preview.settingsCount,
+      },
+    });
+    if (!options) {
       const statusEl = document.getElementById("googleDriveStatus");
       if (statusEl) statusEl.classList.add("u-hidden");
       return;
     }
 
-    await invoke("google_apply_drive_data");
+    setExportImportStatus("googleDriveStatus", t("status_importing"), "loading");
+    await invoke("google_apply_drive_data", { options });
     newerRemoteAvailable = false;
     syncState = await invoke("google_get_sync_state");
     renderDriveSection();
     setExportImportStatus("googleDriveStatus", t("google_load_success"), "success");
     await showAlert(t("alert_success_title"), t("google_load_success"));
 
-    // Clean in-app reload matching settings.js import flow (no location.reload)
-    clearChannelLogoPreviewCache();
-    invalidateChannelOrderCache();
-    invalidateEpgSourceCache();
-    await refreshSourcesFromDb();
-    setFavoritesList(await invoke("get_favorites"));
-    state.settings = await invoke("get_settings");
-    if (isAndroid()) {
-      state.currentLayout = "vertical";
-      if (state.settings?.view_step_min) {
-        state.currentStepMin = parseInt(state.settings.view_step_min, 10) || state.currentStepMin;
-      }
-      if (state.settings?.view_minute_height) {
-        const parsedH = parseFloat(state.settings.view_minute_height);
-        if (!isNaN(parsedH) && parsedH > 0) {
-          state.currentMinuteHeight = parsedH;
-        }
-      }
-      const viewSel = document.getElementById("viewSelect");
-      if (viewSel) viewSel.value = String(state.currentStepMin);
-      const mobileViewSel = document.getElementById("mobileViewSelect");
-      if (mobileViewSel) mobileViewSel.value = String(state.currentStepMin);
+    // Clean in-app reload matching settings.js selective import flow (no location.reload)
+    const touchedChannelsOrSources =
+      options.sources ||
+      options.channelData ||
+      options.logoUrls ||
+      options.favoriteChannels;
+    if (touchedChannelsOrSources) {
+      clearChannelLogoPreviewCache();
+      invalidateChannelOrderCache();
+      invalidateEpgSourceCache();
+      await refreshSourcesFromDb();
     }
-    await setLanguage(state.settings.language || "hungarian", {
-      persist: false,
-      notify: true,
-    });
-    await fetchEPG({ forceReload: true });
-    refreshFavoritesModalIfOpen();
-    await renderChannelOrderList();
-    ensureRestoredLogosCached();
+    if (options.favoriteProgrammes) {
+      setFavoritesList(await invoke("get_favorites"));
+      refreshFavoritesModalIfOpen();
+    }
+    if (options.appSettings) {
+      state.settings = await invoke("get_settings");
+      if (isAndroid()) {
+        state.currentLayout = "vertical";
+        if (state.settings?.view_step_min) {
+          state.currentStepMin =
+            parseInt(state.settings.view_step_min, 10) || state.currentStepMin;
+        }
+        if (state.settings?.view_minute_height) {
+          const parsedH = parseFloat(state.settings.view_minute_height);
+          if (!isNaN(parsedH) && parsedH > 0) {
+            state.currentMinuteHeight = parsedH;
+          }
+        }
+        const viewSel = document.getElementById("viewSelect");
+        if (viewSel) viewSel.value = String(state.currentStepMin);
+        const mobileViewSel = document.getElementById("mobileViewSelect");
+        if (mobileViewSel) mobileViewSel.value = String(state.currentStepMin);
+      }
+      await setLanguage(state.settings.language || "hungarian", {
+        persist: false,
+        notify: true,
+      });
+    }
+    if (
+      touchedChannelsOrSources ||
+      options.favoriteProgrammes ||
+      options.appSettings
+    ) {
+      await fetchEPG({ forceReload: true });
+    }
+    if (touchedChannelsOrSources) {
+      await renderChannelOrderList();
+    }
+    if (options.logoUrls || options.sources) {
+      ensureRestoredLogosCached();
+    }
   } catch (e) {
     const msg = formatGoogleError(e);
     setExportImportStatus("googleDriveStatus", msg, "error");
