@@ -169,18 +169,37 @@ dependencies {
 
 apply(from = file("tauri.build.gradle.kts"))
 
+abstract class CopyReleaseApkTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val sourceApk: RegularFileProperty
+
+    @get:OutputFile
+    abstract val destinationApk: RegularFileProperty
+
+    @TaskAction
+    fun copyApk() {
+        val src = sourceApk.get().asFile
+        val dst = destinationApk.get().asFile
+        dst.parentFile?.mkdirs()
+        src.copyTo(dst, overwrite = true)
+    }
+}
+
 val releaseApkVersionName = resolvedVersionName
 val releaseApkVariants = listOf(
-    "arm64" to "assembleArm64Release",
-    "universal" to "assembleUniversalRelease",
+    "arm64" to "Arm64",
+    "universal" to "Universal",
 )
 
-releaseApkVariants.forEach { (abi, assembleTaskName) ->
-    val copyTask = tasks.register<Copy>("copyReleaseApk_${abi}") {
+releaseApkVariants.forEach { (abi, variantPrefix) ->
+    val assembleTaskName = "assemble${variantPrefix}Release"
+    val packageTaskName = "package${variantPrefix}Release"
+    val copyTask = tasks.register<CopyReleaseApkTask>("copyReleaseApk_${abi}") {
         val apkDir = layout.buildDirectory.dir("outputs/apk/$abi/release")
-        from(apkDir.map { it.file("app-$abi-release.apk") })
-        into(apkDir)
-        rename("app-$abi-release.apk", "epg-viewer-$releaseApkVersionName-$abi-release.apk")
+        sourceApk.set(apkDir.map { it.file("app-$abi-release.apk") })
+        destinationApk.set(apkDir.map { it.file("epg-viewer-$releaseApkVersionName-$abi-release.apk") })
+        mustRunAfter(assembleTaskName, packageTaskName)
     }
     tasks.matching { it.name == assembleTaskName }.configureEach {
         finalizedBy(copyTask)
