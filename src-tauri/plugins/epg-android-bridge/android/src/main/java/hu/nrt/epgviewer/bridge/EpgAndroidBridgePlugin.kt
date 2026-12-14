@@ -12,6 +12,8 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 @InvokeArg
 class PingArgs {
@@ -75,6 +77,7 @@ class EpgAndroidBridgePlugin(private val activity: Activity) : Plugin(activity) 
     private val saf = SafFileHandler()
     private val systemUi = SystemUiHelper()
     private val apkInstaller = ApkInstaller()
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     @Volatile
     private var webView: WebView? = null
@@ -86,6 +89,7 @@ class EpgAndroidBridgePlugin(private val activity: Activity) : Plugin(activity) 
         this.webView = webView
         systemUi.configureSystemBars(activity, "#181920")
         systemUi.installBackDispatcher(activity) { this.webView }
+        ioExecutor.execute { saf.cleanupExportsDir(activity, 0L) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -99,6 +103,8 @@ class EpgAndroidBridgePlugin(private val activity: Activity) : Plugin(activity) 
     override fun onDestroy(activity: AppCompatActivity) {
         oauth.cancel()
         systemUi.releaseWakeLock()
+        saf.cleanupExportsDir(activity, 0L)
+        ioExecutor.shutdownNow()
     }
 
     @Command
@@ -184,14 +190,16 @@ class EpgAndroidBridgePlugin(private val activity: Activity) : Plugin(activity) 
             invoke.reject("Hiányzó cél URI vagy tartalom a mentéshez.")
             return
         }
-        try {
-            saf.writeTextToUri(activity, uri, content)
-            invoke.resolve(JSObject().apply {
-                put("saved", true)
-                put("cancelled", false)
-            })
-        } catch (e: Exception) {
-            invoke.reject(e.message ?: "SAF írási hiba")
+        ioExecutor.execute {
+            try {
+                saf.writeTextToUri(activity, uri, content)
+                invoke.resolve(JSObject().apply {
+                    put("saved", true)
+                    put("cancelled", false)
+                })
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "SAF írási hiba")
+            }
         }
     }
 
@@ -225,15 +233,17 @@ class EpgAndroidBridgePlugin(private val activity: Activity) : Plugin(activity) 
             })
             return
         }
-        try {
-            val (content, name) = saf.readTextFromUri(activity, uri)
-            invoke.resolve(JSObject().apply {
-                put("cancelled", false)
-                put("content", content)
-                put("name", name)
-            })
-        } catch (e: Exception) {
-            invoke.reject(e.message ?: "SAF olvasási hiba")
+        ioExecutor.execute {
+            try {
+                val (content, name) = saf.readTextFromUri(activity, uri)
+                invoke.resolve(JSObject().apply {
+                    put("cancelled", false)
+                    put("content", content)
+                    put("name", name)
+                })
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "SAF olvasási hiba")
+            }
         }
     }
 

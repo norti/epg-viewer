@@ -1101,9 +1101,15 @@ pub async fn install_available_update(
         return Err(ANDROID_PERMISSION_REQUIRED_CODE.to_string());
     }
 
-    let install_res = app.epg_android_bridge().install_apk(InstallApkRequest {
-        file_path: final_apk_path.to_string_lossy().into_owned(),
-    });
+    let apk_path_str = final_apk_path.to_string_lossy().into_owned();
+    let app_for_install = app.clone();
+    let install_res = tokio::task::spawn_blocking(move || {
+        app_for_install.epg_android_bridge().install_apk(InstallApkRequest {
+            file_path: apk_path_str,
+        })
+    })
+    .await
+    .map_err(|e| format!("APK telepítő szálhiba: {}", e))?;
 
     if install_res.is_ok() {
         // Keep pending_android_update stored in state in case user returns to retry; guard restores it automatically on drop!

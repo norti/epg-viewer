@@ -5,8 +5,12 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
+
+private const val MAX_SAF_READ_BYTES = 25 * 1024 * 1024L
+private const val SHARE_EXPORT_RETENTION_MS = 60 * 60 * 1000L
 
 class SafFileHandler {
     fun createSaveIntent(fileName: String, mimeType: String): Intent {
@@ -43,15 +47,46 @@ class SafFileHandler {
     }
 
     fun readTextFromUri(activity: Activity, uri: Uri): Pair<String, String?> {
-        val content = activity.contentResolver.openInputStream(uri)?.use { input ->
-            input.readBytes().toString(StandardCharsets.UTF_8)
+        val reportedSize = queryFileSize(activity, uri)
+        if (reportedSize != null && reportedSize > MAX_SAF_READ_BYTES) {
+            throw IllegalStateException("ERR_SAF_FILE_TOO_LARGE")
+        }
+
+        val bytes = activity.contentResolver.openInputStream(uri)?.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n.toLong()
+                if (total > MAX_SAF_READ_BYTES) {
+                    throw IllegalStateException("ERR_SAF_FILE_TOO_LARGE")
+                }
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
         } ?: throw IllegalStateException("Nem sikerült megnyitni a kiválasztott fájlt.")
 
+        val content = String(bytes, StandardCharsets.UTF_8)
         val name = queryDisplayName(activity, uri)
         return Pair(content, name)
     }
 
+    fun cleanupExportsDir(activity: Activity, maxAgeMs: Long) {
+        val exportDir = File(activity.cacheDir, "exports")
+        if (!exportDir.exists() || !exportDir.isDirectory) return
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        exportDir.listFiles()?.forEach { f ->
+            if (f.isFile && (maxAgeMs <= 0L || f.lastModified() < cutoff)) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
     fun shareTextFile(activity: Activity, fileName: String, mimeType: String, content: String) {
+        // Only prune exports older than 1 hour so active Intent.ACTION_SEND FileProvider shares are never broken.
+        cleanupExportsDir(activity, SHARE_EXPORT_RETENTION_MS)
         val safeName = sanitizeFileName(fileName)
         val exportDir = File(activity.cacheDir, "exports").apply { mkdirs() }
         val targetFile = File(exportDir, safeName)
@@ -72,6 +107,20 @@ class SafFileHandler {
         val chooser = Intent.createChooser(shareIntent, null)
         activity.runOnUiThread {
             activity.startActivity(chooser)
+        }
+    }
+
+    private fun queryFileSize(activity: Activity, uri: Uri): Long? {
+        return try {
+            activity.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else null
+                    } else null
+                }
+        } catch (_: Exception) {
+            null
         }
     }
 

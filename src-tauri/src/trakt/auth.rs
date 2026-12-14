@@ -177,6 +177,7 @@ pub fn save_custom_client_secret(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save_tokens_tx(
     conn: &mut Connection,
     store: &dyn SecretStore,
@@ -231,6 +232,107 @@ pub fn load_tokens_from_db(
         refresh_token,
         expires_at,
     }))
+}
+
+async fn load_tokens_async(state: &AppState) -> Result<Option<TraktToken>, String> {
+    let row: Option<(String, String, i64)> = state
+        .run_ro(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT access_blob, refresh_blob, expires_at FROM trakt_auth WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok())
+        })
+        .await?;
+
+    let Some((access_blob, refresh_blob, expires_at)) = row else {
+        return Ok(None);
+    };
+    if access_blob.trim().is_empty() || refresh_blob.trim().is_empty() {
+        return Ok(None);
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let store = default_secret_store();
+        let access_token = unprotect_str(store.as_ref(), &access_blob)?;
+        let refresh_token = unprotect_str(store.as_ref(), &refresh_blob)?;
+        Ok(Some(TraktToken {
+            access_token,
+            refresh_token,
+            expires_at,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn save_tokens_async(
+    state: &AppState,
+    access_token: &str,
+    refresh_token: &str,
+    expires_at: i64,
+) -> Result<(), String> {
+    let acc = access_token.to_string();
+    let ref_t = refresh_token.to_string();
+    let (access_blob, refresh_blob) = tokio::task::spawn_blocking(move || {
+        let store = default_secret_store();
+        let access_blob = protect_str(store.as_ref(), &acc)?;
+        let refresh_blob = protect_str(store.as_ref(), &ref_t)?;
+        Ok::<_, String>((access_blob, refresh_blob))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let now = now_iso_utc();
+    let mut conn = state.db.lock().await;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO trakt_auth (id, access_blob, refresh_blob, client_secret_blob, expires_at, created_at)
+         VALUES (1, ?1, ?2, NULL, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET
+            access_blob = excluded.access_blob,
+            refresh_blob = excluded.refresh_blob,
+            expires_at = excluded.expires_at,
+            created_at = excluded.created_at",
+        params![access_blob, refresh_blob, expires_at, now],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn load_client_id_and_secret_async(
+    state: &AppState,
+) -> Result<(String, Option<Zeroizing<String>>), String> {
+    let (client_id, secret_blob) = state
+        .run_ro(|conn| {
+            let cid = get_client_id(conn);
+            let blob: Option<String> = conn
+                .query_row("SELECT client_secret_blob FROM trakt_auth WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .ok()
+                .flatten();
+            Ok((cid, blob))
+        })
+        .await?;
+
+    let client_secret = match secret_blob {
+        Some(b) if !b.trim().is_empty() => tokio::task::spawn_blocking(move || {
+            let store = default_secret_store();
+            unprotect_str(store.as_ref(), &b)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .await
+        .ok()
+        .flatten(),
+        _ => None,
+    };
+
+    Ok((client_id, client_secret))
 }
 
 pub fn clear_tokens_from_db(conn: &Connection) -> Result<(), String> {
@@ -302,14 +404,12 @@ pub async fn get_auth_status(state: &AppState) -> Result<TraktAuthStatus, String
     } else if !has_db_token {
         (false, None)
     } else {
-        // Populate in-memory token cache once via DPAPI so future calls hit the fast path
+        // Populate in-memory token cache once via SecretStore outside DB lock so future calls hit the fast path
         let mut guard = state.trakt.token.lock().await;
         if let Some(ref t) = *guard {
             (true, Some(t.expires_at))
         } else {
-            let store = default_secret_store();
-            let conn = state.db.lock().await;
-            let loaded = load_tokens_from_db(&conn, store.as_ref()).ok().flatten();
+            let loaded = load_tokens_async(state).await.ok().flatten();
             match loaded {
                 Some(t) => {
                     let exp = t.expires_at;
@@ -447,17 +547,13 @@ pub async fn poll_device_token_once(
             };
             let expires_at = base_ts + tok_resp.expires_in;
 
-            let store = default_secret_store();
-            {
-                let mut conn = state.db.lock().await;
-                save_tokens_tx(
-                    &mut conn,
-                    store.as_ref(),
-                    &tok_resp.access_token,
-                    &tok_resp.refresh_token,
-                    expires_at,
-                )?;
-            }
+            save_tokens_async(
+                state,
+                &tok_resp.access_token,
+                &tok_resp.refresh_token,
+                expires_at,
+            )
+            .await?;
             {
                 let mut guard = state.trakt.token.lock().await;
                 *guard = Some(TraktToken {
@@ -498,14 +594,9 @@ async fn poll_device_token_task(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let state = app.state::<AppState>();
-    let (client_id, client_secret) = {
-        let store = default_secret_store();
-        let conn = state.db.lock().await;
-        (
-            get_client_id(&conn),
-            get_custom_client_secret(&conn, store.as_ref()),
-        )
-    };
+    let (client_id, client_secret) = load_client_id_and_secret_async(state.inner())
+        .await
+        .unwrap_or_else(|_| (crate::trakt::DEFAULT_TRAKT_CLIENT_ID.to_string(), None));
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(expires_in);
     let mut delay = interval;
@@ -632,9 +723,7 @@ pub async fn ensure_valid_token(
 ) -> Result<Zeroizing<String>, String> {
     let mut guard = state.trakt.token.lock().await;
     if guard.is_none() {
-        let store = default_secret_store();
-        let conn = state.db.lock().await;
-        *guard = load_tokens_from_db(&conn, store.as_ref())?;
+        *guard = load_tokens_async(state).await?;
     }
 
     let Some(ref tok) = *guard else {
@@ -655,9 +744,7 @@ pub async fn force_refresh_token(
 ) -> Result<Zeroizing<String>, String> {
     let mut guard = state.trakt.token.lock().await;
     if guard.is_none() {
-        let store = default_secret_store();
-        let conn = state.db.lock().await;
-        *guard = load_tokens_from_db(&conn, store.as_ref())?;
+        *guard = load_tokens_async(state).await?;
     }
     let Some(ref current) = *guard else {
         return Err("TRAKT_NOT_LOGGED_IN".to_string());
@@ -678,14 +765,7 @@ async fn refresh_token_locked(
         None => return Err("TRAKT_NOT_LOGGED_IN".to_string()),
     };
 
-    let (client_id, client_secret) = {
-        let store = default_secret_store();
-        let conn = state.db.lock().await;
-        (
-            get_client_id(&conn),
-            get_custom_client_secret(&conn, store.as_ref()),
-        )
-    };
+    let (client_id, client_secret) = load_client_id_and_secret_async(state).await?;
 
     let url = format!("{}/oauth/token", state.trakt.auth_base);
     let mut payload = json!({
@@ -724,17 +804,13 @@ async fn refresh_token_locked(
         };
         let expires_at = base_ts + tok_resp.expires_in;
 
-        let store = default_secret_store();
-        {
-            let mut conn = state.db.lock().await;
-            save_tokens_tx(
-                &mut conn,
-                store.as_ref(),
-                &tok_resp.access_token,
-                &tok_resp.refresh_token,
-                expires_at,
-            )?;
-        }
+        save_tokens_async(
+            state,
+            &tok_resp.access_token,
+            &tok_resp.refresh_token,
+            expires_at,
+        )
+        .await?;
 
         let new_tok = TraktToken {
             access_token: Zeroizing::new(tok_resp.access_token),
@@ -855,7 +931,7 @@ pub async fn logout(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<
     let new_ver = {
         let ver = state.trakt.watchlist_version.fetch_add(1, Ordering::SeqCst) + 1;
         let mut idx = state.trakt.title_index.write().await;
-        *idx = crate::trakt::matcher::TitleIndex::default();
+        *idx = std::sync::Arc::new(crate::trakt::matcher::TitleIndex::default());
         let mut mc = state.trakt.match_cache.write().await;
         mc.0 = ver;
         mc.1.clear();

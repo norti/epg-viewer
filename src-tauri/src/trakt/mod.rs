@@ -35,7 +35,7 @@ pub struct TraktState {
     pub inflight: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub watchlist_version: AtomicU64,
     pub token: Mutex<Option<auth::TraktToken>>,
-    pub title_index: RwLock<matcher::TitleIndex>,
+    pub title_index: RwLock<Arc<matcher::TitleIndex>>,
     pub match_cache: RwLock<(u64, HashMap<String, bool>)>,
     pub login_cancel: Mutex<Option<watch::Sender<bool>>>,
     pub sync_lock: Mutex<()>,
@@ -46,6 +46,8 @@ pub struct TraktState {
     pub last_sync_done: std::sync::Mutex<Option<Instant>>,
     /// Cooperative cancel flag for an active Trakt sync (set by `trakt_cancel_sync`).
     pub sync_cancel: AtomicBool,
+    /// Single-flight guard for background history poster enrichment.
+    pub history_enrich_running: AtomicBool,
     /// Live progress/state of an active Trakt sync so Settings & Header can reflect it anytime.
     pub sync_runtime: std::sync::Mutex<sync::SyncRuntimeState>,
 }
@@ -86,7 +88,7 @@ impl TraktState {
             inflight: std::sync::Mutex::new(HashMap::new()),
             watchlist_version: AtomicU64::new(initial_version),
             token: Mutex::new(None),
-            title_index: RwLock::new(title_index),
+            title_index: RwLock::new(Arc::new(title_index)),
             match_cache: RwLock::new((0, HashMap::new())),
             login_cancel: Mutex::new(None),
             sync_lock: Mutex::new(()),
@@ -94,6 +96,7 @@ impl TraktState {
             manual_gate: Mutex::new(()),
             last_sync_done: std::sync::Mutex::new(None),
             sync_cancel: AtomicBool::new(false),
+            history_enrich_running: AtomicBool::new(false),
             sync_runtime: std::sync::Mutex::new(sync::SyncRuntimeState::default()),
         }
     }

@@ -96,10 +96,42 @@ async fn reset_request_stats(state: tauri::State<'_, AppState>) -> Result<(), St
     Ok(())
 }
 
+#[derive(Default)]
+pub struct RoDbPool {
+    pub slots: Vec<std::sync::Arc<std::sync::Mutex<Option<Connection>>>>,
+    next_idx: std::sync::atomic::AtomicUsize,
+}
+
+impl RoDbPool {
+    pub fn from_connections(conns: Vec<Connection>) -> Self {
+        let slots = conns
+            .into_iter()
+            .map(|c| std::sync::Arc::new(std::sync::Mutex::new(Some(c))))
+            .collect();
+        Self {
+            slots,
+            next_idx: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+pub fn run_blocking_in_place<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub db: Mutex<Connection>,
-    pub epg_ro_db: Option<std::sync::Arc<std::sync::Mutex<Option<Connection>>>>,
+    pub epg_ro_db: RoDbPool,
     pub images_ro_db: Option<std::sync::Arc<std::sync::Mutex<Option<Connection>>>>,
     pub http: reqwest::Client,
     pub http_epg: reqwest::Client,
@@ -175,20 +207,46 @@ fn open_epg_ro_connection(data_dir: &std::path::Path) -> Option<Connection> {
     }
 }
 
+fn ro_pool_size() -> usize {
+    #[cfg(target_os = "android")]
+    {
+        2
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        3
+    }
+}
+
+fn open_epg_ro_pool(data_dir: &std::path::Path) -> RoDbPool {
+    let size = ro_pool_size();
+    let mut conns = Vec::with_capacity(size);
+    for _ in 0..size {
+        if let Some(c) = open_epg_ro_connection(data_dir) {
+            conns.push(c);
+        }
+    }
+    RoDbPool::from_connections(conns)
+}
+
 /// Temporarily closes read-only DB connections and disables SQLite mmap so WAL truncation and
 /// `VACUUM` can shrink `epg.db` / `images.db` on Windows, then reopens them on drop.
+/// Locks all RO pool slots in strictly ascending `0..N` order AFTER `state.db.lock().await`.
 struct RoDbPauseGuard<'a> {
     state: &'a AppState,
     conn: &'a Connection,
-    epg_guard: Option<std::sync::MutexGuard<'a, Option<Connection>>>,
+    epg_guards: Vec<std::sync::MutexGuard<'a, Option<Connection>>>,
     images_guard: Option<std::sync::MutexGuard<'a, Option<Connection>>>,
 }
 
 impl<'a> RoDbPauseGuard<'a> {
     fn acquire(state: &'a AppState, conn: &'a Connection) -> Self {
-        let mut epg_guard = state.epg_ro_db.as_ref().and_then(|arc| arc.lock().ok());
-        if let Some(ref mut g) = epg_guard {
-            let _ = g.take();
+        let mut epg_guards = Vec::with_capacity(state.epg_ro_db.slots.len());
+        for slot in &state.epg_ro_db.slots {
+            if let Ok(mut g) = slot.lock() {
+                let _ = g.take();
+                epg_guards.push(g);
+            }
         }
         let mut images_guard = state.images_ro_db.as_ref().and_then(|arc| arc.lock().ok());
         if let Some(ref mut g) = images_guard {
@@ -198,7 +256,7 @@ impl<'a> RoDbPauseGuard<'a> {
         Self {
             state,
             conn,
-            epg_guard,
+            epg_guards,
             images_guard,
         }
     }
@@ -211,7 +269,7 @@ impl Drop for RoDbPauseGuard<'_> {
             main_mmap_size_bytes()
         );
         let _ = self.conn.execute_batch(&pragma);
-        if let Some(ref mut g) = self.epg_guard {
+        for g in &mut self.epg_guards {
             **g = open_epg_ro_connection(&self.state.data_dir);
         }
         if let Some(ref mut g) = self.images_guard {
@@ -226,11 +284,27 @@ impl AppState {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, String> + Send + 'static,
     {
-        if let Some(ro_arc) = &self.epg_ro_db {
-            let ro = std::sync::Arc::clone(ro_arc);
+        if !self.epg_ro_db.slots.is_empty() {
+            let slots: Vec<std::sync::Arc<std::sync::Mutex<Option<Connection>>>> =
+                self.epg_ro_db.slots.iter().map(std::sync::Arc::clone).collect();
+            let start_idx = self
+                .epg_ro_db
+                .next_idx
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let ro_res = tokio::task::spawn_blocking(
                 move || -> std::result::Result<Result<T, String>, Option<F>> {
-                    match ro.lock() {
+                    let len = slots.len();
+                    for offset in 0..len {
+                        let slot = &slots[(start_idx + offset) % len];
+                        if let Ok(guard) = slot.try_lock() {
+                            if let Some(conn) = guard.as_ref() {
+                                return Ok(f(conn));
+                            }
+                            return Err(Some(f));
+                        }
+                    }
+                    let fallback_slot = &slots[start_idx % len];
+                    match fallback_slot.lock() {
                         Ok(guard) => {
                             if let Some(conn) = guard.as_ref() {
                                 Ok(f(conn))
@@ -249,13 +323,13 @@ impl AppState {
                 Ok(res) => res,
                 Err(Some(f_fallback)) => {
                     let conn = self.db.lock().await;
-                    f_fallback(&conn)
+                    run_blocking_in_place(|| f_fallback(&conn))
                 }
                 Err(None) => Err("RO DB lock hiba".to_string()),
             }
         } else {
             let conn = self.db.lock().await;
-            f(&conn)
+            run_blocking_in_place(|| f(&conn))
         }
     }
 }
@@ -2009,33 +2083,35 @@ async fn search_epg_grid(
 
 #[tauri::command]
 async fn get_sources(state: tauri::State<'_, AppState>) -> Result<Vec<Source>, String> {
-    let conn = state.db.lock().await;
-    let mut stmt = conn.prepare(
-        "SELECT s.id, s.name, s.url, s.last_downloaded, s.country_code, s.time_offset, s.sort_position,
-                (SELECT COUNT(*) FROM channels c WHERE c.source_id = s.id) AS ch_count,
-                (SELECT COUNT(*) FROM channel_user_settings cus WHERE cus.source_id = s.id AND cus.is_favorite = 1) AS fav_count,
-                (SELECT COUNT(*) FROM channel_user_settings cus WHERE cus.source_id = s.id AND cus.is_hidden = 1) AS hid_count
-         FROM sources s
-         ORDER BY COALESCE(s.sort_position, s.rowid) ASC"
-    ).map_err(|e| e.to_string())?;
+    state
+        .run_ro(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.name, s.url, s.last_downloaded, s.country_code, s.time_offset, s.sort_position,
+                        (SELECT COUNT(*) FROM channels c WHERE c.source_id = s.id) AS ch_count,
+                        (SELECT COUNT(*) FROM channel_user_settings cus WHERE cus.source_id = s.id AND cus.is_favorite = 1) AS fav_count,
+                        (SELECT COUNT(*) FROM channel_user_settings cus WHERE cus.source_id = s.id AND cus.is_hidden = 1) AS hid_count
+                 FROM sources s
+                 ORDER BY COALESCE(s.sort_position, s.rowid) ASC"
+            ).map_err(|e| e.to_string())?;
 
-    let rows = stmt.query_map([], |row| {
-        Ok(Source {
-            id: row.get(0)?,
-            name: row.get(1)?,
-            url: row.get(2)?,
-            last_downloaded: row.get(3)?,
-            country_code: row.get(4)?,
-            time_offset: row.get(5)?,
-            sort_position: row.get(6)?,
-            channel_count: Some(row.get(7)?),
-            favorite_count: Some(row.get(8)?),
-            hidden_count: Some(row.get(9)?),
+            let rows = stmt.query_map([], |row| {
+                Ok(Source {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    url: row.get(2)?,
+                    last_downloaded: row.get(3)?,
+                    country_code: row.get(4)?,
+                    time_offset: row.get(5)?,
+                    sort_position: row.get(6)?,
+                    channel_count: Some(row.get(7)?),
+                    favorite_count: Some(row.get(8)?),
+                    hidden_count: Some(row.get(9)?),
+                })
+            }).map_err(|e| e.to_string())?;
+
+            Ok(rows.flatten().collect())
         })
-    }).map_err(|e| e.to_string())?;
-
-    let sources: Vec<Source> = rows.flatten().collect();
-    Ok(sources)
+        .await
 }
 
 #[tauri::command]
@@ -2678,8 +2754,9 @@ async fn get_cached_logo(state: tauri::State<'_, AppState>, url: String) -> Resu
     if clean_url.is_empty() {
         return Ok(None);
     }
-    let conn = state.db.lock().await;
-    Ok(read_cached_image_url(&conn, &clean_url))
+    state
+        .run_ro(move |conn| Ok(read_cached_image_url(conn, &clean_url)))
+        .await
 }
 
 const MAX_CACHED_IMAGE_BYTES: usize = 15 * 1024 * 1024;
@@ -3706,8 +3783,9 @@ fn get_image_cache_stats_from_conn(conn: &Connection) -> CacheStats {
 
 #[tauri::command]
 async fn get_image_cache_stats(state: tauri::State<'_, AppState>) -> Result<CacheStats, String> {
-    let conn = state.db.lock().await;
-    Ok(get_image_cache_stats_from_conn(&conn))
+    state
+        .run_ro(|conn| Ok(get_image_cache_stats_from_conn(conn)))
+        .await
 }
 
 pub(crate) fn clear_logo_cache_in_conn(conn: &Connection) -> Result<usize, String> {
@@ -3841,6 +3919,13 @@ fn checkpoint_wal_truncate(conn: &Connection) {
     }
 }
 
+fn checkpoint_wal_passive(conn: &Connection) {
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    if is_images_db_attached(conn) {
+        let _ = conn.execute_batch("PRAGMA images_db.wal_checkpoint(PASSIVE);");
+    }
+}
+
 fn sqlite_db_bytes(conn: &Connection, schema: &str, file_path: Option<&std::path::Path>) -> u64 {
     if let Some(p) = file_path {
         if let Ok(meta) = fs::metadata(p) {
@@ -3937,17 +4022,62 @@ pub(crate) fn get_database_stats_inner(
     }
 }
 
+fn available_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let dir = if path.is_file() { path.parent()? } else { path };
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut free_bytes: u64 = 0;
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_bytes,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Some(free_bytes)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 pub(crate) fn maintain_database_inner(
     conn: &Connection,
     epg_path: Option<&std::path::Path>,
     images_path: Option<&std::path::Path>,
 ) -> Result<MaintenanceResult, String> {
     let has_images = is_images_db_attached(conn);
-    let before_bytes = sqlite_db_bytes(conn, "main", epg_path).saturating_add(if has_images {
+    let epg_bytes = sqlite_db_bytes(conn, "main", epg_path);
+    let img_bytes = if has_images {
         sqlite_db_bytes(conn, "images_db", images_path)
     } else {
         0
-    });
+    };
+    let before_bytes = epg_bytes.saturating_add(img_bytes);
+
+    if let Some(target_path) = epg_path.or(images_path) {
+        if let Some(avail) = available_disk_bytes(target_path) {
+            let max_db_needed = epg_bytes.max(img_bytes);
+            let required = max_db_needed.saturating_add(max_db_needed / 10);
+            if required > 0 && avail < required {
+                return Err(format!(
+                    "Nincs elég szabad tárhely az adatbázis tömörítéséhez (szükséges ~{} MB, elérhető {} MB).",
+                    required.div_ceil(1024 * 1024),
+                    avail / (1024 * 1024)
+                ));
+            }
+        }
+    }
 
     let pruned_http_cache =
         trakt::client::prune_http_cache(conn) + google::prune_http_cache(conn);
@@ -3981,7 +4111,6 @@ pub(crate) fn maintain_database_inner(
         0
     };
 
-    let _ = conn.execute("PRAGMA optimize", []);
     checkpoint_wal_truncate(conn);
     conn.execute("VACUUM", [])
         .map_err(|e| format!("epg.db VACUUM hiba: {}", e))?;
@@ -3990,6 +4119,7 @@ pub(crate) fn maintain_database_inner(
             .map_err(|e| format!("images.db VACUUM hiba: {}", e))?;
     }
     checkpoint_wal_truncate(conn);
+    let _ = conn.execute("PRAGMA optimize", []);
 
     let after_bytes = sqlite_db_bytes(conn, "main", epg_path).saturating_add(if has_images {
         sqlite_db_bytes(conn, "images_db", images_path)
@@ -4012,12 +4142,15 @@ pub(crate) fn maintain_database_inner(
 async fn get_database_stats(state: tauri::State<'_, AppState>) -> Result<DatabaseStats, String> {
     let epg_path = state.data_dir.join("epg.db");
     let images_path = state.data_dir.join("images.db");
-    let conn = state.db.lock().await;
-    Ok(get_database_stats_inner(
-        &conn,
-        Some(epg_path.as_path()),
-        Some(images_path.as_path()),
-    ))
+    state
+        .run_ro(move |conn| {
+            Ok(get_database_stats_inner(
+                conn,
+                Some(epg_path.as_path()),
+                Some(images_path.as_path()),
+            ))
+        })
+        .await
 }
 
 #[tauri::command]
@@ -4031,7 +4164,9 @@ async fn maintain_database(state: tauri::State<'_, AppState>) -> Result<Maintena
     let images_path = state.data_dir.join("images.db");
     let conn = state.db.lock().await;
     let _ro_pause = RoDbPauseGuard::acquire(state.inner(), &conn);
-    maintain_database_inner(&conn, Some(epg_path.as_path()), Some(images_path.as_path()))
+    run_blocking_in_place(|| {
+        maintain_database_inner(&conn, Some(epg_path.as_path()), Some(images_path.as_path()))
+    })
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -5486,58 +5621,61 @@ async fn clean_and_slugify_channel(name: String) -> Result<(String, String), Str
 }
 
 async fn get_missing_logo_channels_inner(state: &AppState, source_id: Option<String>) -> Result<Vec<MissingChannelInfo>, String> {
-    let conn = state.db.lock().await;
-    let filter_source = match source_id.as_deref() {
-        Some(s) if !s.is_empty() && s != "__ALL_SOURCES__" => Some(s.to_string()),
-        _ => None,
-    };
+    state
+        .run_ro(move |conn| {
+            let filter_source = match source_id.as_deref() {
+                Some(s) if !s.is_empty() && s != "__ALL_SOURCES__" => Some(s.to_string()),
+                _ => None,
+            };
 
-    let missing = if let Some(ref sid) = filter_source {
-        let mut stmt = conn.prepare(
-            "SELECT c.id, c.source_id, c.name, NULLIF(TRIM(cus.custom_name), '') as custom_name, COALESCE(s.country_code, 'HU') as country_code
-             FROM channels c
-             JOIN sources s ON s.id = c.source_id
-             LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
-             WHERE c.source_id = ?1
-               AND COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NULL
-             ORDER BY c.name ASC",
-        ).map_err(|e| e.to_string())?;
+            let missing = if let Some(ref sid) = filter_source {
+                let mut stmt = conn.prepare(
+                    "SELECT c.id, c.source_id, c.name, NULLIF(TRIM(cus.custom_name), '') as custom_name, COALESCE(s.country_code, 'HU') as country_code
+                     FROM channels c
+                     JOIN sources s ON s.id = c.source_id
+                     LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+                     WHERE c.source_id = ?1
+                       AND COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NULL
+                     ORDER BY c.name ASC",
+                ).map_err(|e| e.to_string())?;
 
-        let iter = stmt.query_map(params![sid], |row| {
-            Ok(MissingChannelInfo {
-                id: row.get(0)?,
-                source_id: row.get(1)?,
-                name: row.get(2)?,
-                custom_name: row.get(3)?,
-                country_code: row.get(4)?,
-            })
-        }).map_err(|e| e.to_string())?;
+                let iter = stmt.query_map(params![sid], |row| {
+                    Ok(MissingChannelInfo {
+                        id: row.get(0)?,
+                        source_id: row.get(1)?,
+                        name: row.get(2)?,
+                        custom_name: row.get(3)?,
+                        country_code: row.get(4)?,
+                    })
+                }).map_err(|e| e.to_string())?;
 
-        iter.filter_map(|r| r.ok()).collect()
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT c.id, c.source_id, c.name, NULLIF(TRIM(cus.custom_name), '') as custom_name, COALESCE(s.country_code, 'HU') as country_code
-             FROM channels c
-             JOIN sources s ON s.id = c.source_id
-             LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
-             WHERE COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NULL
-             ORDER BY c.name ASC",
-        ).map_err(|e| e.to_string())?;
+                iter.filter_map(|r| r.ok()).collect()
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT c.id, c.source_id, c.name, NULLIF(TRIM(cus.custom_name), '') as custom_name, COALESCE(s.country_code, 'HU') as country_code
+                     FROM channels c
+                     JOIN sources s ON s.id = c.source_id
+                     LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+                     WHERE COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) IS NULL
+                     ORDER BY c.name ASC",
+                ).map_err(|e| e.to_string())?;
 
-        let iter = stmt.query_map([], |row| {
-            Ok(MissingChannelInfo {
-                id: row.get(0)?,
-                source_id: row.get(1)?,
-                name: row.get(2)?,
-                custom_name: row.get(3)?,
-                country_code: row.get(4)?,
-            })
-        }).map_err(|e| e.to_string())?;
+                let iter = stmt.query_map([], |row| {
+                    Ok(MissingChannelInfo {
+                        id: row.get(0)?,
+                        source_id: row.get(1)?,
+                        name: row.get(2)?,
+                        custom_name: row.get(3)?,
+                        country_code: row.get(4)?,
+                    })
+                }).map_err(|e| e.to_string())?;
 
-        iter.filter_map(|r| r.ok()).collect()
-    };
+                iter.filter_map(|r| r.ok()).collect()
+            };
 
-    Ok(missing)
+            Ok(missing)
+        })
+        .await
 }
 
 async fn ensure_tv_logo_tree_loaded(state: &AppState) -> Result<(), String> {
@@ -7727,8 +7865,24 @@ pub(crate) fn extract_year_hint(raw_title: &str) -> Option<u32> {
         .captures(raw_title)?
         .get(1)?
         .as_str()
-        .parse()
+        .parse::<u32>()
         .ok()
+}
+
+/// D-06 Option C: Canonical favorite key preserving Hungarian diacritics & 4-digit year hints,
+/// while stripping rating/tech tags and season/episode suffixes.
+/// Guarantee: equal `fav_key` implies equal `title_norm` (`normalise_for_match(&clean_title(...))`).
+pub(crate) fn compute_fav_key(raw_title: &str) -> (String, String, String) {
+    let display_title = raw_title.replace('\u{a0}', " ").trim().to_string();
+    let cleaned = clean_title(&display_title);
+    let title_norm = normalise_for_match(&cleaned);
+    let year = extract_year_hint(&display_title);
+    let base_lc = RE_SPACES.replace_all(&cleaned, " ").trim().to_lowercase();
+    let fav_key = match year {
+        Some(y) if !base_lc.is_empty() => format!("{base_lc} ({y})"),
+        _ => base_lc,
+    };
+    (display_title, fav_key, title_norm)
 }
 
 /// Normalizes punctuation delimiters (`:`, `-`, `–`, `—`, `.`, `/`, `;`, `,`) into spaces for
@@ -8177,6 +8331,7 @@ pub(crate) fn clear_automatic_tmdb_cache(conn: &Connection) -> rusqlite::Result<
     conn.execute("DELETE FROM tmdb_cache WHERE is_manual = 0", [])
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn save_tmdb_api_key_with_store(
     conn: &Connection,
     store: &dyn trakt::secret::SecretStore,
@@ -8206,6 +8361,7 @@ pub(crate) fn save_tmdb_api_key_with_store(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_tmdb_api_key_with_store(
     conn: &Connection,
     store: &dyn trakt::secret::SecretStore,
@@ -8283,10 +8439,34 @@ pub(crate) async fn get_tmdb_api_key_from_state(state: &AppState) -> Option<Stri
         }
     }
 
-    let loaded = {
-        let store = trakt::secret::default_secret_store();
-        let conn = state.db.lock().await;
-        load_tmdb_api_key_with_store(&conn, store.as_ref())
+    // Read encrypted blob on RO pool without holding state.db, then decrypt off async workers.
+    let blob: Option<String> = state
+        .run_ro(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![TMDB_SECURE_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+                .filter(|b| !b.trim().is_empty()))
+        })
+        .await
+        .ok()
+        .flatten();
+
+    let loaded = match blob {
+        Some(b) => tokio::task::spawn_blocking(move || {
+            let store = trakt::secret::default_secret_store();
+            trakt::secret::unprotect_str(store.as_ref(), &b)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .await
+        .ok()
+        .flatten(),
+        None => None,
     };
 
     let mut w = state.tmdb.api_key_cache.write().await;
@@ -8334,17 +8514,49 @@ async fn get_tmdb_api_key(state: tauri::State<'_, AppState>) -> Result<Option<St
 
 #[tauri::command]
 async fn set_tmdb_api_key(state: tauri::State<'_, AppState>, api_key: String) -> Result<(), String> {
+    let clean = api_key.trim().to_string();
+    let encrypted_blob: Option<String> = if clean.is_empty() {
+        None
+    } else {
+        let key_to_protect = clean.clone();
+        let blob = tokio::task::spawn_blocking(move || {
+            let store = trakt::secret::default_secret_store();
+            trakt::secret::protect_str(store.as_ref(), &key_to_protect)
+        })
+        .await
+        .map_err(|e| format!("Titkosítási szálhiba: {}", e))??;
+        Some(blob)
+    };
     {
-        let store = trakt::secret::default_secret_store();
         let conn = state.db.lock().await;
-        save_tmdb_api_key_with_store(&conn, store.as_ref(), &api_key)?;
+        match encrypted_blob {
+            None => {
+                conn.execute(
+                    "DELETE FROM settings WHERE key IN (?1, ?2)",
+                    params![TMDB_SECURE_KEY, LEGACY_TMDB_API_KEY],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Some(ref blob) => {
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![TMDB_SECURE_KEY, blob],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    params![LEGACY_TMDB_API_KEY],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
     }
-    let clean = api_key.trim();
     let mut w = state.tmdb.api_key_cache.write().await;
     *w = Some(if clean.is_empty() {
         None
     } else {
-        Some(zeroize::Zeroizing::new(clean.to_string()))
+        Some(zeroize::Zeroizing::new(clean))
     });
     Ok(())
 }
@@ -8423,32 +8635,38 @@ pub(crate) async fn get_tmdb_details_inner(
     let flight_key = format!("search:{}:{}", target_lang, cache_key);
 
     trakt::client::single_flight(&state.tmdb.cache_inflight, &flight_key, |_waited| async move {
-        // 1. Check local cache
-        let cached = {
-            let conn = state.db.lock().await;
-            conn.query_row(
-            "SELECT tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date,
-                    (media_type = 'none' AND is_manual = 0 AND updated_at < datetime('now', 'localtime', ?3)) AS stale_negative
-             FROM tmdb_cache WHERE query_title = ?1 AND lang = ?2",
-            params![cache_key, target_lang, format!("-{} days", TMDB_NEGATIVE_TTL_DAYS)],
-            |row| {
-                let tmdb_id: Option<i64> = row.get(0)?;
-                let media_type: Option<String> = row.get(1)?;
-                let title: Option<String> = row.get(2)?;
-                let hu_title: Option<String> = row.get(3)?;
-                let en_title: Option<String> = row.get(4)?;
-                let original_title: Option<String> = row.get(5)?;
-                let original_language: Option<String> = row.get(6)?;
-                let poster_path: Option<String> = row.get(7)?;
-                let backdrop_path: Option<String> = row.get(8)?;
-                let overview: Option<String> = row.get(9)?;
-                let vote_average: Option<f64> = row.get(10)?;
-                let release_date: Option<String> = row.get(11)?;
-                let stale_negative: Option<i64> = row.get(12)?;
-                Ok((tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date, stale_negative))
-            }
-        ).ok()
-        };
+        // 1. Check local cache on RO pool (CONC-07)
+        let ro_cache_key = cache_key.clone();
+        let ro_target_lang = target_lang.clone();
+        let cached = state
+            .run_ro(move |conn| {
+                let row = conn.query_row(
+                    "SELECT tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date,
+                            (media_type = 'none' AND is_manual = 0 AND updated_at < datetime('now', 'localtime', ?3)) AS stale_negative
+                     FROM tmdb_cache WHERE query_title = ?1 AND lang = ?2",
+                    params![ro_cache_key, ro_target_lang, format!("-{} days", TMDB_NEGATIVE_TTL_DAYS)],
+                    |row| {
+                        let tmdb_id: Option<i64> = row.get(0)?;
+                        let media_type: Option<String> = row.get(1)?;
+                        let title: Option<String> = row.get(2)?;
+                        let hu_title: Option<String> = row.get(3)?;
+                        let en_title: Option<String> = row.get(4)?;
+                        let original_title: Option<String> = row.get(5)?;
+                        let original_language: Option<String> = row.get(6)?;
+                        let poster_path: Option<String> = row.get(7)?;
+                        let backdrop_path: Option<String> = row.get(8)?;
+                        let overview: Option<String> = row.get(9)?;
+                        let vote_average: Option<f64> = row.get(10)?;
+                        let release_date: Option<String> = row.get(11)?;
+                        let stale_negative: Option<i64> = row.get(12)?;
+                        Ok((tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date, stale_negative))
+                    }
+                ).ok();
+                Ok(row)
+            })
+            .await
+            .ok()
+            .flatten();
 
         if let Some((tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date, stale_negative)) = cached {
             let is_negative = media_type.as_deref() == Some("none") || tmdb_id.is_none();
@@ -8477,35 +8695,37 @@ pub(crate) async fn get_tmdb_details_inner(
             }
         }
 
-        // 1b. Sibling-language lookup:
-        //     - A manual negative ('none') marker stays respected across languages with 0 HTTP calls.
-        //     - For a known positive match in another language, fetch that exact (tmdb_id, media_type)
-        //       for `target_lang` via get_tmdb_by_id_inner (0 HTTP calls if `target_lang` is already
-        //       cached under another key, otherwise 1 localized details request) so the target
-        //       language gets its own localized poster_path/backdrop_path without re-searching.
-        let positive_sibling: Option<(i64, String, bool)> = {
-            let conn = state.db.lock().await;
-            let sibling: Option<(Option<i64>, Option<String>, i64)> = conn
-                .query_row(
-                    "SELECT tmdb_id, media_type, is_manual
-                     FROM tmdb_cache
-                     WHERE query_title = ?1 AND lang != ?2
-                       AND ((media_type = 'none' AND is_manual = 1)
-                            OR (tmdb_id IS NOT NULL AND media_type IN ('movie', 'tv')))
-                     ORDER BY is_manual DESC, updated_at DESC
-                     LIMIT 1",
-                    params![cache_key, target_lang],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .ok();
-            match sibling {
-                Some((_, Some(ref mt), sib_manual)) if mt == "none" && sib_manual != 0 => {
-                    state.stats.tmdb_cache_hit.fetch_add(1, Ordering::Relaxed);
-                    return Ok(None);
-                }
-                Some((Some(tid), Some(mt), sib_manual)) => Some((tid, mt, sib_manual != 0)),
-                _ => None,
+        // 1b. Sibling-language lookup on RO pool (CONC-07)
+        let sib_cache_key = cache_key.clone();
+        let sib_target_lang = target_lang.clone();
+        let sibling: Option<(Option<i64>, Option<String>, i64)> = state
+            .run_ro(move |conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT tmdb_id, media_type, is_manual
+                         FROM tmdb_cache
+                         WHERE query_title = ?1 AND lang != ?2
+                           AND ((media_type = 'none' AND is_manual = 1)
+                                OR (tmdb_id IS NOT NULL AND media_type IN ('movie', 'tv')))
+                         ORDER BY is_manual DESC, updated_at DESC
+                         LIMIT 1",
+                        params![sib_cache_key, sib_target_lang],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok();
+                Ok(row)
+            })
+            .await
+            .ok()
+            .flatten();
+
+        let positive_sibling: Option<(i64, String, bool)> = match sibling {
+            Some((_, Some(ref mt), sib_manual)) if mt == "none" && sib_manual != 0 => {
+                state.stats.tmdb_cache_hit.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
             }
+            Some((Some(tid), Some(mt), sib_manual)) => Some((tid, mt, sib_manual != 0)),
+            _ => None,
         };
 
         if let Some((tid, mt, is_manual)) = positive_sibling {
@@ -8855,105 +9075,130 @@ async fn get_tmdb_by_id_inner(
             force_refresh
         };
         if !effective_force {
-            let conn = state.db.lock().await;
-            let cached = if let Some(key) = cache_key_override {
-                conn.query_row(
-                    "SELECT tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date
-                     FROM tmdb_cache WHERE query_title = ?1 AND lang = ?2",
-                    params![key, lang],
-                    |row| {
-                        Ok((
-                            row.get::<_, Option<i64>>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                            row.get::<_, Option<String>>(4)?,
-                            row.get::<_, Option<String>>(5)?,
-                            row.get::<_, Option<String>>(6)?,
-                            row.get::<_, Option<String>>(7)?,
-                            row.get::<_, Option<String>>(8)?,
-                            row.get::<_, Option<String>>(9)?,
-                            row.get::<_, Option<f64>>(10)?,
-                            row.get::<_, Option<String>>(11)?,
-                        ))
-                    },
-                ).ok()
-            } else {
-                None
-            };
-
-            if let Some((Some(cached_id), media, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date)) = cached {
-                if media.as_deref() == Some(media_type) && cached_id == tmdb_id {
-                    state.stats.tmdb_cache_hit.fetch_add(1, Ordering::Relaxed);
-                    return Ok(TmdbDetails {
-                        tmdb_id: cached_id,
-                        title: title.unwrap_or_default(),
-                        hu_title,
-                        en_title,
-                        original_title,
-                        original_language,
-                        media_type: media,
-                        poster_path,
-                        backdrop_path,
-                        overview,
-                        vote_average,
-                        release_date,
-                    });
-                }
-            }
-
-            // Same-language fallback by (tmdb_id, media_type, lang): safe to reuse because
-            // it belongs to the exact requested language (including localized poster/backdrop).
-            // Never derive across different languages, because TMDB posters are language-specific.
-            let same_lang_row = conn.query_row(
-                "SELECT tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date, hu_overview, en_overview
-                 FROM tmdb_cache
-                 WHERE tmdb_id = ?1 AND media_type = ?2 AND lang = ?3
-                 ORDER BY updated_at DESC
-                 LIMIT 1",
-                params![tmdb_id, media_type, lang],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<i64>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, Option<String>>(9)?,
-                        row.get::<_, Option<f64>>(10)?,
-                        row.get::<_, Option<String>>(11)?,
-                        row.get::<_, Option<String>>(12)?,
-                        row.get::<_, Option<String>>(13)?,
-                    ))
-                },
-            ).ok();
-
-            if let Some((Some(cached_id), media, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date, hu_over, en_over)) = same_lang_row {
-                if media.as_deref() == Some(media_type) && cached_id == tmdb_id {
-                    let details = TmdbDetails {
-                        tmdb_id: cached_id,
-                        title: title.unwrap_or_default(),
-                        hu_title,
-                        en_title,
-                        original_title,
-                        original_language,
-                        media_type: media,
-                        poster_path,
-                        backdrop_path,
-                        overview,
-                        vote_average,
-                        release_date,
+            let key_opt = cache_key_override.map(str::to_string);
+            let mt_owned = media_type.to_string();
+            let lang_owned = lang.to_string();
+            let ro_lookup: Option<(TmdbDetails, Option<String>, Option<String>, bool)> = state
+                .run_ro(move |conn| {
+                    let cached = if let Some(ref key) = key_opt {
+                        conn.query_row(
+                            "SELECT tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date
+                             FROM tmdb_cache WHERE query_title = ?1 AND lang = ?2",
+                            params![key, lang_owned],
+                            |row| {
+                                Ok((
+                                    row.get::<_, Option<i64>>(0)?,
+                                    row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, Option<String>>(2)?,
+                                    row.get::<_, Option<String>>(3)?,
+                                    row.get::<_, Option<String>>(4)?,
+                                    row.get::<_, Option<String>>(5)?,
+                                    row.get::<_, Option<String>>(6)?,
+                                    row.get::<_, Option<String>>(7)?,
+                                    row.get::<_, Option<String>>(8)?,
+                                    row.get::<_, Option<String>>(9)?,
+                                    row.get::<_, Option<f64>>(10)?,
+                                    row.get::<_, Option<String>>(11)?,
+                                ))
+                            },
+                        )
+                        .ok()
+                    } else {
+                        None
                     };
+
+                    if let Some((Some(cached_id), media, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date)) = cached {
+                        if media.as_deref() == Some(mt_owned.as_str()) && cached_id == tmdb_id {
+                            return Ok(Some((
+                                TmdbDetails {
+                                    tmdb_id: cached_id,
+                                    title: title.unwrap_or_default(),
+                                    hu_title,
+                                    en_title,
+                                    original_title,
+                                    original_language,
+                                    media_type: media,
+                                    poster_path,
+                                    backdrop_path,
+                                    overview,
+                                    vote_average,
+                                    release_date,
+                                },
+                                None,
+                                None,
+                                false,
+                            )));
+                        }
+                    }
+
+                    let same_lang_row = conn
+                        .query_row(
+                            "SELECT tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date, hu_overview, en_overview
+                             FROM tmdb_cache
+                             WHERE tmdb_id = ?1 AND media_type = ?2 AND lang = ?3
+                             ORDER BY updated_at DESC
+                             LIMIT 1",
+                            params![tmdb_id, mt_owned, lang_owned],
+                            |row| {
+                                Ok((
+                                    row.get::<_, Option<i64>>(0)?,
+                                    row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, Option<String>>(2)?,
+                                    row.get::<_, Option<String>>(3)?,
+                                    row.get::<_, Option<String>>(4)?,
+                                    row.get::<_, Option<String>>(5)?,
+                                    row.get::<_, Option<String>>(6)?,
+                                    row.get::<_, Option<String>>(7)?,
+                                    row.get::<_, Option<String>>(8)?,
+                                    row.get::<_, Option<String>>(9)?,
+                                    row.get::<_, Option<f64>>(10)?,
+                                    row.get::<_, Option<String>>(11)?,
+                                    row.get::<_, Option<String>>(12)?,
+                                    row.get::<_, Option<String>>(13)?,
+                                ))
+                            },
+                        )
+                        .ok();
+
+                    if let Some((Some(cached_id), media, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date, hu_over, en_over)) = same_lang_row {
+                        if media.as_deref() == Some(mt_owned.as_str()) && cached_id == tmdb_id {
+                            return Ok(Some((
+                                TmdbDetails {
+                                    tmdb_id: cached_id,
+                                    title: title.unwrap_or_default(),
+                                    hu_title,
+                                    en_title,
+                                    original_title,
+                                    original_language,
+                                    media_type: media,
+                                    poster_path,
+                                    backdrop_path,
+                                    overview,
+                                    vote_average,
+                                    release_date,
+                                },
+                                hu_over,
+                                en_over,
+                                true,
+                            )));
+                        }
+                    }
+
+                    Ok(None)
+                })
+                .await
+                .ok()
+                .flatten();
+
+            if let Some((details, hu_over, en_over, needs_alias_write)) = ro_lookup {
+                if needs_alias_write {
                     if let Some(key) = cache_key_override {
+                        let conn = state.db.lock().await;
                         let _ = write_tmdb_row(&conn, key, lang, &details, &hu_over, &en_over, mark_manual);
                     }
-                    state.stats.tmdb_cache_hit.fetch_add(1, Ordering::Relaxed);
-                    return Ok(details);
                 }
+                state.stats.tmdb_cache_hit.fetch_add(1, Ordering::Relaxed);
+                return Ok(details);
             }
         }
 
@@ -9719,18 +9964,21 @@ async fn update_source_epg_with_app(
     );
 
     let mut conn = state.db.lock().await;
-    let tx = conn.transaction().map_err(|e| format!("DB tranzakció hiba: {}", e))?;
+    run_blocking_in_place(|| -> Result<(), String> {
+        let tx = conn.transaction().map_err(|e| format!("DB tranzakció hiba: {}", e))?;
 
-    write_parsed_xmltv_into_tx(&tx, source_id, parsed_channels, programmes)?;
+        write_parsed_xmltv_into_tx(&tx, source_id, parsed_channels, programmes)?;
 
-    tx.execute(
-        "UPDATE sources SET last_downloaded = datetime('now', 'localtime'), etag = ?2, last_modified = ?3 WHERE id = ?1",
-        params![source_id, new_etag, new_last_modified],
-    )
-    .map_err(|e| format!("Forrás frissítési hiba: {}", e))?;
+        tx.execute(
+            "UPDATE sources SET last_downloaded = datetime('now', 'localtime'), etag = ?2, last_modified = ?3 WHERE id = ?1",
+            params![source_id, new_etag, new_last_modified],
+        )
+        .map_err(|e| format!("Forrás frissítési hiba: {}", e))?;
 
-    tx.commit().map_err(|e| format!("Mentési hiba: {}", e))?;
-    checkpoint_wal_truncate(&conn);
+        tx.commit().map_err(|e| format!("Mentési hiba: {}", e))?;
+        checkpoint_wal_passive(&conn);
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -10655,15 +10903,14 @@ pub fn run() {
                 None
             };
 
-            // Dedicated read-only connection to epg.db (with read-only images.db attached) for
+            // Dedicated read-only connection pool to epg.db (with read-only images.db attached) for
             // non-blocking EPG grid windowing, channel listing, and search queries.
-            let epg_ro_arc = open_epg_ro_connection(&data_dir)
-                .map(|c| std::sync::Arc::new(std::sync::Mutex::new(Some(c))));
+            let epg_ro_pool = open_epg_ro_pool(&data_dir);
 
             app.manage(AppState {
                 data_dir,
                 db: Mutex::new(db_conn),
-                epg_ro_db: epg_ro_arc,
+                epg_ro_db: epg_ro_pool,
                 images_ro_db: images_ro_arc,
                 http: http_client,
                 http_epg: http_epg_client,
@@ -13143,8 +13390,7 @@ mod tests {
         let state = AppState {
             data_dir: dir.clone(),
             db: Mutex::new(rw),
-            epg_ro_db: open_epg_ro_connection(&dir)
-                .map(|c| std::sync::Arc::new(std::sync::Mutex::new(Some(c)))),
+            epg_ro_db: open_epg_ro_pool(&dir),
             images_ro_db: open_images_ro_connection(&dir)
                 .map(|c| std::sync::Arc::new(std::sync::Mutex::new(Some(c)))),
             http: reqwest::Client::new(),
@@ -14127,6 +14373,29 @@ mod tests {
             .unwrap();
         assert_eq!(stored_id, 42);
         assert_eq!(stored_manual, 1);
+    }
+
+    #[test]
+    fn test_compute_fav_key_d06_invariant() {
+        let (_, fk1, tn1) = compute_fav_key("A mi kis falunk - 3. rész");
+        let (_, fk2, tn2) = compute_fav_key("A mi kis falunk - 4. rész");
+        assert_eq!(fk1, fk2);
+        assert_eq!(tn1, tn2);
+
+        let (_, fk3, tn3) = compute_fav_key("A remény rabjai (16)");
+        let (_, fk4, tn4) = compute_fav_key("A remény rabjai [HD]");
+        assert_eq!(fk3, fk4);
+        assert_eq!(tn3, tn4);
+
+        let (_, fk_84, tn_84) = compute_fav_key("Dűne (1984)");
+        let (_, fk_21, tn_21) = compute_fav_key("Dűne (2021)");
+        assert_ne!(fk_84, fk_21);
+        assert_eq!(tn_84, tn_21);
+
+        let (_, fk_orok1, tn_orok1) = compute_fav_key("Őrök");
+        let (_, fk_orok2, tn_orok2) = compute_fav_key("Örök");
+        assert_ne!(fk_orok1, fk_orok2);
+        assert_eq!(tn_orok1, tn_orok2);
     }
 }
 

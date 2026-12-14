@@ -25,6 +25,7 @@ pub const MIGRATIONS: &[MigFn] = &[
     migrate_v16,
     migrate_v17,
     migrate_v18,
+    migrate_v19,
 ];
 
 fn column_exists(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
@@ -1030,6 +1031,81 @@ fn migrate_v18(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// v19:
+///  * Creates `v_tmdb_tv` and `v_channel_effective` views to deduplicate repeated SQL CTEs/JOINs.
+///  * Adds `sources.content_sha256` for no-op XMLTV import skipping (`PERF-04 S`).
+///  * Adds `favorites.fav_key` & `favorites.title_norm` (`D-06` Option C) and deduplicates existing favorites.
+///  * Drops redundant `idx_tmdb_cache_tmdb_id` (already covered by `idx_tmdb_cache_id_type`).
+fn migrate_v19(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE VIEW IF NOT EXISTS v_tmdb_tv AS
+         SELECT
+             tmdb_id,
+             MAX(NULLIF(hu_title, '')) AS hu_title,
+             MAX(NULLIF(poster_path, '')) AS poster_path,
+             COALESCE(MAX(NULLIF(hu_overview, '')), MAX(NULLIF(overview, ''))) AS overview
+         FROM tmdb_cache
+         WHERE media_type = 'tv' AND tmdb_id IS NOT NULL
+         GROUP BY tmdb_id;
+
+         CREATE VIEW IF NOT EXISTS v_channel_effective AS
+         SELECT
+             c.id,
+             c.source_id,
+             c.name AS original_name,
+             cus.custom_name,
+             COALESCE(NULLIF(cus.custom_name, ''), c.name) AS display_name,
+             c.icon,
+             cus.custom_icon,
+             COALESCE(NULLIF(TRIM(cus.custom_icon), ''), NULLIF(TRIM(c.icon), '')) AS effective_icon,
+             COALESCE(cus.is_favorite, 0) AS is_favorite,
+             COALESCE(cus.is_hidden, 0) AS is_hidden
+         FROM channels c
+         LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id;
+
+         DROP INDEX IF EXISTS idx_tmdb_cache_tmdb_id;",
+    )?;
+
+    add_column_if_missing(conn, "sources", "content_sha256", "TEXT")?;
+    add_column_if_missing(conn, "favorites", "fav_key", "TEXT")?;
+    add_column_if_missing(conn, "favorites", "title_norm", "TEXT")?;
+
+    let existing_titles: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT title FROM favorites ORDER BY rowid ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.flatten().collect()
+    };
+
+    let mut seen_keys = std::collections::HashSet::new();
+    {
+        let mut upd = conn.prepare(
+            "UPDATE favorites SET fav_key = ?1, title_norm = NULLIF(?2, '') WHERE title = ?3",
+        )?;
+        let mut del = conn.prepare("DELETE FROM favorites WHERE title = ?1")?;
+        for title in existing_titles {
+            let (_, fav_key, title_norm) = crate::compute_fav_key(&title);
+            let effective_key = if fav_key.is_empty() {
+                title.trim().to_lowercase()
+            } else {
+                fav_key
+            };
+            if seen_keys.insert(effective_key.clone()) {
+                upd.execute(params![effective_key, title_norm, title])?;
+            } else {
+                del.execute(params![title])?;
+            }
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_favorites_fav_key ON favorites (fav_key);
+         CREATE INDEX IF NOT EXISTS idx_favorites_title_norm ON favorites (title_norm);
+         ANALYZE;",
+    )?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1838,5 +1914,77 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM images_db.failed_logo_cache", [], |r| r.get(0))
             .unwrap();
         assert_eq!(failed_cnt, 0, "stale github blob failure entries should be pruned");
+    }
+
+    #[test]
+    fn test_v19_migration_views_sha_index_and_favorites_dedup() {
+        let conn = Connection::open_in_memory().unwrap();
+        for (i, mig) in MIGRATIONS[..18].iter().enumerate() {
+            let v = (i + 1) as i64;
+            mig(&conn).unwrap();
+            conn.pragma_update(None, "user_version", v).unwrap();
+        }
+
+        conn.execute(
+            "INSERT INTO favorites (title) VALUES
+                ('A mi kis falunk - 3. rész'),
+                ('A mi kis falunk - 4. rész'),
+                ('Dűne (1984)'),
+                ('Dűne (2021)'),
+                ('Őrök'),
+                ('Örök')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO tmdb_cache (query_title, lang, tmdb_id, media_type, title, hu_title, overview, hu_overview, poster_path)
+             VALUES ('show_a', 'hu-HU', 100, 'tv', 'Show A', 'Sorozat A', 'En desc', 'Magyar leírás', '/p.jpg')",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&conn, None).unwrap();
+
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, MIGRATIONS.len() as i64);
+        assert!(column_exists(&conn, "sources", "content_sha256").unwrap());
+        assert!(column_exists(&conn, "favorites", "fav_key").unwrap());
+        assert!(column_exists(&conn, "favorites", "title_norm").unwrap());
+
+        let idx_old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_tmdb_cache_tmdb_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_old, 0);
+
+        let favs: Vec<(String, String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT title, fav_key, title_norm FROM favorites ORDER BY rowid ASC")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .flatten()
+                .collect()
+        };
+        assert_eq!(favs.len(), 5);
+        assert_eq!(favs[0].0, "A mi kis falunk - 3. rész");
+        assert_ne!(favs[1].1, favs[2].1, "Dűne 1984 vs 2021 must stay distinct");
+        assert_eq!(favs[1].2, favs[2].2, "Dűne 1984 vs 2021 share SQL title_norm");
+        assert_ne!(favs[3].1, favs[4].1, "Őrök vs Örök must stay distinct");
+        assert_eq!(favs[3].2, favs[4].2, "Őrök vs Örök share SQL title_norm");
+
+        let (hu_t, ov): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT hu_title, overview FROM v_tmdb_tv WHERE tmdb_id = 100",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(hu_t.as_deref(), Some("Sorozat A"));
+        assert_eq!(ov.as_deref(), Some("Magyar leírás"));
     }
 }

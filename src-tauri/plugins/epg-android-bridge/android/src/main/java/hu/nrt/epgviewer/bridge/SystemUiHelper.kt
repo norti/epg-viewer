@@ -13,6 +13,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 class SystemUiHelper {
     private var backCallbackInstalled = false
     private var wakeLock: PowerManager.WakeLock? = null
+    private var activeWakeLockHolders = 0
     private val wakeLockMutex = Any()
 
     fun configureSystemBars(activity: Activity, darkBgHex: String) {
@@ -78,6 +79,7 @@ class SystemUiHelper {
     fun setSyncWakeLock(activity: Activity, enabled: Boolean): Boolean {
         synchronized(wakeLockMutex) {
             if (enabled) {
+                activeWakeLockHolders += 1
                 if (wakeLock == null) {
                     val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
                     wakeLock = pm?.newWakeLock(
@@ -88,19 +90,22 @@ class SystemUiHelper {
                     }
                 }
                 val wl = wakeLock
-                if (wl != null && !wl.isHeld) {
-                    wl.acquire(10 * 60 * 1000L)
-                }
+                wl?.acquire(15 * 60 * 1000L)
                 return wl?.isHeld == true
             } else {
-                releaseWakeLockLocked()
-                return false
+                activeWakeLockHolders = (activeWakeLockHolders - 1).coerceAtLeast(0)
+                if (activeWakeLockHolders == 0) {
+                    releaseWakeLockLocked()
+                    return false
+                }
+                return wakeLock?.isHeld == true
             }
         }
     }
 
     fun releaseWakeLock() {
         synchronized(wakeLockMutex) {
+            activeWakeLockHolders = 0
             releaseWakeLockLocked()
         }
     }

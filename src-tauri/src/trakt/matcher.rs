@@ -88,13 +88,7 @@ pub fn load_tracked_items(conn: &Connection, now_secs: i64) -> rusqlite::Result<
     // 2. My Calendar shows (Today / Tomorrow / Further premieres & 30-day My Calendar)
     {
         let mut stmt = conn.prepare(
-            "WITH tmdb_tv AS (
-                SELECT tmdb_id, MAX(NULLIF(hu_title, '')) AS hu_title
-                FROM tmdb_cache
-                WHERE media_type = 'tv' AND tmdb_id IS NOT NULL
-                GROUP BY tmdb_id
-             )
-             SELECT DISTINCT
+            "SELECT DISTINCT
                 c.show_trakt_id,
                 COALESCE(NULLIF(tc.title, ''), NULLIF(c.show_title, ''), '') AS title,
                 tm.hu_title,
@@ -102,7 +96,7 @@ pub fn load_tracked_items(conn: &Connection, now_secs: i64) -> rusqlite::Result<
                 COALESCE(c.show_tmdb_id, tc.tmdb_id) AS tmdb_id
              FROM trakt_calendar_cache c
              LEFT JOIN trakt_cache tc ON tc.media_type = 'show' AND tc.trakt_id = c.show_trakt_id
-             LEFT JOIN tmdb_tv tm ON tm.tmdb_id = COALESCE(c.show_tmdb_id, tc.tmdb_id)
+             LEFT JOIN v_tmdb_tv tm ON tm.tmdb_id = COALESCE(c.show_tmdb_id, tc.tmdb_id)
              WHERE c.scope = 'my'",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -130,13 +124,7 @@ pub fn load_tracked_items(conn: &Connection, now_secs: i64) -> rusqlite::Result<
     // 3. Continue Watching shows (aired, unwatched next episode appearing in Today's premieres)
     {
         let mut stmt = conn.prepare(
-            "WITH tmdb_tv AS (
-                SELECT tmdb_id, MAX(NULLIF(hu_title, '')) AS hu_title
-                FROM tmdb_cache
-                WHERE media_type = 'tv' AND tmdb_id IS NOT NULL
-                GROUP BY tmdb_id
-             )
-             SELECT p.show_trakt_id,
+            "SELECT p.show_trakt_id,
                     COALESCE(NULLIF(tc.title, ''), '') AS title,
                     tm.hu_title,
                     tc.year,
@@ -147,7 +135,7 @@ pub fn load_tracked_items(conn: &Connection, now_secs: i64) -> rusqlite::Result<
                     ) AS first_aired
              FROM trakt_show_progress p
              LEFT JOIN trakt_cache tc ON tc.media_type = 'show' AND tc.trakt_id = p.show_trakt_id
-             LEFT JOIN tmdb_tv tm ON tm.tmdb_id = tc.tmdb_id
+             LEFT JOIN v_tmdb_tv tm ON tm.tmdb_id = tc.tmdb_id
              LEFT JOIN trakt_episodes e
                ON e.show_trakt_id = p.show_trakt_id
               AND e.season = p.next_season
@@ -393,15 +381,22 @@ impl TitleIndex {
 }
 
 pub async fn rebuild_title_index_checked(state: &AppState) -> (u64, bool) {
-    let new_index = {
-        let conn = state.db.lock().await;
-        TitleIndex::build_from_db(&conn).unwrap_or_default()
+    let build_res = state
+        .run_ro(|conn| TitleIndex::build_from_db(conn).map_err(|e| e.to_string()))
+        .await;
+    let new_index = match build_res {
+        Ok(idx) => idx,
+        Err(err) => {
+            eprintln!("[Trakt] TitleIndex építési hiba (előző index megtartva): {}", err);
+            let cur_ver = state.trakt.watchlist_version.load(Ordering::SeqCst);
+            return (cur_ver, false);
+        }
     };
     let changed = {
         let mut idx_guard = state.trakt.title_index.write().await;
         let unchanged =
             idx_guard.initialized && idx_guard.content_fingerprint == new_index.content_fingerprint;
-        *idx_guard = new_index;
+        *idx_guard = std::sync::Arc::new(new_index);
         !unchanged
     };
     if !changed {
@@ -545,42 +540,37 @@ pub async fn match_titles_for_state(
         return matched;
     }
 
-    let mut computed: Vec<(String, bool)> = Vec::with_capacity(uncached.len());
-    {
+    let idx_arc = {
         let idx = state.trakt.title_index.read().await;
         if idx.is_empty() {
             return HashSet::new();
         }
-        let mut used_ro = false;
-        if let Some(ro_arc) = &state.epg_ro_db {
-            if let Ok(guard) = ro_arc.lock() {
-                if let Some(conn) = guard.as_ref() {
-                    for t in &uncached {
-                        let is_match = check_title_against_index(conn, &idx, t);
-                        if is_match {
-                            matched.insert(t.clone());
-                        }
-                        computed.push((t.clone(), is_match));
-                    }
-                    used_ro = true;
-                }
-            }
-        }
-        if !used_ro {
-            let conn = state.db.lock().await;
-            for t in &uncached {
-                let is_match = check_title_against_index(&conn, &idx, t);
-                if is_match {
-                    matched.insert(t.clone());
-                }
-                computed.push((t.clone(), is_match));
-            }
+        std::sync::Arc::clone(&*idx)
+    };
+    let uncached_owned = uncached;
+    let computed: Vec<(String, bool)> = state
+        .run_ro(move |conn| {
+            let out = uncached_owned
+                .into_iter()
+                .map(|t| {
+                    let is_match = check_title_against_index(conn, &idx_arc, &t);
+                    (t, is_match)
+                })
+                .collect();
+            Ok(out)
+        })
+        .await
+        .unwrap_or_default();
+
+    for (t, is_match) in &computed {
+        if *is_match {
+            matched.insert(t.clone());
         }
     }
 
     {
         let mut mc = state.trakt.match_cache.write().await;
-        if mc.0 != current_ver {
+        if mc.0 != current_ver || mc.1.len() >= 32_768 {
             mc.0 = current_ver;
             mc.1.clear();
         }

@@ -399,16 +399,7 @@ pub fn query_continue_watching(
 ) -> Result<Vec<ContinueWatchingItem>, String> {
     let mut cw_stmt = conn
         .prepare(
-            "WITH tmdb_tv AS (
-                SELECT tmdb_id,
-                       MAX(NULLIF(hu_title, '')) AS hu_title,
-                       MAX(NULLIF(poster_path, '')) AS poster_path,
-                       COALESCE(MAX(NULLIF(hu_overview, '')), MAX(NULLIF(overview, ''))) AS overview
-                FROM tmdb_cache
-                WHERE media_type = 'tv' AND tmdb_id IS NOT NULL
-                GROUP BY tmdb_id
-             )
-             SELECT p.next_episode_trakt_id,
+            "SELECT p.next_episode_trakt_id,
                     p.show_trakt_id,
                     COALESCE(w.tmdb_id, tc.tmdb_id) AS tmdb_id,
                     COALESCE(tc.title, w.title, '') AS show_title,
@@ -427,7 +418,7 @@ pub fn query_continue_watching(
              FROM trakt_show_progress p
              LEFT JOIN trakt_cache tc ON tc.media_type = 'show' AND tc.trakt_id = p.show_trakt_id
              LEFT JOIN trakt_watchlist_cache w ON w.media_type = 'show' AND w.trakt_id = p.show_trakt_id
-             LEFT JOIN tmdb_tv tm ON tm.tmdb_id = COALESCE(w.tmdb_id, tc.tmdb_id)
+             LEFT JOIN v_tmdb_tv tm ON tm.tmdb_id = COALESCE(w.tmdb_id, tc.tmdb_id)
              LEFT JOIN trakt_episodes e ON e.show_trakt_id = p.show_trakt_id AND e.season = p.next_season AND e.episode = p.next_episode
              WHERE p.hidden_from_progress = 0
                AND COALESCE(p.completed, 0) > 0
@@ -503,59 +494,62 @@ pub async fn trakt_get_dashboard_data(
         enrich_missing_history_posters(st.inner()).await;
     });
 
-    let conn = state.db.lock().await;
-    let calendar_episodes = query_calendar_episodes(&conn, "my", false)?;
-    let continue_watching = query_continue_watching(&conn, now_epoch_secs())?;
+    state
+        .run_ro(move |conn| {
+            let calendar_episodes = query_calendar_episodes(conn, "my", false)?;
+            let continue_watching = query_continue_watching(conn, now_epoch_secs())?;
 
-    let mut hist_stmt = conn
-        .prepare(
-            "SELECT h.history_id, h.trakt_id, h.media_type, h.show_trakt_id, h.show_tmdb_id,
-                    COALESCE(h.show_title, ''), h.episode_title, h.season, h.episode, h.watched_at,
-                    COALESCE(h.poster_path, w.poster_path, (SELECT tm.poster_path FROM tmdb_cache tm WHERE tm.tmdb_id = h.show_tmdb_id AND tm.poster_path IS NOT NULL LIMIT 1))
-             FROM trakt_history_cache h
-             LEFT JOIN trakt_watchlist_cache w
-               ON w.media_type = CASE WHEN h.media_type = 'movie' THEN 'movie' ELSE 'show' END
-              AND w.trakt_id = COALESCE(h.show_trakt_id, h.trakt_id)
-             ORDER BY h.watched_at DESC
-             LIMIT 30",
-        )
-        .map_err(|e| e.to_string())?;
+            let mut hist_stmt = conn
+                .prepare(
+                    "SELECT h.history_id, h.trakt_id, h.media_type, h.show_trakt_id, h.show_tmdb_id,
+                            COALESCE(h.show_title, ''), h.episode_title, h.season, h.episode, h.watched_at,
+                            COALESCE(h.poster_path, w.poster_path, (SELECT tm.poster_path FROM tmdb_cache tm WHERE tm.tmdb_id = h.show_tmdb_id AND tm.poster_path IS NOT NULL LIMIT 1))
+                     FROM trakt_history_cache h
+                     LEFT JOIN trakt_watchlist_cache w
+                       ON w.media_type = CASE WHEN h.media_type = 'movie' THEN 'movie' ELSE 'show' END
+                      AND w.trakt_id = COALESCE(h.show_trakt_id, h.trakt_id)
+                     ORDER BY h.watched_at DESC
+                     LIMIT 30",
+                )
+                .map_err(|e| e.to_string())?;
 
-    let history: Vec<TraktHistoryItem> = hist_stmt
-        .query_map([], |r| {
-            Ok(TraktHistoryItem {
-                history_id: r.get(0)?,
-                trakt_id: r.get(1)?,
-                media_type: r.get(2)?,
-                show_trakt_id: r.get(3)?,
-                show_tmdb_id: r.get(4)?,
-                show_title: r.get(5)?,
-                episode_title: r.get(6)?,
-                season: r.get(7)?,
-                episode: r.get(8)?,
-                watched_at: r.get(9)?,
-                poster_path: r.get(10)?,
+            let history: Vec<TraktHistoryItem> = hist_stmt
+                .query_map([], |r| {
+                    Ok(TraktHistoryItem {
+                        history_id: r.get(0)?,
+                        trakt_id: r.get(1)?,
+                        media_type: r.get(2)?,
+                        show_trakt_id: r.get(3)?,
+                        show_tmdb_id: r.get(4)?,
+                        show_title: r.get(5)?,
+                        episode_title: r.get(6)?,
+                        season: r.get(7)?,
+                        episode: r.get(8)?,
+                        watched_at: r.get(9)?,
+                        poster_path: r.get(10)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+
+            let last_sync_ok_at = get_sync_state_val(conn, "last_sync_ok_at");
+            let overdue = is_sync_overdue(last_sync_ok_at.as_deref());
+            let pending_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM trakt_pending_actions", [], |r| r.get(0))
+                .unwrap_or(0);
+
+            Ok(TraktDashboardData {
+                calendar_episodes,
+                continue_watching,
+                history,
+                last_sync_ok_at,
+                overdue,
+                pending_count,
+                offline,
             })
         })
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .collect();
-
-    let last_sync_ok_at = get_sync_state_val(&conn, "last_sync_ok_at");
-    let overdue = is_sync_overdue(last_sync_ok_at.as_deref());
-    let pending_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM trakt_pending_actions", [], |r| r.get(0))
-        .unwrap_or(0);
-
-    Ok(TraktDashboardData {
-        calendar_episodes,
-        continue_watching,
-        history,
-        last_sync_ok_at,
-        overdue,
-        pending_count,
-        offline,
-    })
+        .await
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -904,51 +898,54 @@ pub async fn trakt_get_watchlist(
     state: tauri::State<'_, AppState>,
     filter: Option<String>,
 ) -> Result<Vec<TraktWatchlistItem>, String> {
-    let conn = state.db.lock().await;
-    let filter_clause = match filter.as_deref() {
-        Some("shows") | Some("show") => "WHERE w.media_type = 'show'",
-        Some("movies") | Some("movie") => "WHERE w.media_type = 'movie'",
-        _ => "",
-    };
+    state
+        .run_ro(move |conn| {
+            let filter_clause = match filter.as_deref() {
+                Some("shows") | Some("show") => "WHERE w.media_type = 'show'",
+                Some("movies") | Some("movie") => "WHERE w.media_type = 'movie'",
+                _ => "",
+            };
 
-    let sql = format!(
-        "SELECT w.trakt_id, w.media_type, w.title, w.title_hu, w.aliases_json, w.year, w.tmdb_id,
-                COALESCE(w.poster_path, (SELECT tm.poster_path FROM tmdb_cache tm WHERE tm.tmdb_id = w.tmdb_id AND tm.poster_path IS NOT NULL LIMIT 1)),
-                w.listed_at, tc.rating, tc.votes, tc.status, tc.network, tc.overview
-         FROM trakt_watchlist_cache w
-         LEFT JOIN trakt_cache tc ON tc.media_type = w.media_type AND tc.trakt_id = w.trakt_id
-         {}
-         ORDER BY w.listed_at DESC",
-        filter_clause
-    );
+            let sql = format!(
+                "SELECT w.trakt_id, w.media_type, w.title, w.title_hu, w.aliases_json, w.year, w.tmdb_id,
+                        COALESCE(w.poster_path, (SELECT tm.poster_path FROM tmdb_cache tm WHERE tm.tmdb_id = w.tmdb_id AND tm.poster_path IS NOT NULL LIMIT 1)),
+                        w.listed_at, tc.rating, tc.votes, tc.status, tc.network, tc.overview
+                 FROM trakt_watchlist_cache w
+                 LEFT JOIN trakt_cache tc ON tc.media_type = w.media_type AND tc.trakt_id = w.trakt_id
+                 {}
+                 ORDER BY w.listed_at DESC",
+                filter_clause
+            );
 
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| {
-            let aliases_str: Option<String> = r.get(4)?;
-            let aliases: Vec<String> = aliases_str
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            Ok(TraktWatchlistItem {
-                trakt_id: r.get(0)?,
-                media_type: r.get(1)?,
-                title: r.get(2)?,
-                title_hu: r.get(3)?,
-                aliases,
-                year: r.get(5)?,
-                tmdb_id: r.get(6)?,
-                poster_path: r.get(7)?,
-                listed_at: r.get(8)?,
-                rating: r.get(9)?,
-                votes: r.get(10)?,
-                status: r.get(11)?,
-                network: r.get(12)?,
-                overview: r.get(13)?,
-            })
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let aliases_str: Option<String> = r.get(4)?;
+                    let aliases: Vec<String> = aliases_str
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+                    Ok(TraktWatchlistItem {
+                        trakt_id: r.get(0)?,
+                        media_type: r.get(1)?,
+                        title: r.get(2)?,
+                        title_hu: r.get(3)?,
+                        aliases,
+                        year: r.get(5)?,
+                        tmdb_id: r.get(6)?,
+                        poster_path: r.get(7)?,
+                        listed_at: r.get(8)?,
+                        rating: r.get(9)?,
+                        votes: r.get(10)?,
+                        status: r.get(11)?,
+                        network: r.get(12)?,
+                        overview: r.get(13)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+
+            Ok(rows.flatten().collect())
         })
-        .map_err(|e| e.to_string())?;
-
-    Ok(rows.flatten().collect())
+        .await
 }
 
 #[derive(Deserialize, Debug)]
@@ -1447,8 +1444,9 @@ pub async fn trakt_find_epg_airings(
     state: tauri::State<'_, AppState>,
     titles: Vec<String>,
 ) -> Result<Vec<EpgAiring>, String> {
-    let conn = state.db.lock().await;
-    query_epg_airings(&conn, titles, now_epoch_secs())
+    state
+        .run_ro(move |conn| query_epg_airings(conn, titles, now_epoch_secs()))
+        .await
 }
 
 pub fn query_watchlist_epg_airings(
@@ -1619,9 +1617,14 @@ pub async fn trakt_get_watchlist_epg_airings(
     state: tauri::State<'_, AppState>,
     include_past: Option<bool>,
 ) -> Result<Vec<WatchlistEpgAiring>, String> {
-    let idx = state.trakt.title_index.read().await;
-    let conn = state.db.lock().await;
-    query_watchlist_epg_airings(&conn, &idx, include_past.unwrap_or(false), now_epoch_secs())
+    let idx_arc = {
+        let idx = state.trakt.title_index.read().await;
+        std::sync::Arc::clone(&*idx)
+    };
+    let inc_past = include_past.unwrap_or(false);
+    state
+        .run_ro(move |conn| query_watchlist_epg_airings(conn, &idx_arc, inc_past, now_epoch_secs()))
+        .await
 }
 
 #[tauri::command]
@@ -1753,24 +1756,36 @@ pub async fn trakt_resolve_for_title(
     let norm = normalise_for_match(&clean);
 
     // 1. Local Watchlist match (0 HTTP calls)
-    let wl_trakt_id: Option<(i64, String)> = {
+    let idx_arc = {
         let idx = state.trakt.title_index.read().await;
-        let conn = state.db.lock().await;
-        if let Some(refs) = idx.lookup(&norm) {
-            if let Some(tid) = tmdb_id {
-                refs.iter()
-                    .find(|r| r.tmdb_id == Some(tid))
-                    .or_else(|| refs.iter().find(|r| r.tmdb_id.is_none()))
-                    .map(|r| (r.trakt_id, r.media_type.clone()))
-            } else if crate::trakt::matcher::check_title_against_index(&conn, &idx, &title) {
-                refs.first().map(|r| (r.trakt_id, r.media_type.clone()))
+        std::sync::Arc::clone(&*idx)
+    };
+    let title_for_ro = title.clone();
+    let norm_for_ro = norm.clone();
+    let wl_trakt_id: Option<(i64, String)> = state
+        .run_ro(move |conn| {
+            let res = if let Some(refs) = idx_arc.lookup(&norm_for_ro) {
+                if let Some(tid) = tmdb_id {
+                    refs.iter()
+                        .find(|r| r.tmdb_id == Some(tid))
+                        .or_else(|| refs.iter().find(|r| r.tmdb_id.is_none()))
+                        .map(|r| (r.trakt_id, r.media_type.clone()))
+                } else if crate::trakt::matcher::check_title_against_index(
+                    conn,
+                    &idx_arc,
+                    &title_for_ro,
+                ) {
+                    refs.first().map(|r| (r.trakt_id, r.media_type.clone()))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        }
-    };
+            };
+            Ok(res)
+        })
+        .await
+        .unwrap_or(None);
 
     if let Some((trakt_id, mt)) = wl_trakt_id {
         if let Some(data) = load_modal_data_from_cache(state.inner(), trakt_id, &mt, logged_in).await {

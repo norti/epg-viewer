@@ -378,16 +378,7 @@ pub async fn fetch_and_cache_global_calendar(
 }
 
 pub fn query_global_calendar_merged(conn: &Connection) -> Result<Vec<CalendarEpisodeItem>, String> {
-    let sql = "WITH tmdb_tv AS (
-            SELECT tmdb_id,
-                   MAX(NULLIF(hu_title, '')) AS hu_title,
-                   MAX(NULLIF(poster_path, '')) AS poster_path,
-                   COALESCE(MAX(NULLIF(hu_overview, '')), MAX(NULLIF(overview, ''))) AS overview
-            FROM tmdb_cache
-            WHERE media_type = 'tv' AND tmdb_id IS NOT NULL
-            GROUP BY tmdb_id
-         )
-         SELECT
+    let sql = "SELECT
             c.episode_trakt_id,
             c.show_trakt_id,
             COALESCE(c.show_tmdb_id, w.tmdb_id) AS tmdb_id,
@@ -411,7 +402,7 @@ pub fn query_global_calendar_merged(conn: &Connection) -> Result<Vec<CalendarEpi
          LEFT JOIN trakt_watchlist_cache w ON w.media_type = 'show' AND w.trakt_id = c.show_trakt_id
          LEFT JOIN trakt_episodes e ON e.show_trakt_id = c.show_trakt_id AND e.season = c.season AND e.episode = c.number
          LEFT JOIN trakt_cache tc ON tc.media_type = 'show' AND tc.trakt_id = c.show_trakt_id
-         LEFT JOIN tmdb_tv tm ON tm.tmdb_id = COALESCE(c.show_tmdb_id, w.tmdb_id)
+         LEFT JOIN v_tmdb_tv tm ON tm.tmdb_id = COALESCE(c.show_tmdb_id, w.tmdb_id)
          WHERE c.scope = 'all'
             OR (c.scope = 'my' AND NOT EXISTS (
                 SELECT 1 FROM trakt_calendar_cache c2
@@ -462,16 +453,7 @@ pub fn query_calendar_episodes(
     };
 
     let sql = format!(
-        "WITH tmdb_tv AS (
-            SELECT tmdb_id,
-                   MAX(NULLIF(hu_title, '')) AS hu_title,
-                   MAX(NULLIF(poster_path, '')) AS poster_path,
-                   COALESCE(MAX(NULLIF(hu_overview, '')), MAX(NULLIF(overview, ''))) AS overview
-            FROM tmdb_cache
-            WHERE media_type = 'tv' AND tmdb_id IS NOT NULL
-            GROUP BY tmdb_id
-         )
-         SELECT
+        "SELECT
             c.episode_trakt_id,
             c.show_trakt_id,
             COALESCE(c.show_tmdb_id, w.tmdb_id) AS tmdb_id,
@@ -490,7 +472,7 @@ pub fn query_calendar_episodes(
          LEFT JOIN trakt_watchlist_cache w ON w.media_type = 'show' AND w.trakt_id = c.show_trakt_id
          LEFT JOIN trakt_episodes e ON e.show_trakt_id = c.show_trakt_id AND e.season = c.season AND e.episode = c.number
          LEFT JOIN trakt_cache tc ON tc.media_type = 'show' AND tc.trakt_id = c.show_trakt_id
-         LEFT JOIN tmdb_tv tm ON tm.tmdb_id = COALESCE(c.show_tmdb_id, w.tmdb_id)
+         LEFT JOIN v_tmdb_tv tm ON tm.tmdb_id = COALESCE(c.show_tmdb_id, w.tmdb_id)
          WHERE c.scope = ?1 {}
          ORDER BY c.first_aired ASC",
         where_wl

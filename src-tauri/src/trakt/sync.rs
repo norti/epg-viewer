@@ -1476,6 +1476,22 @@ pub async fn sync_history(state: &AppState) -> Result<(), String> {
 }
 
 pub async fn enrich_missing_history_posters(state: &AppState) {
+    if state
+        .trakt
+        .history_enrich_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    struct HistoryEnrichGuard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for HistoryEnrichGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _running_guard = HistoryEnrichGuard(&state.trakt.history_enrich_running);
+
     if get_tmdb_api_key_from_state(state).await.is_none() {
         return;
     }

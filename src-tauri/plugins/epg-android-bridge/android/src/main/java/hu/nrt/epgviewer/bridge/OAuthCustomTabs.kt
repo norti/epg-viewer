@@ -117,7 +117,7 @@ class OAuthCustomTabs {
                 }
             }
             cancelRunnable = r
-            mainHandler.postDelayed(r, 500L)
+            mainHandler.postDelayed(r, 1200L)
         }
     }
 

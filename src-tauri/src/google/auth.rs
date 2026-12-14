@@ -242,14 +242,33 @@ pub fn parse_callback_target(
 
 #[cfg(not(target_os = "android"))]
 async fn read_request_target(stream: &mut TcpStream) -> Option<String> {
-    let mut buf = vec![0u8; 8192];
-    let n = stream.read(&mut buf).await.ok()?;
-    if n == 0 {
-        return None;
-    }
-    let request = String::from_utf8_lossy(&buf[..n]);
-    let first_line = request.lines().next()?;
-    first_line.split_whitespace().nth(1).map(str::to_string)
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        loop {
+            if buf.len() >= 8192 {
+                break;
+            }
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            let take = n.min(8192 - buf.len());
+            buf.extend_from_slice(&tmp[..take]);
+            if buf.windows(2).any(|w| w == b"\r\n") || buf.contains(&b'\n') {
+                break;
+            }
+        }
+        if buf.is_empty() {
+            return None;
+        }
+        let request = String::from_utf8_lossy(&buf);
+        let first_line = request.lines().next()?;
+        first_line.split_whitespace().nth(1).map(str::to_string)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(not(target_os = "android"))]
@@ -273,6 +292,7 @@ pub async fn start_loopback_server(
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
     let (result_tx, result_rx) = oneshot::channel::<CallbackOutcome>();
+    let (conn_tx, mut conn_rx) = tokio::sync::mpsc::channel::<CallbackOutcome>(4);
 
     tauri::async_runtime::spawn(async move {
         loop {
@@ -281,32 +301,40 @@ pub async fn start_loopback_server(
                     let Ok((mut stream, _)) = accept_res else {
                         break;
                     };
-                    let Some(target) = read_request_target(&mut stream).await else {
-                        continue;
-                    };
-                    match parse_callback_target(&target, &expected_state) {
-                        None => {
-                            send_http_response(&mut stream, "404 Not Found", "Not Found").await;
+                    let conn_tx = conn_tx.clone();
+                    let expected_state = expected_state.clone();
+                    // Process each connection in its own short-lived task so speculative
+                    // empty TCP preconnects never stall the real OAuth callback.
+                    tauri::async_runtime::spawn(async move {
+                        let Some(target) = read_request_target(&mut stream).await else {
+                            return;
+                        };
+                        match parse_callback_target(&target, &expected_state) {
+                            None => {
+                                send_http_response(&mut stream, "404 Not Found", "Not Found").await;
+                            }
+                            Some(Ok(code)) => {
+                                let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>EPG Viewer</title></head>\
+                                    <body style=\"font-family:sans-serif;background:#181920;color:#fff;padding:40px;text-align:center\">\
+                                    <h2>Sikeres Google bejelentkezés!</h2>\
+                                    <p>Bezárhatja ezt a lapot, és visszatérhet az EPG Viewer alkalmazáshoz.</p></body></html>";
+                                send_http_response(&mut stream, "200 OK", html).await;
+                                let _ = conn_tx.send(CallbackOutcome::Code(code)).await;
+                            }
+                            Some(Err(err_msg)) => {
+                                let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>EPG Viewer</title></head>\
+                                    <body style=\"font-family:sans-serif;background:#181920;color:#fff;padding:40px;text-align:center\">\
+                                    <h2>Bejelentkezés sikertelen</h2>\
+                                    <p>Bezárhatja ezt a lapot, és újrapróbálhatja az EPG Viewer alkalmazásban.</p></body></html>";
+                                send_http_response(&mut stream, "400 Bad Request", html).await;
+                                let _ = conn_tx.send(CallbackOutcome::OAuthError(err_msg)).await;
+                            }
                         }
-                        Some(Ok(code)) => {
-                            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>EPG Viewer</title></head>\
-                                <body style=\"font-family:sans-serif;background:#181920;color:#fff;padding:40px;text-align:center\">\
-                                <h2>Sikeres Google bejelentkezés!</h2>\
-                                <p>Bezárhatja ezt a lapot, és visszatérhet az EPG Viewer alkalmazáshoz.</p></body></html>";
-                            send_http_response(&mut stream, "200 OK", html).await;
-                            let _ = result_tx.send(CallbackOutcome::Code(code));
-                            break;
-                        }
-                        Some(Err(err_msg)) => {
-                            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>EPG Viewer</title></head>\
-                                <body style=\"font-family:sans-serif;background:#181920;color:#fff;padding:40px;text-align:center\">\
-                                <h2>Bejelentkezés sikertelen</h2>\
-                                <p>Bezárhatja ezt a lapot, és újrapróbálhatja az EPG Viewer alkalmazásban.</p></body></html>";
-                            send_http_response(&mut stream, "400 Bad Request", html).await;
-                            let _ = result_tx.send(CallbackOutcome::OAuthError(err_msg));
-                            break;
-                        }
-                    }
+                    });
+                }
+                Some(outcome) = conn_rx.recv() => {
+                    let _ = result_tx.send(outcome);
+                    break;
                 }
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
@@ -346,39 +374,15 @@ pub async fn start_google_auth(
     cancel_google_auth_with_app(state, Some(&app)).await;
 
     #[cfg(target_os = "android")]
-    let client_id = {
-        if let Ok(conn) = state.db.try_lock() {
-            get_google_android_client_id(&conn)?
-        } else if let Some(id) = option_env!("GOOGLE_ANDROID_CLIENT_ID")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            id.to_string()
-        } else {
-            let conn = state.db.lock().await;
-            get_google_android_client_id(&conn)?
-        }
-    };
+    let client_id = state.run_ro(|conn| get_google_android_client_id(conn)).await?;
 
     #[cfg(not(target_os = "android"))]
-    // Fast path: avoid blocking behind background DB writes if compiled-in credentials exist.
-    let (client_id, _client_secret) = if let Ok(conn) = state.db.try_lock() {
-        let store = default_secret_store();
-        get_google_client_credentials(&conn, store.as_ref())?
-    } else if let (Some(id), Some(sec)) = (
-        option_env!("GOOGLE_CLIENT_ID")
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        option_env!("GOOGLE_CLIENT_SECRET")
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-    ) {
-        (id.to_string(), Zeroizing::new(sec.to_string()))
-    } else {
-        let store = default_secret_store();
-        let conn = state.db.lock().await;
-        get_google_client_credentials(&conn, store.as_ref())?
-    };
+    let (client_id, client_secret) = state
+        .run_ro(|conn| {
+            let store = default_secret_store();
+            get_google_client_credentials(conn, store.as_ref())
+        })
+        .await?;
 
     let pkce = generate_pkce();
     let csrf_state = generate_state_nonce();
@@ -458,6 +462,9 @@ pub async fn start_google_auth(
 
     let verifier = pkce.code_verifier;
     let app_handle = app.clone();
+    let captured_client_id = client_id.clone();
+    #[cfg(not(target_os = "android"))]
+    let captured_client_secret = client_secret;
 
     #[cfg(target_os = "android")]
     let _ = result_rx_opt;
@@ -523,7 +530,28 @@ pub async fn start_google_auth(
 
         match outcome {
             CallbackOutcome::Code(code) => {
-                match exchange_code_for_tokens(st.inner(), &code, &verifier, &redirect_uri).await {
+                #[cfg(target_os = "android")]
+                let exchange_res = exchange_code_for_tokens_with_creds(
+                    st.inner(),
+                    &code,
+                    &verifier,
+                    &redirect_uri,
+                    &captured_client_id,
+                    None,
+                )
+                .await;
+                #[cfg(not(target_os = "android"))]
+                let exchange_res = exchange_code_for_tokens_with_creds(
+                    st.inner(),
+                    &code,
+                    &verifier,
+                    &redirect_uri,
+                    &captured_client_id,
+                    Some(captured_client_secret.as_str()),
+                )
+                .await;
+
+                match exchange_res {
                     Ok(tokens) => {
                         if let Err(e) = save_google_tokens(st.inner(), &tokens).await {
                             let _ = app_handle.emit(
@@ -565,25 +593,24 @@ pub async fn start_google_auth(
     })
 }
 
-async fn exchange_code_for_tokens(
+async fn exchange_code_for_tokens_with_creds(
     state: &AppState,
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
 ) -> Result<GoogleTokenResponse, String> {
     #[cfg(target_os = "android")]
     let resp = {
-        let client_id = {
-            let conn = state.db.lock().await;
-            get_google_android_client_id(&conn)?
-        };
+        let _ = client_secret;
         state
             .google
             .client
             .post("https://oauth2.googleapis.com/token")
             .form(&[
                 ("code", code),
-                ("client_id", client_id.as_str()),
+                ("client_id", client_id),
                 ("redirect_uri", redirect_uri),
                 ("grant_type", "authorization_code"),
                 ("code_verifier", code_verifier),
@@ -595,19 +622,15 @@ async fn exchange_code_for_tokens(
 
     #[cfg(not(target_os = "android"))]
     let resp = {
-        let (client_id, client_secret) = {
-            let store = default_secret_store();
-            let conn = state.db.lock().await;
-            get_google_client_credentials(&conn, store.as_ref())?
-        };
+        let secret = client_secret.ok_or_else(|| "Hiányzó Google client secret".to_string())?;
         state
             .google
             .client
             .post("https://oauth2.googleapis.com/token")
             .form(&[
                 ("code", code),
-                ("client_id", client_id.as_str()),
-                ("client_secret", client_secret.as_str()),
+                ("client_id", client_id),
+                ("client_secret", secret),
                 ("redirect_uri", redirect_uri),
                 ("grant_type", "authorization_code"),
                 ("code_verifier", code_verifier),
@@ -627,6 +650,7 @@ async fn exchange_code_for_tokens(
         .map_err(|e| e.to_string())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn save_google_tokens_in_conn(
     conn: &mut Connection,
     store: &dyn SecretStore,
@@ -674,12 +698,120 @@ pub(crate) fn save_google_tokens_in_conn(
     })
 }
 
-async fn save_google_tokens(state: &AppState, tokens: &GoogleTokenResponse) -> Result<(), String> {
-    let store = default_secret_store();
-    let mem_tok = {
-        let mut conn = state.db.lock().await;
-        save_google_tokens_in_conn(&mut conn, store.as_ref(), tokens)?
+async fn load_google_tokens_async(state: &AppState) -> Result<Option<GoogleToken>, String> {
+    let row: Option<(String, String, i64)> = state
+        .run_ro(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT access_blob, refresh_blob, expires_at FROM google_auth WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok())
+        })
+        .await?;
+
+    let Some((access_blob, refresh_blob, expires_at)) = row else {
+        return Ok(None);
     };
+    if access_blob.trim().is_empty() || refresh_blob.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let decoded = tokio::task::spawn_blocking(move || {
+        let store = default_secret_store();
+        match (
+            unprotect_str(store.as_ref(), &access_blob),
+            unprotect_str(store.as_ref(), &refresh_blob),
+        ) {
+            (Ok(access_token), Ok(refresh_token)) => Some(GoogleToken {
+                access_token,
+                refresh_token,
+                expires_at,
+            }),
+            _ => None,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if decoded.is_none() {
+        let conn = state.db.lock().await;
+        let _ = clear_google_tokens_in_conn(&conn);
+        let _ = conn.execute("DELETE FROM google_sync_state", []);
+        let _ = conn.execute("DELETE FROM google_calendar_events", []);
+    }
+
+    Ok(decoded)
+}
+
+async fn save_google_tokens_async(
+    state: &AppState,
+    tokens: &GoogleTokenResponse,
+) -> Result<GoogleToken, String> {
+    let expires_at = now_epoch_secs() + tokens.expires_in - 60;
+    let existing_refresh_blob: Option<String> = if tokens.refresh_token.is_none() {
+        state
+            .run_ro(|conn| {
+                Ok(conn
+                    .query_row("SELECT refresh_blob FROM google_auth WHERE id = 1", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .ok())
+            })
+            .await?
+    } else {
+        None
+    };
+
+    let access_plain = tokens.access_token.clone();
+    let refresh_opt = tokens.refresh_token.clone();
+    let (access_blob, refresh_blob, refresh_plain) = tokio::task::spawn_blocking(move || {
+        let store = default_secret_store();
+        let access_blob = protect_str(store.as_ref(), &access_plain)?;
+        let (refresh_plain, refresh_blob) = if let Some(rt) = refresh_opt {
+            let b = protect_str(store.as_ref(), &rt)?;
+            (Zeroizing::new(rt), b)
+        } else {
+            let existing_blob =
+                existing_refresh_blob.ok_or_else(|| "Hiányzó Google refresh token".to_string())?;
+            let existing_plain = unprotect_str(store.as_ref(), &existing_blob)?;
+            (existing_plain, existing_blob)
+        };
+        Ok::<_, String>((access_blob, refresh_blob, refresh_plain))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let id_sub = tokens.id_token.as_deref().and_then(extract_jwt_sub);
+    let now = now_iso_utc();
+    {
+        let mut conn = state.db.lock().await;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO google_auth (id, access_blob, refresh_blob, client_secret_blob, expires_at, id_token_sub, created_at)
+             VALUES (1, ?1, ?2, NULL, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                access_blob = excluded.access_blob,
+                refresh_blob = excluded.refresh_blob,
+                expires_at = excluded.expires_at,
+                id_token_sub = COALESCE(excluded.id_token_sub, google_auth.id_token_sub),
+                created_at = excluded.created_at",
+            params![access_blob, refresh_blob, expires_at, id_sub, now],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+
+    Ok(GoogleToken {
+        access_token: Zeroizing::new(tokens.access_token.clone()),
+        refresh_token: refresh_plain,
+        expires_at,
+    })
+}
+
+async fn save_google_tokens(state: &AppState, tokens: &GoogleTokenResponse) -> Result<(), String> {
+    let mem_tok = save_google_tokens_async(state, tokens).await?;
     let mut guard = state.google.token.lock().await;
     *guard = Some(mem_tok);
     Ok(())
@@ -802,9 +934,7 @@ pub fn load_google_tokens_from_db(
 pub async fn ensure_valid_google_token(state: &AppState) -> Result<Zeroizing<String>, String> {
     let mut guard = state.google.token.lock().await;
     if guard.is_none() {
-        let store = default_secret_store();
-        let conn = state.db.lock().await;
-        *guard = load_google_tokens_from_db(&conn, store.as_ref())?;
+        *guard = load_google_tokens_async(state).await?;
     }
 
     let Some(ref tok) = *guard else {
@@ -824,9 +954,7 @@ pub async fn force_refresh_google_token(
 ) -> Result<Zeroizing<String>, String> {
     let mut guard = state.google.token.lock().await;
     if guard.is_none() {
-        let store = default_secret_store();
-        let conn = state.db.lock().await;
-        *guard = load_google_tokens_from_db(&conn, store.as_ref())?;
+        *guard = load_google_tokens_async(state).await?;
     }
     let Some(ref current) = *guard else {
         return Err("GOOGLE_NOT_LOGGED_IN".to_string());
@@ -848,10 +976,7 @@ async fn refresh_token_locked(
 
     #[cfg(target_os = "android")]
     let resp = {
-        let client_id = {
-            let conn = state.db.lock().await;
-            get_google_android_client_id(&conn)?
-        };
+        let client_id = state.run_ro(|conn| get_google_android_client_id(conn)).await?;
         state
             .google
             .client
@@ -868,11 +993,12 @@ async fn refresh_token_locked(
 
     #[cfg(not(target_os = "android"))]
     let resp = {
-        let (client_id, client_secret) = {
-            let store = default_secret_store();
-            let conn = state.db.lock().await;
-            get_google_client_credentials(&conn, store.as_ref())?
-        };
+        let (client_id, client_secret) = state
+            .run_ro(|conn| {
+                let store = default_secret_store();
+                get_google_client_credentials(conn, store.as_ref())
+            })
+            .await?;
         state
             .google
             .client
@@ -891,11 +1017,7 @@ async fn refresh_token_locked(
     let status = resp.status().as_u16();
     if status == 200 {
         let new_tokens: GoogleTokenResponse = resp.json().await.map_err(|e| e.to_string())?;
-        let store = default_secret_store();
-        let updated = {
-            let mut conn = state.db.lock().await;
-            save_google_tokens_in_conn(&mut conn, store.as_ref(), &new_tokens)?
-        };
+        let updated = save_google_tokens_async(state, &new_tokens).await?;
         let access = updated.access_token.clone();
         *guard = Some(updated);
         return Ok(access);
@@ -926,9 +1048,8 @@ pub async fn google_logout(state: &AppState) -> Result<(), String> {
         if let Some(t) = guard.take() {
             Some(t.refresh_token)
         } else {
-            let store = default_secret_store();
-            let conn = state.db.lock().await;
-            load_google_tokens_from_db(&conn, store.as_ref())
+            load_google_tokens_async(state)
+                .await
                 .ok()
                 .flatten()
                 .map(|t| t.refresh_token)

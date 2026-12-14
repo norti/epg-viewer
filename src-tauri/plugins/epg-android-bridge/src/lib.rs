@@ -37,7 +37,9 @@ async fn saf_save_text_file<R: Runtime>(
     app: AppHandle<R>,
     payload: models::SafSaveTextFileRequest,
 ) -> Result<models::SafSaveTextFileResponse, String> {
-    app.epg_android_bridge().saf_save_text_file(payload)
+    tauri::async_runtime::spawn_blocking(move || app.epg_android_bridge().saf_save_text_file(payload))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -45,7 +47,9 @@ async fn saf_read_text_file<R: Runtime>(
     app: AppHandle<R>,
     payload: models::SafReadTextFileRequest,
 ) -> Result<models::SafReadTextFileResponse, String> {
-    app.epg_android_bridge().saf_read_text_file(payload)
+    tauri::async_runtime::spawn_blocking(move || app.epg_android_bridge().saf_read_text_file(payload))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -53,7 +57,9 @@ async fn share_text_file<R: Runtime>(
     app: AppHandle<R>,
     payload: models::ShareTextFileRequest,
 ) -> Result<models::ShareTextFileResponse, String> {
-    app.epg_android_bridge().share_text_file(payload)
+    tauri::async_runtime::spawn_blocking(move || app.epg_android_bridge().share_text_file(payload))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
