@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.4.0 (2026-12-14)
+
+### Magyar
+- Átfogó kód- és teljesítményoptimalizálás (Windows és Android): gyorsabb és reszponzívabb EPG-betöltés, csatornalogó- és képkezelés, valamint párhuzamos adatbázis-elérés az alkalmazás teljes felületén
+- Stabilitás és adatintegritás: megbízhatóbb EPG XML feldolgozás, biztonságosabb adatbázis-műveletek, pontosított nyári/téli időszámítás (DST) megjelenítés, valamint Android- és EPG-rács görgetési és indítási hibajavítások
+- Biztonság és integrációk finomhangolása: opcionális forrás-URL elrejtés és kihagyás exportáláskor, Google Drive felülírási figyelmeztetés újabb felhős mentés esetén, pontosabb Trakt/TMDB egyeztetés és biztonságosabb hitelesítés-kezelés
+- Felületi és használhatósági csiszolások: egységesebb hibaüzenetek, javított billentyűzetes és képernyőolvasó-támogatás, valamint elrendezési finomítások asztali és mobil nézetben
+
+### English
+- Comprehensive code and performance optimization (Windows and Android): faster, more responsive EPG loading, channel logo and image handling, and concurrent database access across the app
+- Stability and data integrity: more reliable EPG XML parsing, safer database operations, accurate daylight saving time (DST) timeline positioning, plus Android and EPG grid scrolling and startup fixes
+- Security and integration refinements: optional source URL masking and omission during export, Google Drive conflict warnings before overwriting newer cloud backups, improved Trakt/TMDB matching, and hardened authentication handling
+- UI and accessibility polish: clearer error messages, improved keyboard navigation and screen reader support, and layout refinements on both desktop and mobile
+
 ## v1.3.5 (2026-12-08)
 
 ### Magyar
