@@ -44,6 +44,8 @@ const BROWSER_GLOBALS = Object.fromEntries(
     "matchMedia",
     "requestAnimationFrame",
     "cancelAnimationFrame",
+    "requestIdleCallback",
+    "cancelIdleCallback",
     "setTimeout",
     "clearTimeout",
     "setInterval",
