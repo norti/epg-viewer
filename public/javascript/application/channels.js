@@ -411,6 +411,91 @@ export function refreshLogoStatsIfVisible() {
   }
 }
 
+function populateLogoSourceSelect(select) {
+  const prevVal = select.value;
+  select.innerHTML = "";
+
+  const allOpt = document.createElement("option");
+  allOpt.value = "__ALL_SOURCES__";
+  allOpt.textContent = t("logo_source_all");
+  select.appendChild(allOpt);
+
+  state.sources.forEach((s) => {
+    const opt = document.createElement("option");
+    opt.value = s.id;
+    opt.textContent = `${s.name} [${s.countryCode || "HU"}]`;
+    select.appendChild(opt);
+  });
+
+  if (prevVal && Array.from(select.options).some((o) => o.value === prevVal)) {
+    select.value = prevVal;
+  } else if (state.currentSourceId && state.currentSourceId !== "__ALL_FAVORITES__") {
+    select.value = state.currentSourceId;
+  } else {
+    select.value = "__ALL_SOURCES__";
+  }
+}
+
+function countAffectedFailedChannels(groups) {
+  const keys = new Set();
+  for (const g of groups) {
+    for (const ch of g.channels || []) {
+      keys.add(`${ch.sourceId}::${ch.id}`);
+    }
+  }
+  return keys.size;
+}
+
+function formatLogoSourceName(sid) {
+  const srcObj = state.sources.find((s) => s.id === sid);
+  return srcObj ? srcObj.name : sid;
+}
+
+function buildMatchedLogoPreviewCard(m) {
+  const itemEl = document.createElement("div");
+  itemEl.className = "logo-match-item";
+  itemEl.innerHTML = `
+    <div class="logo-match-thumb"></div>
+    <div class="logo-match-info">
+      <div class="logo-match-name" title="${escapeHtml(m.channelName)}">${escapeHtml(m.channelName)}</div>
+      <div class="logo-match-source">${escapeHtml(m.sourceName)}</div>
+    </div>
+  `;
+  appendSafeImage(
+    itemEl.querySelector(".logo-match-thumb"),
+    m.cachedData || m.logoUrl,
+    { onErrorMode: "errText", lazy: true },
+  );
+  return itemEl;
+}
+
+function syncMatchedLogosIntoLiveEpg(matchedList) {
+  if (!state.epgData || !state.epgData.channels || matchedList.length === 0) return;
+  const matchesEpgChannel = (c, m) => {
+    const sameSource =
+      !m.sourceId ||
+      (c.sourceId ? c.sourceId === m.sourceId : state.currentSourceId === m.sourceId);
+    return (
+      sameSource &&
+      (c.id === m.channelId ||
+        (m.sourceId && c.id === `${m.sourceId}::${m.channelId}`))
+    );
+  };
+  const applyIcon = (ch, m) => {
+    if (!ch) return;
+    ch.customIcon = m.logoUrl;
+    ch.cachedIcon = m.cachedData || null;
+    ch.iconFailed = false;
+  };
+  matchedList.forEach((m) => {
+    applyIcon(state.epgData.channels.find((c) => matchesEpgChannel(c, m)), m);
+    if (state.epgData.rawChannels) {
+      applyIcon(state.epgData.rawChannels.find((c) => matchesEpgChannel(c, m)), m);
+    }
+  });
+  renderEPG();
+}
+
 export async function loadChannelLogosTab() {
   const select = document.getElementById("logoSourceSelect");
   const showMissingBtn = document.getElementById("showMissingLogosBtn");
@@ -434,28 +519,7 @@ export async function loadChannelLogosTab() {
 
   if (!select) return;
 
-  const prevVal = select.value;
-  select.innerHTML = "";
-
-  const allOpt = document.createElement("option");
-  allOpt.value = "__ALL_SOURCES__";
-  allOpt.textContent = t("logo_source_all");
-  select.appendChild(allOpt);
-
-  state.sources.forEach((s) => {
-    const opt = document.createElement("option");
-    opt.value = s.id;
-    opt.textContent = `${s.name} [${s.countryCode || "HU"}]`;
-    select.appendChild(opt);
-  });
-
-  if (prevVal && Array.from(select.options).some((o) => o.value === prevVal)) {
-    select.value = prevVal;
-  } else if (state.currentSourceId && state.currentSourceId !== "__ALL_FAVORITES__") {
-    select.value = state.currentSourceId;
-  } else {
-    select.value = "__ALL_SOURCES__";
-  }
+  populateLogoSourceSelect(select);
 
   let lastLogoStats = null;
   let currentFailedLogoGroups = [];
@@ -474,20 +538,7 @@ export async function loadChannelLogosTab() {
     }
   };
 
-  const countAffectedFailedChannels = (groups) => {
-    const keys = new Set();
-    for (const g of groups) {
-      for (const ch of g.channels || []) {
-        keys.add(`${ch.sourceId}::${ch.id}`);
-      }
-    }
-    return keys.size;
-  };
-
-  const formatSourceName = (sid) => {
-    const srcObj = state.sources.find((s) => s.id === sid);
-    return srcObj ? srcObj.name : sid;
-  };
+  const formatSourceName = formatLogoSourceName;
 
   const renderFailedLogoGroups = (groups) => {
     currentFailedLogoGroups = Array.isArray(groups) ? groups : [];
@@ -1528,58 +1579,14 @@ export async function loadChannelLogosTab() {
     matchesGrid.innerHTML = "";
 
     matchedList.forEach((m) => {
-      const itemEl = document.createElement("div");
-      itemEl.className = "logo-match-item";
-      itemEl.innerHTML = `
-        <div class="logo-match-thumb"></div>
-        <div class="logo-match-info">
-          <div class="logo-match-name" title="${escapeHtml(m.channelName)}">${escapeHtml(m.channelName)}</div>
-          <div class="logo-match-source">${escapeHtml(m.sourceName)}</div>
-        </div>
-      `;
-      appendSafeImage(
-        itemEl.querySelector(".logo-match-thumb"),
-        m.cachedData || m.logoUrl,
-        { onErrorMode: "errText" },
-      );
-      matchesGrid.appendChild(itemEl);
+      matchesGrid.appendChild(buildMatchedLogoPreviewCard(m));
     });
 
     // Frissítjük a memóriában lévő EPG adatokat és újrarajzoljuk az EPG-t
     if (matchedList.length > 0) {
       invalidateChannelOrderCache(targetSource);
       invalidateEpgSourceCache(targetSource);
-    }
-    if (state.epgData && state.epgData.channels && matchedList.length > 0) {
-      const matchesEpgChannel = (c, m) => {
-        const sameSource =
-          !m.sourceId ||
-          (c.sourceId ? c.sourceId === m.sourceId : state.currentSourceId === m.sourceId);
-        return (
-          sameSource &&
-          (c.id === m.channelId ||
-            (m.sourceId && c.id === `${m.sourceId}::${m.channelId}`))
-        );
-      };
-      matchedList.forEach((m) => {
-        const liveCh = state.epgData.channels.find((c) => matchesEpgChannel(c, m));
-        if (liveCh) {
-          liveCh.customIcon = m.logoUrl;
-          liveCh.cachedIcon = m.cachedData || null;
-          liveCh.iconFailed = false;
-        }
-        if (state.epgData.rawChannels) {
-          const rawCh = state.epgData.rawChannels.find((c) =>
-            matchesEpgChannel(c, m),
-          );
-          if (rawCh) {
-            rawCh.customIcon = m.logoUrl;
-            rawCh.cachedIcon = m.cachedData || null;
-            rawCh.iconFailed = false;
-          }
-        }
-      });
-      renderEPG();
+      syncMatchedLogosIntoLiveEpg(matchedList);
     }
 
     progressFill.style.width = "100%";
