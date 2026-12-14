@@ -485,8 +485,11 @@ export async function fetchEPG(options = {}) {
     }
   } catch (err) {
     if (gen !== epgFetchGen) return;
-    console.error(err);
-    document.getElementById("status").textContent = t("status_error");
+    console.error("fetchEPG failed:", err);
+    const detail = typeof err === "string" ? err : err?.message || "";
+    document.getElementById("status").textContent = detail
+      ? `${t("status_error")} (${detail})`
+      : t("status_error");
   }
 }
 

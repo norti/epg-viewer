@@ -154,10 +154,14 @@ async function init() {
   }
 
   const initialLang = state.settings.language || "hungarian";
-  await setLanguage(initialLang, {
-    persist: !state.settings.language,
-    notify: false,
-  });
+  try {
+    await setLanguage(initialLang, {
+      persist: !state.settings.language,
+      notify: false,
+    });
+  } catch (err) {
+    console.error("Failed to initialize language:", err);
+  }
 
   if (state.settings.view_step_min) {
     state.currentStepMin = parseInt(state.settings.view_step_min, 10);
@@ -234,8 +238,8 @@ async function init() {
   });
 
   await Promise.all([
-    initTraktUI(),
-    initGoogleUI(),
+    initTraktUI().catch((err) => console.error("Trakt UI init error:", err)),
+    initGoogleUI().catch((err) => console.error("Google UI init error:", err)),
     countriesPromise,
   ]);
 
@@ -250,7 +254,8 @@ async function init() {
   if (nextDayBtn) nextDayBtn.onclick = () => navigateDate(1);
 
   if (state.sources.length > 0) {
-    document.getElementById("sourceSelect").value = state.currentSourceId;
+    const sourceSelect = document.getElementById("sourceSelect");
+    if (sourceSelect) sourceSelect.value = state.currentSourceId;
     if (isAndroid()) {
       syncMobileSourceDropdown();
     }
@@ -258,15 +263,27 @@ async function init() {
     await fetchEPG();
   } else {
     updateAllFavBtnState();
-    document.getElementById("status").textContent = t("status_ready");
+    const statusEl = document.getElementById("status");
+    if (statusEl) statusEl.textContent = t("status_ready");
     renderEmptySourcesState();
   }
 
   scheduleStartupUpdateCheck();
 }
 
+const runInit = () => {
+  init().catch((err) => {
+    console.error("Startup init failed:", err);
+    const statusEl = document.getElementById("status");
+    if (statusEl) {
+      const msg = err?.message || String(err || "");
+      statusEl.textContent = msg ? `${t("status_error")} (${msg})` : t("status_error");
+    }
+  });
+};
+
 if (document.readyState === "loading") {
-  window.addEventListener("DOMContentLoaded", init, { once: true });
+  window.addEventListener("DOMContentLoaded", runInit, { once: true });
 } else {
-  init();
+  runInit();
 }
