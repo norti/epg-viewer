@@ -188,6 +188,24 @@ let renderEpoch = 0;
 let searchSeq = 0;
 let phase2SearchTimer = null;
 let pinnedDragChannelId = null;
+let activeJumpFlashTarget = null;
+
+function clearActiveJumpFlash() {
+  activeJumpFlashTarget = null;
+  document
+    .querySelectorAll("#channelsContainer .programme.trakt-jump-flash")
+    .forEach((el) => el.classList.remove("trakt-jump-flash"));
+}
+
+function isJumpFlashTarget(progSourceId, progChannelId, prog) {
+  if (!activeJumpFlashTarget || !prog?.start) return false;
+  return (
+    activeJumpFlashTarget.sourceId === progSourceId &&
+    activeJumpFlashTarget.channelId === progChannelId &&
+    activeJumpFlashTarget.title === prog.title &&
+    activeJumpFlashTarget.startMs === prog.start.getTime()
+  );
+}
 
 const sourceMetaCache = new Map();
 const windowProgramCache = new Map();
@@ -705,9 +723,10 @@ function createProgrammeCardElement(prog, channel, opts) {
   const epgKey = buildCalendarEpgKey(progSourceId, progChannelId, prog.start);
   const isGoogleCal = isOnGoogleCalendar(epgKey);
   const isActual = prog.start <= now && prog.stop > now;
+  const isJumpFlash = isJumpFlashTarget(progSourceId, progChannelId, prog);
 
   const progEl = document.createElement("div");
-  progEl.className = `programme ${isFav ? "favorite" : ""} ${isTrakt ? "trakt-watchlist" : ""} ${isHighlight ? "highlight" : ""} ${isActual ? "actual" : ""}`;
+  progEl.className = `programme ${isFav ? "favorite" : ""} ${isTrakt ? "trakt-watchlist" : ""} ${isHighlight ? "highlight" : ""} ${isActual ? "actual" : ""} ${isJumpFlash ? "trakt-jump-flash" : ""}`;
   if (isHorizontal) {
     progEl.style.left = `${startDiffMin * minuteScale}px`;
     progEl.style.width = `${Math.max(20, durationMin * minuteScale - 1)}px`;
@@ -1796,6 +1815,7 @@ export async function jumpToEpgAiring(airing) {
   await new Promise((resolve) => requestAnimationFrame(resolve));
 
   try {
+    clearActiveJumpFlash();
     const startDate = airing.startTs
       ? new Date(airing.startTs * 1000)
       : parseEPGDate(airing.start, airing.timeOffset || 0);
@@ -1906,14 +1926,18 @@ export async function jumpToEpgAiring(airing) {
           } else {
             viewport.scrollTop = Math.max(0, targetProgEl.offsetTop - 120);
           }
+          const pd = targetProgEl._progData;
+          if (pd?.prog) {
+            activeJumpFlashTarget = {
+              sourceId: pd.progSourceId,
+              channelId: pd.progChannelId,
+              title: pd.prog.title,
+              startMs: pd.prog.start.getTime(),
+            };
+          }
           targetProgEl.classList.remove("trakt-jump-flash");
           void targetProgEl.offsetWidth;
           targetProgEl.classList.add("trakt-jump-flash");
-          setTimeout(() => {
-            if (targetProgEl.isConnected) {
-              targetProgEl.classList.remove("trakt-jump-flash");
-            }
-          }, 2600);
         }
       }
     }

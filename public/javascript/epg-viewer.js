@@ -15,8 +15,7 @@ import {
 } from "./application/ui.js";
 import {
   initSources,
-  refreshSourcesFromDb,
-  loadSourcesDropdown,
+  applySourcesUi,
 } from "./application/sources.js";
 import {
   initFavorites,
@@ -105,30 +104,11 @@ async function init() {
   registerTraktIcons();
   Icons.replace();
 
-  if (isAndroid()) {
-    initMobileShell();
-    initMobileBackStack({
-      t,
-      closeFixOverlay,
-      closeChannelSheet: closeMobileChannelSheet,
-      hasActiveSearch: hasMobileSearchActive,
-      clearSearch: clearAndCloseMobileSearch,
-      isTraktMode,
-      exitTraktMode,
-      state,
-      renderEPG,
-      moveTaskToBack,
-    });
-  } else {
-    initHeaderScroll();
-  }
-  initSources();
-  initChannels();
-  initEpg();
-  initTmdb();
-  initModal();
-  initSettings();
-
+  const initDataPromise = Promise.allSettled([
+    invoke("get_settings"),
+    invoke("get_sources"),
+    invoke("get_favorites"),
+  ]);
   const countriesPromise = import("./utils/countries.js")
     .then(({ Countries }) => {
       Countries.populateSelect("sourceCountrySelect", {
@@ -138,11 +118,15 @@ async function init() {
     })
     .catch((err) => console.error("Countries betöltési hiba:", err));
 
-  const [settingsRes, sourcesRes, favsRes] = await Promise.allSettled([
-    invoke("get_settings"),
-    refreshSourcesFromDb(),
-    invoke("get_favorites"),
-  ]);
+  if (!isAndroid()) {
+    initHeaderScroll();
+  }
+  initSources();
+  initChannels();
+  initEpg();
+  initModal();
+
+  const [settingsRes, sourcesRes, favsRes] = await initDataPromise;
 
   if (settingsRes.status === "fulfilled" && settingsRes.value) {
     state.settings = settingsRes.value;
@@ -153,8 +137,12 @@ async function init() {
     state.settings = {};
   }
 
-  if (sourcesRes.status === "rejected") {
-    console.error("Failed to load sources during init:", sourcesRes.reason);
+  if (sourcesRes.status === "fulfilled" && Array.isArray(sourcesRes.value)) {
+    state.sources = sourcesRes.value;
+  } else {
+    if (sourcesRes.status === "rejected") {
+      console.error("Failed to load sources during init:", sourcesRes.reason);
+    }
     state.sources = [];
   }
 
@@ -165,33 +153,11 @@ async function init() {
     setFavoritesList([]);
   }
 
-  initFavorites();
-
-  addLanguageChangeListener(() => {
-    updateLayoutButtonUi();
-    updateGridCornerButton();
-    setupDateSelector();
-    renderEPG();
-    loadSourcesDropdown();
-    if (
-      document
-        .getElementById("favoritesModalOverlay")
-        ?.classList.contains("active")
-    ) {
-      renderFavoritesList();
-    }
-  });
-
   const initialLang = state.settings.language || "hungarian";
-  await Promise.all([
-    setLanguage(initialLang, {
-      persist: !state.settings.language,
-      notify: false,
-    }),
-    initTraktUI(),
-    initGoogleUI(),
-    countriesPromise,
-  ]);
+  await setLanguage(initialLang, {
+    persist: !state.settings.language,
+    notify: false,
+  });
 
   if (state.settings.view_step_min) {
     state.currentStepMin = parseInt(state.settings.view_step_min, 10);
@@ -208,21 +174,10 @@ async function init() {
     state.currentLayout = state.settings.view_layout;
   }
 
-  updateLayoutButtonUi();
-
   const viewSelect = document.getElementById("viewSelect");
   if (viewSelect) {
     viewSelect.value = String(state.currentStepMin);
   }
-  if (isAndroid()) {
-    refreshMobileShellLabels();
-    syncMobileNavState();
-  }
-
-  const prevDayBtn = document.getElementById("prevDayBtn");
-  if (prevDayBtn) prevDayBtn.onclick = () => navigateDate(-1);
-  const nextDayBtn = document.getElementById("nextDayBtn");
-  if (nextDayBtn) nextDayBtn.onclick = () => navigateDate(1);
 
   if (state.sources.length > 0) {
     if (
@@ -234,6 +189,67 @@ async function init() {
     } else {
       state.currentSourceId = "__ALL_FAVORITES__";
     }
+  } else {
+    state.currentSourceId = "";
+  }
+
+  if (isAndroid()) {
+    initMobileShell();
+    initMobileBackStack({
+      t,
+      closeFixOverlay,
+      closeChannelSheet: closeMobileChannelSheet,
+      hasActiveSearch: hasMobileSearchActive,
+      clearSearch: clearAndCloseMobileSearch,
+      isTraktMode,
+      exitTraktMode,
+      state,
+      renderEPG,
+      moveTaskToBack,
+    });
+  }
+  initTmdb();
+  initSettings();
+  initFavorites();
+  applySourcesUi();
+  updateLayoutButtonUi();
+
+  addLanguageChangeListener(() => {
+    updateLayoutButtonUi();
+    updateGridCornerButton();
+    setupDateSelector();
+    renderEPG();
+    applySourcesUi();
+    if (
+      document
+        .getElementById("favoritesModalOverlay")
+        ?.classList.contains("active")
+    ) {
+      renderFavoritesList();
+    }
+    if (state.sources.length === 0) {
+      const statusEl = document.getElementById("status");
+      if (statusEl) statusEl.textContent = t("status_ready");
+    }
+  });
+
+  await Promise.all([
+    initTraktUI(),
+    initGoogleUI(),
+    countriesPromise,
+  ]);
+
+  if (isAndroid()) {
+    refreshMobileShellLabels();
+    syncMobileNavState();
+  }
+
+  const prevDayBtn = document.getElementById("prevDayBtn");
+  if (prevDayBtn) prevDayBtn.onclick = () => navigateDate(-1);
+  const nextDayBtn = document.getElementById("nextDayBtn");
+  if (nextDayBtn) nextDayBtn.onclick = () => navigateDate(1);
+
+  if (state.sources.length > 0) {
     document.getElementById("sourceSelect").value = state.currentSourceId;
     if (isAndroid()) {
       syncMobileSourceDropdown();
@@ -241,7 +257,6 @@ async function init() {
     updateAllFavBtnState();
     await fetchEPG();
   } else {
-    state.currentSourceId = "";
     updateAllFavBtnState();
     document.getElementById("status").textContent = t("status_ready");
     renderEmptySourcesState();

@@ -1,5 +1,5 @@
 import { state, invoke } from "../application/state.js";
-import { t, getCurrentLang } from "../application/i18n.js";
+import { t, getCurrentLang, addLanguageChangeListener } from "../application/i18n.js";
 import { isAndroid } from "../application/platform.js";
 import {
   iconHtml,
@@ -925,7 +925,12 @@ async function removeTmdbMatch() {
   }
 }
 
-function setTmdbKeyStatusState(statusBadge, statusState) {
+let lastTmdbStatusKey = "";
+
+function setTmdbKeyStatusState(statusBadge, statusState, statusKey = "") {
+  if (statusKey) {
+    lastTmdbStatusKey = statusKey;
+  }
   if (!statusBadge) return;
   statusBadge.classList.remove(
     "tmdb-status--configured",
@@ -956,7 +961,7 @@ export async function loadTmdbSettings() {
       if (keyInput) keyInput.value = status.masked || "••••••••";
       if (statusBadge) {
         statusBadge.textContent = t("tmdb_status_configured");
-        setTmdbKeyStatusState(statusBadge, "configured");
+        setTmdbKeyStatusState(statusBadge, "configured", "tmdb_status_configured");
       }
     } else {
       tmdbKeyMaskedMode = false;
@@ -964,7 +969,7 @@ export async function loadTmdbSettings() {
       if (keyInput) keyInput.value = "";
       if (statusBadge) {
         statusBadge.textContent = t("tmdb_status_not_configured");
-        setTmdbKeyStatusState(statusBadge, "unconfigured");
+        setTmdbKeyStatusState(statusBadge, "unconfigured", "tmdb_status_not_configured");
       }
     }
   } catch (e) {
@@ -991,7 +996,7 @@ async function saveTmdbKey() {
       tmdbKeyRevealed = false;
       if (statusBadge) {
         statusBadge.textContent = t("tmdb_status_not_configured");
-        setTmdbKeyStatusState(statusBadge, "unconfigured");
+        setTmdbKeyStatusState(statusBadge, "unconfigured", "tmdb_status_not_configured");
       }
     }
   } catch (e) {
@@ -1014,7 +1019,7 @@ async function testTmdbKey() {
   if (!key) {
     if (statusBadge) {
       statusBadge.textContent = t("tmdb_status_not_configured");
-      setTmdbKeyStatusState(statusBadge, "unconfigured");
+      setTmdbKeyStatusState(statusBadge, "unconfigured", "tmdb_status_not_configured");
     }
     return;
   }
@@ -1024,17 +1029,17 @@ async function testTmdbKey() {
     if (statusBadge) {
       if (isValid) {
         statusBadge.textContent = t("tmdb_status_valid");
-        setTmdbKeyStatusState(statusBadge, "valid");
+        setTmdbKeyStatusState(statusBadge, "valid", "tmdb_status_valid");
       } else {
         statusBadge.textContent = t("tmdb_status_invalid");
-        setTmdbKeyStatusState(statusBadge, "invalid");
+        setTmdbKeyStatusState(statusBadge, "invalid", "tmdb_status_invalid");
       }
     }
   } catch (e) {
     console.error("Hiba a TMDB kulcs tesztelésekor:", e);
     if (statusBadge) {
       statusBadge.textContent = t("tmdb_status_network_error");
-      setTmdbKeyStatusState(statusBadge, "invalid");
+      setTmdbKeyStatusState(statusBadge, "invalid", "tmdb_status_network_error");
     }
   }
 }
@@ -1194,4 +1199,17 @@ export function initTmdb() {
       toggleBtn.innerHTML = iconHtml(isHidden ? "eye-off" : "eye", 16);
     };
   }
+
+  addLanguageChangeListener(() => {
+    if (isAndroid() && modalPosterColEl) {
+      modalPosterColEl.setAttribute("aria-label", t("mobile_poster_tap_zoom"));
+      modalPosterColEl.title = t("mobile_poster_tap_zoom");
+    }
+    if (lastTmdbStatusKey) {
+      const statusBadge = document.getElementById("tmdbKeyStatusBadge");
+      if (statusBadge) {
+        statusBadge.textContent = t(lastTmdbStatusKey);
+      }
+    }
+  });
 }

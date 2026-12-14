@@ -37,6 +37,7 @@
 html,
 body {
   color-scheme: var(--color-scheme, dark);
+  background-color: var(--bg-app, #121212);
 }
 
 ::-webkit-scrollbar {
@@ -894,6 +895,10 @@ input[type="text"] {
 }
 .programme.actual {
   --prog-bg: var(--accent-yellow);
+  --prog-border: 3px solid var(--accent-yellow);
+}
+.programme.actual.favorite {
+  --prog-border: 3px solid var(--accent-red);
 }
 .programme.actual .fav-star.active {
   color: var(--accent-red);
@@ -918,9 +923,9 @@ input[type="text"] {
 .programme:hover,
 .programme.trakt-watchlist:hover,
 .programme.favorite:hover,
-.programme.actual:hover {
+.programme.actual:hover,
+.programme.highlight:hover {
   --prog-bg: var(--accent-green-hover);
-  --prog-border: 3px solid var(--accent-green-border-hover);
 }
 }
 @media (hover: hover) {
@@ -2613,7 +2618,7 @@ input[type="text"].channel-rename-input:focus {
   width: auto;
   left: 0;
   margin: 0;
-  border-left: 3px solid var(--accent-blue-light);
+  border-left: var(--prog-border, 3px solid var(--accent-blue-light));
   padding: 3px 6px;
   box-sizing: border-box;
   overflow: hidden;
@@ -5359,7 +5364,8 @@ body.trakt-mode #epgViewport {
 }
 .programme.trakt-jump-flash {
   z-index: 30;
-  animation: trakt-jump-pulse 0.8s ease-in-out 3;
+  contain: layout style;
+  animation: trakt-jump-pulse 0.8s ease-in-out infinite;
 }
 
 .jump-progress-overlay {

@@ -1,5 +1,5 @@
 import { state, invoke, LOCALE_COMPARE_OPTIONS } from "./state.js";
-import { t, getCurrentLang } from "./i18n.js";
+import { t, getCurrentLang, addLanguageChangeListener } from "./i18n.js";
 import { isAndroid, setSyncWakeLock } from "./platform.js";
 import { Icons } from "../utils/icons.js";
 import { SearchUtils } from "../utils/search.js";
@@ -3079,6 +3079,19 @@ export async function renderChannelOrderList() {
 export function initChannels() {
   initChannelSortHandlers();
   initChannelFilterHandlers();
+
+  addLanguageChangeListener(() => {
+    loadChannelOrderSourcesDropdown();
+    const channelsPane = document.getElementById("tabPaneChannels");
+    if (channelsPane?.classList.contains("active")) {
+      loadChannelSortPresetsDropdown();
+      renderChannelOrderList();
+    }
+    const logoSelect = document.getElementById("logoSourceSelect");
+    if (logoSelect) {
+      populateLogoSourceSelect(logoSelect);
+    }
+  });
 
   document.getElementById("resetChannelOrderBtn").onclick = async () => {
     const select = document.getElementById("channelOrderSourceSelect");

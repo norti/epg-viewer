@@ -20,12 +20,16 @@ import {
 import { populateFavoritesSourceFilter } from "./favorites.js";
 import { syncMobileSourceDropdown } from "../mobile/mobile-shell.js";
 
-export async function refreshSourcesFromDb() {
+export function applySourcesUi() {
   invalidateChannelOrderCache();
-  state.sources = await invoke("get_sources");
   loadSourcesDropdown();
   loadChannelOrderSourcesDropdown();
   populateFavoritesSourceFilter();
+}
+
+export async function refreshSourcesFromDb() {
+  state.sources = await invoke("get_sources");
+  applySourcesUi();
 }
 
 async function saveSourceOrderFromDom() {

@@ -570,6 +570,12 @@ body.platform-android .mobile-prog-card.current.is-favorite {
   border-left: 3px solid var(--accent-red) !important;
 }
 
+body.platform-android .mobile-prog-card.trakt-jump-flash {
+  z-index: 30;
+  contain: layout style;
+  animation: trakt-jump-pulse 0.8s ease-in-out infinite;
+}
+
 body.platform-android .mobile-prog-card.current .mobile-prog-title {
   color: var(--text-on-accent) !important;
 }

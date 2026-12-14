@@ -53,6 +53,7 @@ const mobileEpgState = {
   searchGen: 0,
   swipeBound: false,
   nowTimer: null,
+  jumpFlashTarget: null,
   pendingSlideDir: 0,
 };
 
@@ -684,12 +685,19 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
     const epgKey = buildCalendarEpgKey(progSourceId, progChannelId, prog.start);
     const isGoogleCal = isOnGoogleCalendar(epgKey);
     const isActual = prog.start <= now && prog.stop > now;
+    const jf = mobileEpgState.jumpFlashTarget;
+    const isJumpFlash =
+      !!jf &&
+      jf.sourceId === progSourceId &&
+      jf.channelId === progChannelId &&
+      jf.title === prog.title &&
+      jf.startMs === prog.start.getTime();
 
     const startStr = prog.start.toTimeString().substring(0, 5);
     const stopStr = prog.stop.toTimeString().substring(0, 5);
 
     const card = document.createElement("div");
-    card.className = `mobile-prog-card${isFav ? " is-favorite" : ""}${isTrakt ? " is-trakt" : ""}${isActual ? " current" : ""}${isCompact ? " mobile-prog-card--compact" : ""}${isVeryTall ? " mobile-prog-card--tall" : ""}`;
+    card.className = `mobile-prog-card${isFav ? " is-favorite" : ""}${isTrakt ? " is-trakt" : ""}${isActual ? " current" : ""}${isCompact ? " mobile-prog-card--compact" : ""}${isVeryTall ? " mobile-prog-card--tall" : ""}${isJumpFlash ? " trakt-jump-flash" : ""}`;
     card.style.top = `${topPx}px`;
     card.style.height = `${heightPx}px`;
 
@@ -1172,7 +1180,14 @@ export async function jumpMobileToEpgAiring(airing) {
   await new Promise((resolve) => requestAnimationFrame(resolve));
 
   try {
-    const startDate = parseEPGDate(airing.start, airing.timeOffset || 0);
+    mobileEpgState.jumpFlashTarget = null;
+    document
+      .querySelectorAll("#mobileEpgStage .mobile-prog-card.trakt-jump-flash")
+      .forEach((el) => el.classList.remove("trakt-jump-flash"));
+
+    const startDate = airing.startTs
+      ? new Date(airing.startTs * 1000)
+      : parseEPGDate(airing.start, airing.timeOffset || 0);
     const targetDateStr = formatLocalDateStr(startDate);
     const startMin = startDate.getHours() * 60 + startDate.getMinutes();
 
@@ -1227,10 +1242,39 @@ export async function jumpMobileToEpgAiring(airing) {
 
     const stage = document.getElementById("mobileEpgStage");
     if (stage) {
+      const cards = Array.from(stage.querySelectorAll(".mobile-prog-card"));
+      let targetCard = null;
+      let bestDiff = Infinity;
+      for (const cardEl of cards) {
+        const md = cardEl._mobileProgData;
+        if (!md?.prog) continue;
+        if (md.prog.title === airing.title) {
+          const diff = Math.abs(md.prog.start.getTime() - startDate.getTime());
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            targetCard = cardEl;
+          }
+        }
+      }
+      if (targetCard) {
+        const md = targetCard._mobileProgData;
+        if (md?.prog) {
+          mobileEpgState.jumpFlashTarget = {
+            sourceId: md.progSourceId,
+            channelId: md.progChannelId,
+            title: md.prog.title,
+            startMs: md.prog.start.getTime(),
+          };
+        }
+        targetCard.classList.remove("trakt-jump-flash");
+        void targetCard.offsetWidth;
+        targetCard.classList.add("trakt-jump-flash");
+      }
       requestAnimationFrame(() => {
         stage.scrollTop = Math.max(
           0,
-          startMin * getMobileMinuteHeight() - Math.round(stage.clientHeight * 0.25),
+          (targetCard ? targetCard.offsetTop : startMin * getMobileMinuteHeight()) -
+            Math.round(stage.clientHeight * 0.25),
         );
       });
     }

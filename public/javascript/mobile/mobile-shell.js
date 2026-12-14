@@ -74,7 +74,7 @@ function buildMobileShellDom() {
     </div>
 
     <div class="mobile-channel-bar epg-only u-hidden" id="mobileChannelBar">
-      <button type="button" class="btn mobile-icon-btn" id="mobilePrevChannelBtn" aria-label="${escapeHtml(t("mobile_prev_channel"))}" data-i18n-aria-label="mobile_prev_channel" title="${escapeHtml(t("mobile_prev_channel"))}">
+      <button type="button" class="btn mobile-icon-btn" id="mobilePrevChannelBtn" aria-label="${escapeHtml(t("mobile_prev_channel"))}" data-i18n-aria-label="mobile_prev_channel" title="${escapeHtml(t("mobile_prev_channel"))}" data-i18n-title="mobile_prev_channel">
         ${iconHtml("chevron-left", 16)}
       </button>
       <button type="button" class="btn mobile-icon-btn" id="mobileChannelFavBtn" aria-label="${escapeHtml(t("toggle_channel_fav"))}" data-i18n-aria-label="toggle_channel_fav">
@@ -94,7 +94,7 @@ function buildMobileShellDom() {
       <button type="button" class="btn mobile-icon-btn" id="mobileChannelEditBtn" aria-label="${escapeHtml(t("channel_edit_title"))}" data-i18n-aria-label="channel_edit_title">
         ${iconHtml("pencil", 16)}
       </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileNextChannelBtn" aria-label="${escapeHtml(t("mobile_next_channel"))}" data-i18n-aria-label="mobile_next_channel" title="${escapeHtml(t("mobile_next_channel"))}">
+      <button type="button" class="btn mobile-icon-btn" id="mobileNextChannelBtn" aria-label="${escapeHtml(t("mobile_next_channel"))}" data-i18n-aria-label="mobile_next_channel" title="${escapeHtml(t("mobile_next_channel"))}" data-i18n-title="mobile_next_channel">
         ${iconHtml("chevron-right", 16)}
       </button>
     </div>
