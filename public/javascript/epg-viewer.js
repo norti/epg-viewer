@@ -5,7 +5,6 @@ import {
   setLanguage,
   addLanguageChangeListener,
 } from "./application/i18n.js";
-import { Countries } from "./utils/countries.js";
 import { Icons } from "./utils/icons.js";
 import { registerTraktIcons } from "./trakt/trakt-icons.js";
 import {
@@ -104,10 +103,6 @@ async function init() {
   await initPlatform();
 
   registerTraktIcons();
-  Countries.populateSelect("sourceCountrySelect", {
-    format: "source",
-    selected: "HU",
-  });
   Icons.replace();
 
   if (isAndroid()) {
@@ -134,20 +129,43 @@ async function init() {
   initModal();
   initSettings();
 
-  try {
-    state.settings = await invoke("get_settings");
-  } catch (e) {
-    console.error("Nem sikerült lekérni a beállításokat:", e);
+  const countriesPromise = import("./utils/countries.js")
+    .then(({ Countries }) => {
+      Countries.populateSelect("sourceCountrySelect", {
+        format: "source",
+        selected: "HU",
+      });
+    })
+    .catch((err) => console.error("Countries betöltési hiba:", err));
+
+  const [settingsRes, sourcesRes, favsRes] = await Promise.allSettled([
+    invoke("get_settings"),
+    refreshSourcesFromDb(),
+    invoke("get_favorites"),
+  ]);
+
+  if (settingsRes.status === "fulfilled" && settingsRes.value) {
+    state.settings = settingsRes.value;
+  } else {
+    if (settingsRes.status === "rejected") {
+      console.error("Nem sikerült lekérni a beállításokat:", settingsRes.reason);
+    }
     state.settings = {};
   }
 
-  initFavorites();
+  if (sourcesRes.status === "rejected") {
+    console.error("Failed to load sources during init:", sourcesRes.reason);
+    state.sources = [];
+  }
 
-  const initialLang = state.settings.language || "hungarian";
-  await setLanguage(initialLang, {
-    persist: !state.settings.language,
-    notify: false,
-  });
+  if (favsRes.status === "fulfilled") {
+    setFavoritesList(favsRes.value);
+  } else {
+    console.error("Failed to load favorites during init:", favsRes.reason);
+    setFavoritesList([]);
+  }
+
+  initFavorites();
 
   addLanguageChangeListener(() => {
     updateLayoutButtonUi();
@@ -164,8 +182,16 @@ async function init() {
     }
   });
 
-  await initTraktUI();
-  await initGoogleUI();
+  const initialLang = state.settings.language || "hungarian";
+  await Promise.all([
+    setLanguage(initialLang, {
+      persist: !state.settings.language,
+      notify: false,
+    }),
+    initTraktUI(),
+    initGoogleUI(),
+    countriesPromise,
+  ]);
 
   if (state.settings.view_step_min) {
     state.currentStepMin = parseInt(state.settings.view_step_min, 10);
@@ -197,19 +223,6 @@ async function init() {
   if (prevDayBtn) prevDayBtn.onclick = () => navigateDate(-1);
   const nextDayBtn = document.getElementById("nextDayBtn");
   if (nextDayBtn) nextDayBtn.onclick = () => navigateDate(1);
-
-  try {
-    await refreshSourcesFromDb();
-  } catch (err) {
-    console.error("Failed to load sources during init:", err);
-    state.sources = [];
-  }
-  try {
-    setFavoritesList(await invoke("get_favorites"));
-  } catch (err) {
-    console.error("Failed to load favorites during init:", err);
-    setFavoritesList([]);
-  }
 
   if (state.sources.length > 0) {
     if (

@@ -406,6 +406,11 @@ body.platform-android .mobile-day-date {
   color: var(--text-subtle);
 }
 
+body.platform-android .mobile-day-section .mobile-timeline {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 2880px;
+}
+
 body.platform-android .mobile-timeline {
   display: flex;
   align-items: stretch;
@@ -460,6 +465,7 @@ body.platform-android .mobile-prog-card {
   flex-direction: column;
   gap: 2px;
   cursor: pointer;
+  contain: layout paint style;
 }
 
 body.platform-android .mobile-prog-card:active {

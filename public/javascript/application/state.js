@@ -63,6 +63,8 @@ export const state = {
   sources: [],
   favorites: [],
   favoritesSet: new Set(),
+  favoriteKeysSet: new Set(),
+  favoriteEntries: [],
   settings: {},
   downloadingSources: new Set(),
   deletingSources: new Set(),
@@ -71,8 +73,30 @@ export const state = {
 };
 
 export function setFavoritesList(list) {
-  state.favorites = Array.isArray(list) ? list : [];
-  state.favoritesSet = new Set(state.favorites);
+  const arr = Array.isArray(list) ? list : [];
+  const titles = [];
+  const entries = [];
+  const keys = new Set();
+  for (const item of arr) {
+    if (typeof item === "string") {
+      titles.push(item);
+      entries.push({ title: item, favKey: "" });
+    } else if (item && typeof item.title === "string") {
+      titles.push(item.title);
+      const fk = typeof item.favKey === "string" ? item.favKey : "";
+      entries.push({ title: item.title, favKey: fk });
+      if (fk) keys.add(fk);
+    }
+  }
+  state.favorites = titles;
+  state.favoritesSet = new Set(titles);
+  state.favoriteEntries = entries;
+  state.favoriteKeysSet = keys;
+}
+
+export function isProgrammeFavorite(title, favKey = null) {
+  if (favKey && state.favoriteKeysSet.has(favKey)) return true;
+  return state.favoritesSet.has(title);
 }
 
 export const LOCALE_COMPARE_OPTIONS = Object.freeze({

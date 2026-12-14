@@ -1,4 +1,4 @@
-import { state, invoke } from "../application/state.js";
+import { state, invoke, isProgrammeFavorite } from "../application/state.js";
 import { t } from "../application/i18n.js";
 import {
   iconHtml,
@@ -95,11 +95,52 @@ function resolveInitialMobileChannelId(visibleChannels, preferredId = null) {
   return visibleChannels[0].id;
 }
 
+const MAX_MOBILE_CH_CACHE = 8;
+const mobileChannelProgCache = new Map();
+let persistChannelTimer = null;
+let mobilePrefetchTimer = null;
+
+function setMobileProgLru(key, value) {
+  if (mobileChannelProgCache.has(key)) {
+    mobileChannelProgCache.delete(key);
+  } else if (mobileChannelProgCache.size >= MAX_MOBILE_CH_CACHE) {
+    const oldest = mobileChannelProgCache.keys().next().value;
+    mobileChannelProgCache.delete(oldest);
+  }
+  mobileChannelProgCache.set(key, value);
+}
+
+function getMobileProgLru(key) {
+  if (!mobileChannelProgCache.has(key)) return null;
+  const val = mobileChannelProgCache.get(key);
+  mobileChannelProgCache.delete(key);
+  mobileChannelProgCache.set(key, val);
+  return val;
+}
+
+export function invalidateMobileEpgCache(sourceId = null) {
+  if (!sourceId) {
+    mobileChannelProgCache.clear();
+    return;
+  }
+  const prefix = `${sourceId}|`;
+  const favPrefix = "__ALL_FAVORITES__|";
+  for (const k of Array.from(mobileChannelProgCache.keys())) {
+    if (k.startsWith(prefix) || k.startsWith(favPrefix)) {
+      mobileChannelProgCache.delete(k);
+    }
+  }
+}
+
 function persistMobileLastChannel(channelId) {
   if (!state.currentSourceId || !channelId) return;
-  const key = `mobile_last_channel_${state.currentSourceId}`;
+  const srcId = state.currentSourceId;
+  const key = `mobile_last_channel_${srcId}`;
   state.settings[key] = channelId;
-  invoke("set_setting", { key, value: String(channelId) }).catch(() => {});
+  clearTimeout(persistChannelTimer);
+  persistChannelTimer = setTimeout(() => {
+    invoke("set_setting", { key, value: String(channelId) }).catch(() => {});
+  }, 400);
 }
 
 export function syncMobileBottomBarVisibility() {
@@ -253,6 +294,62 @@ export function syncMobileDateSelectFromDesktop() {
   if (nextBtn) nextBtn.disabled = idx < 0 || idx >= count - 1;
 }
 
+function scheduleMobileAdjacentPrefetch(sourceId, activeChannelId) {
+  clearTimeout(mobilePrefetchTimer);
+  const visible = getVisibleChannels();
+  if (!sourceId || !activeChannelId || visible.length <= 1) return;
+  const idx = visible.findIndex((c) => c.id === activeChannelId);
+  if (idx < 0) return;
+
+  const targets = [];
+  if (idx - 1 >= 0) targets.push(visible[idx - 1].id);
+  if (idx + 1 < visible.length) targets.push(visible[idx + 1].id);
+  const uniqueTargets = targets.filter(
+    (cid) =>
+      cid !== activeChannelId &&
+      !mobileChannelProgCache.has(`${sourceId}|${cid}`),
+  );
+  if (uniqueTargets.length === 0) return;
+
+  mobilePrefetchTimer = setTimeout(() => {
+    if (state.currentSourceId !== sourceId || mobileEpgState.activeChannelId !== activeChannelId) {
+      return;
+    }
+    const currentSrcObj = state.sources.find((s) => s.id === sourceId);
+    const defaultOffset = currentSrcObj ? currentSrcObj.timeOffset || 0 : 0;
+    for (const cid of uniqueTargets) {
+      const ck = `${sourceId}|${cid}`;
+      if (mobileChannelProgCache.has(ck)) continue;
+      invoke("get_channel_programmes", {
+        sourceId,
+        channelId: cid,
+        dateStr: null,
+      })
+        .then((rawProgs) => {
+          if (state.currentSourceId !== sourceId) return;
+          const parsed = (rawProgs || []).map((p) => {
+            const offset =
+              sourceId === "__ALL_FAVORITES__" &&
+              p.timeOffset !== undefined &&
+              p.timeOffset !== null
+                ? p.timeOffset
+                : defaultOffset;
+            return {
+              ...p,
+              start: parseEPGDate(p.start, offset),
+              stop: parseEPGDate(p.stop, offset),
+            };
+          });
+          setMobileProgLru(ck, {
+            parsed,
+            dates: buildDayDatesFromProgrammes(parsed),
+          });
+        })
+        .catch(() => {});
+    }
+  }, 180);
+}
+
 async function loadActiveChannelProgrammes(options = {}) {
   const gen = ++mobileEpgState.progGen;
   const ch = getActiveMobileChannel();
@@ -265,42 +362,52 @@ async function loadActiveChannelProgrammes(options = {}) {
     return;
   }
 
+  const cacheKey = `${requestedSourceId}|${ch.id}`;
+  const cached = getMobileProgLru(cacheKey);
   const statusEl = document.getElementById("status");
-  if (statusEl) statusEl.textContent = t("status_loading");
+  if (!cached && statusEl) statusEl.textContent = t("status_loading");
 
   try {
-    const rawProgs = await invoke("get_channel_programmes", {
-      sourceId: requestedSourceId,
-      channelId: ch.id,
-      dateStr: null,
-    });
-    if (
-      gen !== mobileEpgState.progGen ||
-      state.currentSourceId !== requestedSourceId ||
-      mobileEpgState.activeChannelId !== ch.id
-    ) {
-      return;
+    let parsed;
+    let dates;
+    if (cached) {
+      parsed = cached.parsed;
+      dates = cached.dates;
+    } else {
+      const rawProgs = await invoke("get_channel_programmes", {
+        sourceId: requestedSourceId,
+        channelId: ch.id,
+        dateStr: null,
+      });
+      if (
+        gen !== mobileEpgState.progGen ||
+        state.currentSourceId !== requestedSourceId ||
+        mobileEpgState.activeChannelId !== ch.id
+      ) {
+        return;
+      }
+
+      const currentSrcObj = state.sources.find((s) => s.id === requestedSourceId);
+      const defaultOffset = currentSrcObj ? currentSrcObj.timeOffset || 0 : 0;
+
+      parsed = (rawProgs || []).map((p) => {
+        const offset =
+          requestedSourceId === "__ALL_FAVORITES__" &&
+          p.timeOffset !== undefined &&
+          p.timeOffset !== null
+            ? p.timeOffset
+            : defaultOffset;
+        return {
+          ...p,
+          start: parseEPGDate(p.start, offset),
+          stop: parseEPGDate(p.stop, offset),
+        };
+      });
+      dates = buildDayDatesFromProgrammes(parsed);
+      setMobileProgLru(cacheKey, { parsed, dates });
     }
 
-    const currentSrcObj = state.sources.find((s) => s.id === requestedSourceId);
-    const defaultOffset = currentSrcObj ? currentSrcObj.timeOffset || 0 : 0;
-
-    const parsed = (rawProgs || []).map((p) => {
-      const offset =
-        requestedSourceId === "__ALL_FAVORITES__" &&
-        p.timeOffset !== undefined &&
-        p.timeOffset !== null
-          ? p.timeOffset
-          : defaultOffset;
-      return {
-        ...p,
-        start: parseEPGDate(p.start, offset),
-        stop: parseEPGDate(p.stop, offset),
-      };
-    });
-
     mobileEpgState.activeProgrammes = parsed;
-    const dates = buildDayDatesFromProgrammes(parsed);
     mobileEpgState.dates = dates;
     state.epgData = {
       channels: mobileEpgState.channels,
@@ -308,14 +415,6 @@ async function loadActiveChannelProgrammes(options = {}) {
       programmes: parsed,
       dates,
     };
-
-    await prepareCalendarMatchesForEpg();
-    if (
-      gen !== mobileEpgState.progGen ||
-      state.currentSourceId !== requestedSourceId
-    ) {
-      return;
-    }
 
     if (statusEl) statusEl.textContent = t("status_ready");
     setupDateSelector(options.targetDateStr || state.selectedDateStr || null);
@@ -325,6 +424,9 @@ async function loadActiveChannelProgrammes(options = {}) {
     if (!options.skipScrollToNow && !mobileEpgState.searchQuery) {
       scrollMobileToNow();
     }
+
+    prepareCalendarMatchesForEpg().catch(() => {});
+    scheduleMobileAdjacentPrefetch(requestedSourceId, ch.id);
   } catch (err) {
     if (gen !== mobileEpgState.progGen) return;
     console.error("[MobileEPG] loadActiveChannelProgrammes hiba:", err);
@@ -575,13 +677,12 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
     const isCompact = heightPx < 48;
     const isVeryTall = heightPx >= 96;
 
-    const isFav = state.favoritesSet.has(prog.title);
+    const isFav = isProgrammeFavorite(prog.title, prog.favKey);
     const isTrakt = !!prog.isTraktWatchlist;
     const progSourceId = channel?.sourceId || state.currentSourceId;
     const progChannelId = channel?.id || prog.channel;
-    const isGoogleCal = isOnGoogleCalendar(
-      buildCalendarEpgKey(progSourceId, progChannelId, prog.start),
-    );
+    const epgKey = buildCalendarEpgKey(progSourceId, progChannelId, prog.start);
+    const isGoogleCal = isOnGoogleCalendar(epgKey);
     const isActual = prog.start <= now && prog.stop > now;
 
     const startStr = prog.start.toTimeString().substring(0, 5);
@@ -591,6 +692,18 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
     card.className = `mobile-prog-card${isFav ? " is-favorite" : ""}${isTrakt ? " is-trakt" : ""}${isActual ? " current" : ""}${isCompact ? " mobile-prog-card--compact" : ""}${isVeryTall ? " mobile-prog-card--tall" : ""}`;
     card.style.top = `${topPx}px`;
     card.style.height = `${heightPx}px`;
+
+    card._mobileProgData = {
+      prog,
+      channel,
+      progSourceId,
+      progChannelId,
+      epgKey,
+      isFav,
+      isGoogleCal,
+      startStr,
+      stopStr,
+    };
 
     const badgesHtml =
       isGoogleCal || isTrakt
@@ -610,28 +723,6 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
       </div>
       ${!isCompact && prog.desc ? `<div class="mobile-prog-desc">${escapeHtml(prog.desc)}</div>` : ""}
     `;
-
-    const starBtn = card.querySelector(".mobile-prog-fav-btn");
-    if (starBtn) {
-      starBtn.onclick = (e) => {
-        e.stopPropagation();
-        toggleFavorite(prog.title);
-      };
-    }
-
-    card.onclick = () => {
-      const srcObj = state.sources.find((s) => s.id === progSourceId);
-      openModal(prog.title, `${startStr} - ${stopStr}`, prog.desc, channel, {
-        airing: {
-          sourceId: progSourceId,
-          channelId: progChannelId,
-          startDate: prog.start,
-          stopDate: prog.stop,
-          channelName: channel?.name || "",
-          sourceName: channel?.sourceName || srcObj?.name || "",
-        },
-      });
-    };
 
     if (isActual && !actualEl) actualEl = card;
     cardsFrag.appendChild(card);
@@ -734,7 +825,7 @@ function renderMobileSearchResults() {
     const startStr = startDate.toTimeString().substring(0, 5);
     const stopStr = stopDate.toTimeString().substring(0, 5);
     const dateShort = `${String(startDate.getMonth() + 1).padStart(2, "0")}.${String(startDate.getDate()).padStart(2, "0")}.`;
-    const isFav = state.favoritesSet.has(hit.title);
+    const isFav = isProgrammeFavorite(hit.title, hit.favKey);
 
     const card = document.createElement("div");
     card.className = `mobile-search-card${isFav ? " is-favorite" : ""}`;
@@ -747,6 +838,15 @@ function renderMobileSearchResults() {
         sourceName: hit.sourceName,
         cachedIcon: hit.channelIcon,
       };
+
+    card._mobileSearchData = {
+      hit,
+      chObj,
+      startDate,
+      stopDate,
+      startStr,
+      stopStr,
+    };
 
     card.innerHTML = `
       <div class="mobile-search-card-meta">
@@ -775,24 +875,85 @@ function renderMobileSearchResults() {
       logoBox.innerHTML = iconHtml("device-tv", 14);
     }
 
-    const jumpBtn = card.querySelector(".mobile-search-jump-btn");
+    frag.appendChild(card);
+  });
+
+  stage.appendChild(frag);
+}
+
+function ensureMobileStageDelegation(stage) {
+  if (!stage || stage._mobileDelegationAttached) return;
+  stage._mobileDelegationAttached = true;
+  stage.addEventListener("click", (e) => {
+    const favBtn = e.target.closest(".mobile-prog-fav-btn");
+    if (favBtn) {
+      const card = favBtn.closest(".mobile-prog-card");
+      const md = card?._mobileProgData;
+      if (md?.prog) {
+        e.stopPropagation();
+        toggleFavorite(md.prog.title, md.prog.favKey || null);
+      }
+      return;
+    }
+
+    const progCard = e.target.closest(".mobile-prog-card");
+    if (progCard && progCard._mobileProgData) {
+      const { prog, channel, progSourceId, progChannelId, startStr, stopStr } =
+        progCard._mobileProgData;
+      const srcObj = state.sources.find((s) => s.id === progSourceId);
+      openModal(prog.title, `${startStr} - ${stopStr}`, prog.desc, channel, {
+        descTruncated: !!prog.descTruncated,
+        favKey: prog.favKey || null,
+        progMeta: {
+          id: prog.id ?? null,
+          sourceId: progSourceId,
+          channelId: progChannelId,
+          startTs: prog.startTs ?? Math.floor(prog.start.getTime() / 1000),
+        },
+        airing: {
+          sourceId: progSourceId,
+          channelId: progChannelId,
+          startDate: prog.start,
+          stopDate: prog.stop,
+          channelName: channel?.name || "",
+          sourceName: channel?.sourceName || srcObj?.name || "",
+        },
+      });
+      return;
+    }
+
+    const jumpBtn = e.target.closest(".mobile-search-jump-btn");
     if (jumpBtn) {
-      jumpBtn.onclick = (e) => {
+      const sCard = jumpBtn.closest(".mobile-search-card");
+      const sd = sCard?._mobileSearchData;
+      if (sd?.hit) {
         e.stopPropagation();
         jumpMobileToEpgAiring({
           sourceId: state.currentSourceId,
-          channelId: hit.channelId,
-          start: hit.start,
-          timeOffset: hit.timeOffset || 0,
-          title: hit.title,
-          channelName: hit.channelName,
-          sourceName: hit.sourceName,
+          channelId: sd.hit.channelId,
+          start: sd.hit.start,
+          timeOffset: sd.hit.timeOffset || 0,
+          title: sd.hit.title,
+          channelName: sd.hit.channelName,
+          sourceName: sd.hit.sourceName,
         });
-      };
+      }
+      return;
     }
 
-    card.onclick = () => {
+    const searchCard = e.target.closest(".mobile-search-card");
+    if (searchCard && searchCard._mobileSearchData) {
+      const { hit, chObj, startDate, stopDate, startStr, stopStr } =
+        searchCard._mobileSearchData;
       openModal(hit.title, `${startStr} - ${stopStr}`, hit.desc, chObj, {
+        descTruncated: !!hit.descTruncated,
+        favKey: hit.favKey || null,
+        progMeta: {
+          id: hit.id ?? null,
+          sourceId: hit.sourceId,
+          channelId: hit.channelId,
+          startTs: hit.startTs ?? Math.floor(startDate.getTime() / 1000),
+        },
         airing: {
           sourceId: hit.sourceId,
           channelId: hit.channelId,
@@ -802,17 +963,64 @@ function renderMobileSearchResults() {
           sourceName: hit.sourceName,
         },
       });
-    };
-
-    frag.appendChild(card);
+    }
   });
+}
 
-  stage.appendChild(frag);
+export function refreshMobileFavoriteStates(title = null, favKey = null) {
+  const stage = document.getElementById("mobileEpgStage");
+  if (!stage) return;
+  const cards = stage.querySelectorAll(".mobile-prog-card");
+  for (const card of cards) {
+    const md = card._mobileProgData;
+    if (!md?.prog) continue;
+    if (
+      title &&
+      md.prog.title !== title &&
+      (!favKey || md.prog.favKey !== favKey)
+    ) {
+      continue;
+    }
+    const isFav = isProgrammeFavorite(md.prog.title, md.prog.favKey);
+    if (md.isFav === isFav) continue;
+    md.isFav = isFav;
+    card.classList.toggle("is-favorite", isFav);
+    const btn = card.querySelector(".mobile-prog-fav-btn");
+    if (btn) {
+      btn.classList.toggle("active", isFav);
+      btn.innerHTML = iconHtml(isFav ? "star-filled" : "star", 15);
+    }
+  }
+}
+
+export function refreshMobileCalendarBadge(epgKey, added) {
+  if (!epgKey) return;
+  const stage = document.getElementById("mobileEpgStage");
+  if (!stage) return;
+  const cards = stage.querySelectorAll(".mobile-prog-card");
+  for (const card of cards) {
+    const md = card._mobileProgData;
+    if (!md || md.epgKey !== epgKey) continue;
+    md.isGoogleCal = !!added;
+    const actions = card.querySelector(".mobile-prog-actions");
+    if (!actions) continue;
+    const existing = actions.querySelector(".google-cal-epg-badge");
+    if (added && !existing) {
+      const span = document.createElement("span");
+      span.className = "google-cal-epg-badge";
+      span.title = t("google_calendar_epg_tooltip");
+      span.innerHTML = getGoogleCalendarIconSvg(new Date().getDate(), 12);
+      actions.prepend(span);
+    } else if (!added && existing) {
+      existing.remove();
+    }
+  }
 }
 
 export function renderMobileEPG() {
   const stage = document.getElementById("mobileEpgStage");
   if (!stage) return;
+  ensureMobileStageDelegation(stage);
 
   updateMobileChannelBar();
 
@@ -1240,6 +1448,7 @@ export function bindMobileEpgGestures() {
 }
 
 export async function refreshMobileEpgAfterWatchlistChange({ rerender = true } = {}) {
+  invalidateMobileEpgCache();
   if (!state.currentSourceId || !mobileEpgState.activeChannelId) return;
   await loadActiveChannelProgrammes({ skipScrollToNow: true });
   if (rerender) {

@@ -84,60 +84,121 @@ pub fn tokenize(norm_str: &str) -> Vec<&str> {
 }
 
 /// Optimal String Alignment (restricted Damerau-Levenshtein) over Unicode scalar chars
-/// with `max_dist` early exit.
+/// with `max_dist` early exit and thread-local reusable scratch buffers (`PERF-03`).
 pub fn damerau_levenshtein(a: &str, b: &str, max_dist: usize) -> usize {
     if a == b {
         return 0;
     }
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let la = a_chars.len();
-    let lb = b_chars.len();
-    if la == 0 {
-        return lb;
+    if a.is_empty() {
+        return b.chars().count();
     }
-    if lb == 0 {
-        return la;
-    }
-    if la.abs_diff(lb) > max_dist {
-        return max_dist + 1;
+    if b.is_empty() {
+        return a.chars().count();
     }
 
-    let mut prev_prev = vec![0usize; lb + 1];
-    let mut prev: Vec<usize> = (0..=lb).collect();
-    let mut curr = vec![0usize; lb + 1];
+    struct DlScratch {
+        a_chars: Vec<char>,
+        b_chars: Vec<char>,
+        prev_prev: Vec<usize>,
+        prev: Vec<usize>,
+        curr: Vec<usize>,
+    }
 
-    for i in 1..=la {
-        curr[0] = i;
-        let mut row_min = curr[0];
-        let a_ch = a_chars[i - 1];
-        let a_prev = if i > 1 { Some(a_chars[i - 2]) } else { None };
-
-        for j in 1..=lb {
-            let b_ch = b_chars[j - 1];
-            let cost = usize::from(a_ch != b_ch);
-            let mut val = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + cost);
-
-            if i > 1 && j > 1 && a_ch == b_chars[j - 2] && a_prev == Some(b_ch) {
-                val = val.min(prev_prev[j - 2] + 1);
-            }
-            curr[j] = val;
-            if val < row_min {
-                row_min = val;
+    impl DlScratch {
+        fn new() -> Self {
+            Self {
+                a_chars: Vec::with_capacity(64),
+                b_chars: Vec::with_capacity(64),
+                prev_prev: Vec::with_capacity(65),
+                prev: Vec::with_capacity(65),
+                curr: Vec::with_capacity(65),
             }
         }
+    }
 
-        if row_min > max_dist {
+    fn run_with_buffers(
+        a: &str,
+        b: &str,
+        max_dist: usize,
+        scratch: &mut DlScratch,
+    ) -> usize {
+        let DlScratch {
+            a_chars,
+            b_chars,
+            prev_prev,
+            prev,
+            curr,
+        } = scratch;
+        a_chars.clear();
+        a_chars.extend(a.chars());
+        b_chars.clear();
+        b_chars.extend(b.chars());
+
+        let la = a_chars.len();
+        let lb = b_chars.len();
+        if la == 0 {
+            return lb;
+        }
+        if lb == 0 {
+            return la;
+        }
+        if la.abs_diff(lb) > max_dist {
             return max_dist + 1;
         }
 
-        std::mem::swap(&mut prev_prev, &mut prev);
-        std::mem::swap(&mut prev, &mut curr);
+        let row_len = lb + 1;
+        prev_prev.clear();
+        prev_prev.resize(row_len, 0);
+        prev.clear();
+        prev.extend(0..=lb);
+        curr.clear();
+        curr.resize(row_len, 0);
+
+        for i in 1..=la {
+            curr[0] = i;
+            let mut row_min = curr[0];
+            let a_ch = a_chars[i - 1];
+            let a_prev = if i > 1 { Some(a_chars[i - 2]) } else { None };
+
+            for j in 1..=lb {
+                let b_ch = b_chars[j - 1];
+                let cost = usize::from(a_ch != b_ch);
+                let mut val = (prev[j] + 1)
+                    .min(curr[j - 1] + 1)
+                    .min(prev[j - 1] + cost);
+
+                if i > 1 && j > 1 && a_ch == b_chars[j - 2] && a_prev == Some(b_ch) {
+                    val = val.min(prev_prev[j - 2] + 1);
+                }
+                curr[j] = val;
+                if val < row_min {
+                    row_min = val;
+                }
+            }
+
+            if row_min > max_dist {
+                return max_dist + 1;
+            }
+
+            std::mem::swap(prev_prev, prev);
+            std::mem::swap(prev, curr);
+        }
+
+        prev[lb]
     }
 
-    prev[lb]
+    thread_local! {
+        static DL_SCRATCH: std::cell::RefCell<DlScratch> = std::cell::RefCell::new(DlScratch::new());
+    }
+
+    DL_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            run_with_buffers(a, b, max_dist, &mut guard)
+        } else {
+            let mut scratch = DlScratch::new();
+            run_with_buffers(a, b, max_dist, &mut scratch)
+        }
+    })
 }
 
 #[derive(Debug, Clone)]

@@ -48,11 +48,18 @@ pub struct TraktState {
     pub sync_cancel: AtomicBool,
     /// Single-flight guard for background history poster enrichment.
     pub history_enrich_running: AtomicBool,
+    /// In-memory cache of `(trakt_enabled, trakt_client_id)` so HTTP helpers don't lock SQLite on every call (`PERF-05`).
+    pub cached_config: std::sync::RwLock<Option<(bool, String)>>,
     /// Live progress/state of an active Trakt sync so Settings & Header can reflect it anytime.
     pub sync_runtime: std::sync::Mutex<sync::SyncRuntimeState>,
 }
 
 impl TraktState {
+    pub fn invalidate_config_cache(&self) {
+        let mut w = self.cached_config.write().unwrap_or_else(|e| e.into_inner());
+        *w = None;
+    }
+
     pub fn new(conn: &Connection) -> Self {
         Self::with_bases(conn, TRAKT_API_BASE.to_string(), TRAKT_AUTH_BASE.to_string())
     }
@@ -97,6 +104,10 @@ impl TraktState {
             last_sync_done: std::sync::Mutex::new(None),
             sync_cancel: AtomicBool::new(false),
             history_enrich_running: AtomicBool::new(false),
+            cached_config: std::sync::RwLock::new(Some((
+                is_trakt_enabled(conn),
+                auth::get_client_id(conn),
+            ))),
             sync_runtime: std::sync::Mutex::new(sync::SyncRuntimeState::default()),
         }
     }

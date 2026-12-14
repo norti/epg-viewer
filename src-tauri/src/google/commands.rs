@@ -159,7 +159,11 @@ pub async fn google_apply_drive_data(
     state: tauri::State<'_, AppState>,
     options: Option<RestoreOptions>,
 ) -> Result<(), String> {
-    google::drive::apply_staged_drive_data(&state, options.unwrap_or_default()).await
+    let res = google::drive::apply_staged_drive_data(&state, options.unwrap_or_default()).await;
+    if res.is_ok() {
+        state.trakt.invalidate_config_cache();
+    }
+    res
 }
 
 #[tauri::command]

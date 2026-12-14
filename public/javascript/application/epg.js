@@ -1,6 +1,7 @@
 import {
   state,
   invoke,
+  isProgrammeFavorite,
   VIEW_HEIGHT_MAP,
   HORIZONTAL_SCALE_MAP,
 } from "./state.js";
@@ -12,6 +13,9 @@ import {
   jumpMobileToEpgAiring,
   syncMobileDateSelectFromDesktop,
   refreshMobileEpgAfterWatchlistChange,
+  invalidateMobileEpgCache,
+  refreshMobileFavoriteStates,
+  refreshMobileCalendarBadge,
 } from "../mobile/mobile-epg.js";
 import { t, getCurrentLang } from "./i18n.js";
 import { SearchUtils } from "../utils/search.js";
@@ -157,6 +161,7 @@ function getLocalDayBoundsTs(dateStr) {
 }
 
 let epgFetchGen = 0;
+let cacheInvalidationGen = 0;
 let renderEpoch = 0;
 let searchSeq = 0;
 let phase2SearchTimer = null;
@@ -218,6 +223,8 @@ function getLruEntry(map, key) {
 }
 
 export function invalidateEpgSourceCache(sourceId = null) {
+  cacheInvalidationGen += 1;
+  invalidateMobileEpgCache(sourceId);
   if (!sourceId) {
     sourceMetaCache.clear();
     windowProgramCache.clear();
@@ -534,11 +541,34 @@ function setupMainHeaderPointerDrag(headerItem, columnWrapper, channelId) {
     let isDraggingCol = false;
     const startX = e.clientX;
     const startY = e.clientY;
+    let currentDragOverEl = null;
+    let dragRafId = null;
+    let latestMoveX = 0;
+    let latestMoveY = 0;
+
+    const updateDragTarget = () => {
+      dragRafId = null;
+      if (!isDraggingCol) return;
+      const targetCol = document
+        .elementFromPoint(latestMoveX, latestMoveY)
+        ?.closest(itemSelector);
+      const nextTarget =
+        targetCol && targetCol.dataset.channelId !== channelId ? targetCol : null;
+      if (currentDragOverEl && currentDragOverEl !== nextTarget) {
+        currentDragOverEl.classList.remove("drag-over");
+      }
+      if (nextTarget && nextTarget !== currentDragOverEl) {
+        nextTarget.classList.add("drag-over");
+      }
+      currentDragOverEl = nextTarget;
+    };
 
     const onPointerMove = (moveEvent) => {
+      latestMoveX = moveEvent.clientX;
+      latestMoveY = moveEvent.clientY;
       const dist = Math.hypot(
-        moveEvent.clientX - startX,
-        moveEvent.clientY - startY,
+        latestMoveX - startX,
+        latestMoveY - startY,
       );
       if (!isDraggingCol && dist > 5) {
         isDraggingCol = true;
@@ -549,16 +579,8 @@ function setupMainHeaderPointerDrag(headerItem, columnWrapper, channelId) {
         } catch (_err) {}
       }
 
-      if (isDraggingCol) {
-        document
-          .querySelectorAll(itemSelector)
-          .forEach((el) => el.classList.remove("drag-over"));
-        const targetCol = document
-          .elementFromPoint(moveEvent.clientX, moveEvent.clientY)
-          ?.closest(itemSelector);
-        if (targetCol && targetCol.dataset.channelId !== channelId) {
-          targetCol.classList.add("drag-over");
-        }
+      if (isDraggingCol && dragRafId === null) {
+        dragRafId = requestAnimationFrame(updateDragTarget);
       }
     };
 
@@ -567,14 +589,20 @@ function setupMainHeaderPointerDrag(headerItem, columnWrapper, channelId) {
       document.removeEventListener("pointerup", onPointerUp);
       document.removeEventListener("pointercancel", onPointerUp);
 
+      if (dragRafId !== null) {
+        cancelAnimationFrame(dragRafId);
+        dragRafId = null;
+      }
+
       try {
         headerItem.releasePointerCapture(e.pointerId);
       } catch (_err) {}
 
       columnWrapper.classList.remove("dragging");
-      document
-        .querySelectorAll(itemSelector)
-        .forEach((el) => el.classList.remove("drag-over"));
+      if (currentDragOverEl) {
+        currentDragOverEl.classList.remove("drag-over");
+        currentDragOverEl = null;
+      }
 
       const wasDragging = isDraggingCol;
       isDraggingCol = false;
@@ -655,13 +683,12 @@ function createProgrammeCardElement(prog, channel, opts) {
   const durationMin = endDiffMin - startDiffMin;
   if (durationMin <= 0) return null;
 
-  const isFav = state.favoritesSet.has(prog.title);
+  const isFav = isProgrammeFavorite(prog.title, prog.favKey);
   const isTrakt = !!prog.isTraktWatchlist;
   const progSourceId = prog.sourceId || channel?.sourceId || state.currentSourceId;
   const progChannelId = channel?.id || prog.channel;
-  const isGoogleCal = isOnGoogleCalendar(
-    buildCalendarEpgKey(progSourceId, progChannelId, prog.start),
-  );
+  const epgKey = buildCalendarEpgKey(progSourceId, progChannelId, prog.start);
+  const isGoogleCal = isOnGoogleCalendar(epgKey);
   const isActual = prog.start <= now && prog.stop > now;
 
   const progEl = document.createElement("div");
@@ -679,6 +706,10 @@ function createProgrammeCardElement(prog, channel, opts) {
 
   progEl._progData = {
     prog,
+    channel,
+    progSourceId,
+    progChannelId,
+    epgKey,
     isFav,
     isTrakt,
     isGoogleCal,
@@ -686,7 +717,6 @@ function createProgrammeCardElement(prog, channel, opts) {
     isActual,
     startStr,
     stopStr,
-    channel,
   };
 
   const cornerBadgesHtml =
@@ -712,28 +742,6 @@ function createProgrammeCardElement(prog, channel, opts) {
     ${cornerBadgesHtml}
   `;
   progEl.dataset.rendered = "true";
-
-  const star = progEl.querySelector(".fav-star");
-  if (star) {
-    star.onclick = (e) => {
-      e.stopPropagation();
-      toggleFavorite(prog.title);
-    };
-  }
-
-  progEl.onclick = () => {
-    const srcObj = state.sources.find((s) => s.id === progSourceId);
-    openModal(prog.title, `${startStr} - ${stopStr}`, prog.desc, channel, {
-      airing: {
-        sourceId: progSourceId,
-        channelId: progChannelId,
-        startDate: prog.start,
-        stopDate: prog.stop,
-        channelName: channel?.name || "",
-        sourceName: channel?.sourceName || srcObj?.name || "",
-      },
-    });
-  };
 
   return progEl;
 }
@@ -865,7 +873,7 @@ function buildChannelHeaderElement(channel, isHorizontal) {
             .then((dataUri) => {
               channel.cachedIcon = dataUri;
               channel.iconFailed = false;
-              renderEPG({ preserveScroll: true });
+              refreshMountedChannelHeader(channel);
             })
             .catch(() => {
               channel.iconFailed = true;
@@ -876,8 +884,7 @@ function buildChannelHeaderElement(channel, isHorizontal) {
         ? SearchUtils.normalizeText(channel.name || "")
         : (channel.name || "").toLowerCase();
 
-      invalidateEpgSourceCache(targetSrc);
-      renderEPG({ preserveScroll: true });
+      refreshMountedChannelHeader(channel);
       if (document.getElementById("settingsOverlay").classList.contains("active")) {
         renderChannelOrderList();
       }
@@ -962,12 +969,17 @@ async function renderSingleChannelMultiDay(
             ? p.timeOffset
             : defaultOffset;
         return {
+          id: p.id ?? null,
           channel: p.channel,
           sourceId: p.sourceId || channel.sourceId || state.currentSourceId,
+          startTs: p.startTs ?? null,
+          stopTs: p.stopTs ?? null,
           start: parseEPGDate(p.start, offset),
           stop: parseEPGDate(p.stop || p.start, offset),
           title: p.title,
           desc: p.desc || "",
+          descTruncated: !!p.descTruncated,
+          favKey: p.favKey || null,
           isTraktWatchlist: !!p.isTraktWatchlist,
         };
       });
@@ -1170,6 +1182,7 @@ async function fetchWindowBatch(channelIds, epoch) {
       }
 
       if (toFetch.length > 0) {
+        const myCacheGen = cacheInvalidationGen;
         const fetchPromise = (async () => {
           try {
             const rows = await invoke("get_epg_window", {
@@ -1193,13 +1206,17 @@ async function fetchWindowBatch(channelIds, epoch) {
                   stop: new Date(r.stopTs * 1000),
                   title: r.title,
                   desc: r.desc || "",
+                  descTruncated: !!r.descTruncated,
+                  favKey: r.favKey || null,
                   isTraktWatchlist: !!r.isTraktWatchlist,
                 });
               }
             }
-            for (const [cid, list] of grouped.entries()) {
-              const k = getWindowCacheKey(sourceId, dateStr, cid);
-              setLruEntry(windowProgramCache, k, list, MAX_WINDOW_CACHE_ENTRIES);
+            if (myCacheGen === cacheInvalidationGen) {
+              for (const [cid, list] of grouped.entries()) {
+                const k = getWindowCacheKey(sourceId, dateStr, cid);
+                setLruEntry(windowProgramCache, k, list, MAX_WINDOW_CACHE_ENTRIES);
+              }
             }
           } catch (err) {
             console.error("[EPG] get_epg_window error:", err);
@@ -1366,7 +1383,9 @@ async function updateVisibleChannels(options = {}) {
 
   if (missingIds.length > 0) {
     const dedupIds = Array.from(new Set(missingIds));
-    const p = fetchWindowBatch(dedupIds, renderEpoch);
+    const p = fetchWindowBatch(dedupIds, renderEpoch).catch((err) =>
+      console.error("[EPG] window batch error:", err),
+    );
     if (options.awaitFetch) {
       await p;
     }
@@ -1442,6 +1461,7 @@ export function renderEPG(options = {}) {
   const epgGridEl = document.getElementById("epgGrid");
   const timeColumn = document.getElementById("timeColumn");
   const channelsContainer = document.getElementById("channelsContainer");
+  ensureChannelsContainerDelegation(channelsContainer);
   timeColumn.innerHTML = "";
   channelsContainer.innerHTML = "";
   virtualState.mountedWrappers.clear();
@@ -1892,8 +1912,151 @@ export async function refreshEpgAfterWatchlistChange({ rerender = true } = {}) {
   }
 }
 
-export function isFavoriteTitle(title) {
-  return state.favoritesSet.has(title);
+export function refreshMountedChannelHeader(channel) {
+  if (!channel) return;
+  const wrapper = virtualState.mountedWrappers.get(channel.id);
+  if (wrapper && wrapper.isConnected) {
+    const badge = wrapper.querySelector(".channel-name-badge");
+    if (badge) {
+      badge.title = channel.originalName || channel.name || "";
+      const nameSpan = badge.querySelector("span");
+      if (nameSpan) {
+        nameSpan.textContent = channel.name || "";
+      }
+      badge.querySelector(".channel-header-logo")?.remove();
+      if (channel.cachedIcon) {
+        appendSafeImage(badge, channel.cachedIcon, {
+          className: "channel-header-logo",
+          prepend: true,
+        });
+      }
+    }
+  }
+  if (state.activeSingleChannelId === channel.id) {
+    const activeName = document.getElementById("activeChannelName");
+    const activeLogo = document.getElementById("activeChannelLogo");
+    if (activeName) activeName.textContent = channel.name || "";
+    if (activeLogo) {
+      if (channel.cachedIcon) {
+        activeLogo.src = channel.cachedIcon;
+        activeLogo.classList.remove("u-hidden");
+      } else {
+        activeLogo.classList.add("u-hidden");
+      }
+    }
+  }
+}
+
+export function refreshMountedFavoriteStates(title = null, favKey = null) {
+  if (isAndroid()) {
+    refreshMobileFavoriteStates(title, favKey);
+    return;
+  }
+  const container = document.getElementById("channelsContainer");
+  if (!container) return;
+  const progs = container.querySelectorAll(".programme");
+  for (const el of progs) {
+    const pd = el._progData;
+    if (!pd?.prog) continue;
+    if (
+      title &&
+      pd.prog.title !== title &&
+      (!favKey || pd.prog.favKey !== favKey)
+    ) {
+      continue;
+    }
+    const isFav = isProgrammeFavorite(pd.prog.title, pd.prog.favKey);
+    if (pd.isFav === isFav) continue;
+    pd.isFav = isFav;
+    el.classList.toggle("favorite", isFav);
+    const star = el.querySelector(".fav-star");
+    if (star) {
+      star.classList.toggle("active", isFav);
+      star.innerHTML = iconHtml(isFav ? "star-filled" : "star", 15);
+    }
+  }
+}
+
+export function refreshMountedCalendarBadge(epgKey, added) {
+  if (!epgKey) return;
+  if (isAndroid()) {
+    refreshMobileCalendarBadge(epgKey, added);
+    return;
+  }
+  const container = document.getElementById("channelsContainer");
+  if (!container) return;
+  const progs = container.querySelectorAll(".programme");
+  for (const el of progs) {
+    const pd = el._progData;
+    if (!pd || pd.epgKey !== epgKey) continue;
+    pd.isGoogleCal = !!added;
+    let badges = el.querySelector(".prog-corner-badges");
+    const existing = badges?.querySelector(".google-cal-epg-badge");
+    if (added) {
+      if (!badges) {
+        badges = document.createElement("div");
+        badges.className = "prog-corner-badges";
+        el.appendChild(badges);
+      }
+      if (!existing) {
+        const span = document.createElement("span");
+        span.className = "google-cal-epg-badge";
+        span.title = t("google_calendar_epg_tooltip");
+        span.innerHTML = getGoogleCalendarIconSvg(new Date().getDate(), 12);
+        badges.prepend(span);
+      }
+    } else if (existing) {
+      existing.remove();
+      if (badges && badges.children.length === 0) {
+        badges.remove();
+      }
+    }
+  }
+}
+
+function ensureChannelsContainerDelegation(container) {
+  if (!container || container._progDelegationAttached) return;
+  container._progDelegationAttached = true;
+  container.addEventListener("click", (e) => {
+    const star = e.target.closest(".fav-star");
+    if (star) {
+      const progEl = star.closest(".programme");
+      const pd = progEl?._progData;
+      if (pd?.prog) {
+        e.stopPropagation();
+        toggleFavorite(pd.prog.title, pd.prog.favKey || null);
+      }
+      return;
+    }
+    const progEl = e.target.closest(".programme");
+    if (!progEl) return;
+    const pd = progEl._progData;
+    if (!pd?.prog) return;
+    const { prog, channel, startStr, stopStr, progSourceId, progChannelId } = pd;
+    const srcObj = state.sources.find((s) => s.id === progSourceId);
+    openModal(prog.title, `${startStr} - ${stopStr}`, prog.desc, channel, {
+      descTruncated: !!prog.descTruncated,
+      favKey: prog.favKey || null,
+      progMeta: {
+        id: prog.id ?? null,
+        sourceId: progSourceId,
+        channelId: progChannelId,
+        startTs: prog.startTs ?? Math.floor(prog.start.getTime() / 1000),
+      },
+      airing: {
+        sourceId: progSourceId,
+        channelId: progChannelId,
+        startDate: prog.start,
+        stopDate: prog.stop,
+        channelName: channel?.name || "",
+        sourceName: channel?.sourceName || srcObj?.name || "",
+      },
+    });
+  });
+}
+
+export function isFavoriteTitle(title, favKey = null) {
+  return isProgrammeFavorite(title, favKey);
 }
 
 export function renderNowLine() {
@@ -2147,7 +2310,7 @@ export function initEpg() {
   attachLiveSearchInput({
     input: mainSearchInput,
     clearBtn: mainClearBtn,
-    debounceMs: 16,
+    debounceMs: 100,
     onFilter: (value) => handleSearchInputChange(value),
   });
 

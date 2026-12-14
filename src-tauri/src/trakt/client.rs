@@ -349,6 +349,29 @@ pub async fn trakt_get_cached(
     .await
 }
 
+async fn resolve_trakt_config(state: &AppState) -> (bool, String) {
+    if let Some(cfg) = state
+        .trakt
+        .cached_config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return cfg.clone();
+    }
+    let cfg = state
+        .run_ro(|conn| Ok((is_trakt_enabled(conn), get_client_id(conn))))
+        .await
+        .unwrap_or_else(|_| (false, String::new()));
+    let mut w = state
+        .trakt
+        .cached_config
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *w = Some(cfg.clone());
+    cfg
+}
+
 async fn trakt_get_with_ttl(
     state: &AppState,
     app: Option<&tauri::AppHandle>,
@@ -358,21 +381,22 @@ async fn trakt_get_with_ttl(
     force_refresh: bool,
     revalidate_only: bool,
 ) -> Result<TraktHttpResponse, TraktApiError> {
-    let (enabled, client_id, cached_entry) = {
-        let conn = state.db.lock().await;
-        let en = is_trakt_enabled(&conn);
-        let cid = get_client_id(&conn);
-        let cached = if ttl_seconds > 0 || revalidate_only {
-            read_http_cache(&conn, path)
-        } else {
-            None
-        };
-        (en, cid, cached)
-    };
+    let (enabled, client_id) = resolve_trakt_config(state).await;
 
     if !enabled {
         return Err(TraktApiError::Disabled);
     }
+
+    let cached_entry = if ttl_seconds > 0 || revalidate_only {
+        let p = path.to_string();
+        state
+            .run_ro(move |conn| Ok(read_http_cache(conn, &p)))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
 
     if !force_refresh && !revalidate_only {
         if let Some(ref entry) = cached_entry {
@@ -550,10 +574,7 @@ pub async fn trakt_post(
     path: &str,
     payload: &serde_json::Value,
 ) -> Result<(u16, String), TraktApiError> {
-    let (enabled, client_id) = {
-        let conn = state.db.lock().await;
-        (is_trakt_enabled(&conn), get_client_id(&conn))
-    };
+    let (enabled, client_id) = resolve_trakt_config(state).await;
     if !enabled {
         return Err(TraktApiError::Disabled);
     }

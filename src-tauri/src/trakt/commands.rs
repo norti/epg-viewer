@@ -285,6 +285,8 @@ pub async fn trakt_set_enabled(
         params![if enabled { "true" } else { "false" }],
     )
     .map_err(|e| e.to_string())?;
+    drop(conn);
+    state.trakt.invalidate_config_cache();
     Ok(())
 }
 
@@ -342,6 +344,7 @@ pub async fn trakt_set_custom_keys(
         (id_changed || sec_changed, logged_in)
     };
 
+    state.trakt.invalidate_config_cache();
     if keys_changed && is_logged_in {
         logout(state.inner(), Some(&app)).await?;
     }

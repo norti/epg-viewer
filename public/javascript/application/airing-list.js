@@ -128,6 +128,38 @@ export function getAiringStopDate(item) {
   return d;
 }
 
+const collatorCache = new Map();
+const dateFmtCache = new Map();
+
+function getCachedCollator(locale, base = true) {
+  const key = `${locale || "hu"}:${base ? "1" : "0"}`;
+  let c = collatorCache.get(key);
+  if (!c) {
+    c = base
+      ? new Intl.Collator(locale, LOCALE_COMPARE_OPTIONS)
+      : new Intl.Collator(locale);
+    collatorCache.set(key, c);
+  }
+  return c;
+}
+
+function getCachedDateFmt(locale, kind) {
+  const key = `${locale}:${kind}`;
+  let fmt = dateFmtCache.get(key);
+  if (!fmt) {
+    fmt =
+      kind === "full"
+        ? new Intl.DateTimeFormat(locale, {
+            year: "numeric",
+            month: "long",
+            day: "numeric",
+          })
+        : new Intl.DateTimeFormat(locale, { weekday: "long" });
+    dateFmtCache.set(key, fmt);
+  }
+  return fmt;
+}
+
 function getAiringDayNum(item) {
   const d = getAiringStartDate(item);
   return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
@@ -137,35 +169,26 @@ function compareByCriterion(a, b, key, locale, lang) {
   if (key === "date") {
     return getAiringDayNum(a) - getAiringDayNum(b);
   }
+  const coll = getCachedCollator(locale, true);
   if (key === "title") {
-    return (a.title || "").localeCompare(
-      b.title || "",
-      locale,
-      LOCALE_COMPARE_OPTIONS,
-    );
+    return coll.compare(a.title || "", b.title || "");
   }
   if (key === "program") {
-    const cmp = getProgramDisplayName(a, lang).localeCompare(
+    const cmp = coll.compare(
+      getProgramDisplayName(a, lang),
       getProgramDisplayName(b, lang),
-      locale,
-      LOCALE_COMPARE_OPTIONS,
     );
     if (cmp !== 0) return cmp;
-    return getProgramGroupKey(a).localeCompare(getProgramGroupKey(b));
+    return getCachedCollator(locale, false).compare(
+      getProgramGroupKey(a),
+      getProgramGroupKey(b),
+    );
   }
   if (key === "channel") {
-    return (a.channelName || "").localeCompare(
-      b.channelName || "",
-      locale,
-      LOCALE_COMPARE_OPTIONS,
-    );
+    return coll.compare(a.channelName || "", b.channelName || "");
   }
   if (key === "source") {
-    return (a.sourceName || "").localeCompare(
-      b.sourceName || "",
-      locale,
-      LOCALE_COMPARE_OPTIONS,
-    );
+    return coll.compare(a.sourceName || "", b.sourceName || "");
   }
   return 0;
 }
@@ -257,33 +280,37 @@ export function filterAiringsByQuery(items, query) {
 
   const progQuery = SearchUtils.prepareQuery(trimmed);
   const metaQuery = SearchUtils.prepareQuery(trimmed, { minFuzzyLength: 6 });
+  const progMemo = new Map();
+  const metaMemo = new Map();
+
+  const matchProg = (text) => {
+    if (!text) return false;
+    let res = progMemo.get(text);
+    if (res === undefined) {
+      res = SearchUtils.matchPrepared(text, progQuery);
+      progMemo.set(text, res);
+    }
+    return res;
+  };
+  const matchMeta = (text) => {
+    if (!text) return false;
+    let res = metaMemo.get(text);
+    if (res === undefined) {
+      res = SearchUtils.matchPrepared(text, metaQuery);
+      metaMemo.set(text, res);
+    }
+    return res;
+  };
 
   return (items || []).filter((item) => {
-    if (SearchUtils.matchPrepared(item.title || "", progQuery)) return true;
-    if (
-      item.watchlistTitle &&
-      SearchUtils.matchPrepared(item.watchlistTitle, progQuery)
-    ) {
+    if (matchProg(item.title || "")) return true;
+    if (item.watchlistTitle && matchProg(item.watchlistTitle)) return true;
+    if (item.watchlistTitleHu && matchProg(item.watchlistTitleHu)) return true;
+    if (Array.isArray(item.aliases) && item.aliases.some((a) => matchProg(a))) {
       return true;
     }
-    if (
-      item.watchlistTitleHu &&
-      SearchUtils.matchPrepared(item.watchlistTitleHu, progQuery)
-    ) {
-      return true;
-    }
-    if (
-      Array.isArray(item.aliases) &&
-      item.aliases.some((a) => SearchUtils.matchPrepared(a, progQuery))
-    ) {
-      return true;
-    }
-    if (SearchUtils.matchPrepared(item.channelName || "", metaQuery)) {
-      return true;
-    }
-    if (SearchUtils.matchPrepared(item.sourceName || "", metaQuery)) {
-      return true;
-    }
+    if (matchMeta(item.channelName || "")) return true;
+    if (matchMeta(item.sourceName || "")) return true;
     return false;
   });
 }
@@ -435,11 +462,7 @@ export function createMultiSortControls({
 
 export function formatAiringDateMeta(startDate, lang = getCurrentLang()) {
   const locale = lang === "english" ? "en-US" : "hu-HU";
-  const fullDateStr = startDate.toLocaleDateString(locale, {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  });
+  const fullDateStr = getCachedDateFmt(locale, "full").format(startDate);
 
   const todayMid = new Date();
   todayMid.setHours(0, 0, 0, 0);
@@ -453,7 +476,7 @@ export function formatAiringDateMeta(startDate, lang = getCurrentLang()) {
   let dayPillText =
     Array.isArray(daysArr) && daysArr[startDate.getDay()]
       ? daysArr[startDate.getDay()]
-      : startDate.toLocaleDateString(locale, { weekday: "long" });
+      : getCachedDateFmt(locale, "weekday").format(startDate);
   let dayPillClass = "trakt-airing-day-pill";
   if (diffDays === 0) {
     dayPillText = t("day_today");

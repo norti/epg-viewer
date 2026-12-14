@@ -74,6 +74,36 @@ export function buildCalendarEpgKey(sourceId, channelId, startDate) {
 }
 
 let calendarSvgCounter = 0;
+const calendarSvgMemo = new Map();
+
+function ensureSharedCalendarDefs() {
+  if (typeof document === "undefined" || !document.body) return false;
+  if (document.getElementById("gcalSharedSvgDefs")) return true;
+  const holder = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  holder.setAttribute("id", "gcalSharedSvgDefs");
+  holder.setAttribute("width", "0");
+  holder.setAttribute("height", "0");
+  holder.setAttribute("aria-hidden", "true");
+  holder.style.position = "absolute";
+  holder.style.width = "0";
+  holder.style.height = "0";
+  holder.style.overflow = "hidden";
+  holder.style.pointerEvents = "none";
+  holder.innerHTML =
+    `<defs>` +
+    `<linearGradient id="gcal-shared-bg" x1="8" y1="6" x2="40" y2="42" gradientUnits="userSpaceOnUse">` +
+    `<stop offset="0%" stop-color="#80A4FF"/>` +
+    `<stop offset="48%" stop-color="#5E8BF8"/>` +
+    `<stop offset="100%" stop-color="#4575F0"/>` +
+    `</linearGradient>` +
+    `<linearGradient id="gcal-shared-top" x1="10" y1="5" x2="38" y2="14" gradientUnits="userSpaceOnUse">` +
+    `<stop offset="0%" stop-color="#9CB9FF"/>` +
+    `<stop offset="100%" stop-color="#769CF9"/>` +
+    `</linearGradient>` +
+    `</defs>`;
+  document.body.appendChild(holder);
+  return true;
+}
 
 /**
  * Generates the modern blue-gradient Google Calendar icon SVG with a dynamic day number (1-31).
@@ -84,8 +114,23 @@ export function getGoogleCalendarIconSvg(
   className = "",
 ) {
   const dayNum = Math.min(31, Math.max(1, parseInt(day, 10) || new Date().getDate()));
-  const uid = `gcal-${++calendarSvgCounter}`;
   const cls = className ? ` class="${className}"` : "";
+
+  if (ensureSharedCalendarDefs()) {
+    const cacheKey = `${dayNum}:${size}:${className}`;
+    const cached = calendarSvgMemo.get(cacheKey);
+    if (cached) return cached;
+    const svg =
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="${size}" height="${size}"${cls} aria-hidden="true">` +
+      `<path fill="url(#gcal-shared-bg)" d="M14 7.5c6.5-1.4 13.5-1.4 20 0 4.2.9 6.6 3.5 6.8 7.7.1 2.5-.8 6.4-.8 8.8s.9 6.3.8 8.8c-.2 4.2-2.6 6.8-6.8 7.7-6.5 1.4-13.5 1.4-20 0-4.2-.9-6.6-3.5-6.8-7.7-.1-2.5.8-6.4.8-8.8s-.9-6.3-.8-8.8c.2-4.2 2.6-6.8 6.8-7.7z"/>` +
+      `<path fill="url(#gcal-shared-top)" opacity="0.55" d="M14 7.5c6.5-1.4 13.5-1.4 20 0 3.3.7 5.5 2.5 6.4 5.3-10.9-1.4-21.9-1.4-32.8 0 .9-2.8 3.1-4.6 6.4-5.3z"/>` +
+      `<text x="24" y="31.5" text-anchor="middle" fill="#FFFFFF" font-family="Inter, Roboto, 'Segoe UI', Arial, sans-serif" font-size="21" font-weight="600" letter-spacing="-0.5">${dayNum}</text>` +
+      `</svg>`;
+    calendarSvgMemo.set(cacheKey, svg);
+    return svg;
+  }
+
+  const uid = `gcal-${++calendarSvgCounter}`;
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="${size}" height="${size}"${cls} aria-hidden="true">` +
     `<defs>` +

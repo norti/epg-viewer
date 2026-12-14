@@ -60,11 +60,49 @@ describe("buildCalendarEpgKey & normalizeCalendarChannelId", () => {
 });
 
 describe("getGoogleCalendarIconSvg", () => {
-  it("renders dynamic day number and unique gradient IDs per call", () => {
+  it("renders dynamic day number and unique gradient IDs per call when no document exists", () => {
     const svg1 = getGoogleCalendarIconSvg(26, 16);
     const svg2 = getGoogleCalendarIconSvg(5, 12);
     assert.match(svg1, />26<\/text>/);
     assert.match(svg2, />5<\/text>/);
     assert.notEqual(svg1, svg2);
+  });
+
+  it("shares gradient defs and memoizes SVG strings when document exists", () => {
+    const appended = [];
+    let defsEl = null;
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+      body: {
+        appendChild(el) {
+          appended.push(el);
+          defsEl = el;
+        },
+      },
+      getElementById(id) {
+        return id === "gcalSharedSvgDefs" ? defsEl : null;
+      },
+      createElementNS(_ns, _tag) {
+        return {
+          attrs: {},
+          style: {},
+          innerHTML: "",
+          setAttribute(k, v) {
+            this.attrs[k] = v;
+          },
+        };
+      },
+    };
+    try {
+      const a = getGoogleCalendarIconSvg(26, 16);
+      const b = getGoogleCalendarIconSvg(26, 16);
+      const c = getGoogleCalendarIconSvg(12, 14);
+      assert.equal(appended.length, 1);
+      assert.equal(a, b);
+      assert.match(a, /url\(#gcal-shared-bg\)/);
+      assert.match(c, />12<\/text>/);
+    } finally {
+      globalThis.document = prevDoc;
+    }
   });
 });

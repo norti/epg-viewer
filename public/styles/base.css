@@ -846,6 +846,7 @@ input[type="text"] {
   z-index: 1;
   display: flex;
   flex-direction: column;
+  contain: layout paint style;
 }
 .programme > * {
   position: relative;
@@ -4769,6 +4770,8 @@ body.trakt-mode #epgViewport {
   transition:
     border-color 0.15s,
     transform 0.12s;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
 }
 .trakt-wl-card:hover {
   border-color: var(--accent-blue);
@@ -6313,6 +6316,8 @@ body.trakt-mode #epgViewport {
   transition:
     background-color 0.15s,
     border-color 0.15s;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 44px;
 }
 
 .airing-list-row:hover {

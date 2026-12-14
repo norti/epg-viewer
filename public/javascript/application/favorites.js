@@ -1,8 +1,8 @@
-import { state, invoke, setFavoritesList } from "./state.js";
+import { state, invoke, setFavoritesList, isProgrammeFavorite } from "./state.js";
 import { t, getCurrentLang } from "./i18n.js";
 import { SearchUtils } from "../utils/search.js";
 import { iconHtml, escapeHtml } from "./ui.js";
-import { renderEPG, jumpToEpgAiring } from "./epg.js";
+import { jumpToEpgAiring, refreshMountedFavoriteStates } from "./epg.js";
 import { openModal, updateModalFavStar } from "./modal.js";
 import {
   createCollapseAllButton,
@@ -89,18 +89,37 @@ export function populateFavoritesSourceFilter() {
   }
 }
 
-export async function toggleFavorite(title) {
-  const isFav = await invoke("toggle_favorite", { title });
+export async function toggleFavorite(title, knownFavKey = null) {
+  const res = await invoke("toggle_favorite", { title });
+  const isFav = typeof res === "boolean" ? res : !!res?.isFavorite;
+  const favTitle = typeof res === "object" && res?.title ? res.title : title;
+  const favKey =
+    typeof res === "object" && res?.favKey ? res.favKey : knownFavKey || "";
+
+  const currentEntries =
+    state.favoriteEntries && state.favoriteEntries.length === state.favorites.length
+      ? state.favoriteEntries
+      : state.favorites.map((tItem) => ({ title: tItem, favKey: "" }));
+
   if (isFav) {
-    if (!state.favoritesSet.has(title)) {
-      state.favorites.push(title);
-      state.favoritesSet.add(title);
+    const exists = currentEntries.some(
+      (e) => e.title === favTitle || (favKey && e.favKey === favKey),
+    );
+    if (!exists) {
+      setFavoritesList([...currentEntries, { title: favTitle, favKey }]);
     }
   } else {
-    setFavoritesList(state.favorites.filter((item) => item !== title));
+    setFavoritesList(
+      currentEntries.filter(
+        (e) =>
+          e.title !== favTitle &&
+          e.title !== title &&
+          (!favKey || e.favKey !== favKey),
+      ),
+    );
   }
-  updateModalFavStar();
-  renderEPG();
+  updateModalFavStar(favKey);
+  refreshMountedFavoriteStates(favTitle, favKey, isFav);
   syncWatchlistEpgFavoriteButtons(title, isFav);
 
   const overlay = document.getElementById("favoritesModalOverlay");
@@ -165,12 +184,25 @@ export function renderFavoritesList() {
   favModalState.lastPrimarySortKey = primaryKey;
 
   const activeAirings = (favModalState.airings || []).filter((a) =>
-    state.favoritesSet.has(a.title),
+    isProgrammeFavorite(a.title, a.favKey),
   );
-  const matchedTitles = new Set(activeAirings.map((a) => a.title));
-  const unmatchedFavorites = state.favorites.filter(
-    (favTitle) => !matchedTitles.has(favTitle),
+  const matchedFavKeys = new Set(
+    activeAirings.map((a) => a.favKey).filter(Boolean),
   );
+  const matchedTitles = new Set(
+    activeAirings.flatMap((a) => [a.title, a.matchedFavTitle].filter(Boolean)),
+  );
+  const favEntries =
+    state.favoriteEntries && state.favoriteEntries.length === state.favorites.length
+      ? state.favoriteEntries
+      : state.favorites.map((tItem) => ({ title: tItem, favKey: "" }));
+  const unmatchedFavorites = favEntries
+    .filter(
+      (entry) =>
+        (!entry.favKey || !matchedFavKeys.has(entry.favKey)) &&
+        !matchedTitles.has(entry.title),
+    )
+    .map((entry) => entry.title);
 
   const filteredAirings = filterAiringsByQuery(
     activeAirings,

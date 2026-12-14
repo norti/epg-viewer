@@ -27,6 +27,37 @@ import {
   const MAX_CONCURRENT_IMAGES = 3;
   const MAX_LRU_ENTRIES = 200;
 
+  const dashboardCollatorCache = new Map();
+  const dashboardDateFmtCache = new Map();
+
+  function getDashboardCollator(locale, withOpts = false) {
+    const key = `${locale || 'default'}:${withOpts ? '1' : '0'}`;
+    let coll = dashboardCollatorCache.get(key);
+    if (!coll) {
+      coll = withOpts
+        ? new Intl.Collator(locale, { sensitivity: 'base', numeric: true })
+        : new Intl.Collator(locale || undefined);
+      dashboardCollatorCache.set(key, coll);
+    }
+    return coll;
+  }
+
+  function getDashboardDateFmt(locale, kind) {
+    const key = `${locale}:${kind}`;
+    let fmt = dashboardDateFmtCache.get(key);
+    if (!fmt) {
+      if (kind === 'short') {
+        fmt = new Intl.DateTimeFormat(locale, { weekday: 'short', month: 'short', day: 'numeric' });
+      } else if (kind === 'full') {
+        fmt = new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'long', day: 'numeric' });
+      } else {
+        fmt = new Intl.DateTimeFormat(locale, { weekday: 'long' });
+      }
+      dashboardDateFmtCache.set(key, fmt);
+    }
+    return fmt;
+  }
+
   function createLruCache(maxSize) {
     const map = new Map();
     return {
@@ -308,7 +339,7 @@ import {
     if (options.showDate && ep.firstAired) {
       const d = new Date(ep.firstAired);
       const locale = getCurrentLang() === 'english' ? 'en-US' : 'hu-HU';
-      datePrefix = d.toLocaleDateString(locale, { weekday: 'short', month: 'short', day: 'numeric' }) + ' · ';
+      datePrefix = getDashboardDateFmt(locale, 'short').format(d) + ' · ';
     }
     const continueLabel = isContinue
       ? (ep.aired > 0 ? `${t('trakt_continue_badge')} · ${ep.completed}/${ep.aired}` : t('trakt_continue_badge'))
@@ -858,16 +889,17 @@ import {
         return true;
       });
 
+      const baseColl = getDashboardCollator(null, false);
       filtered.sort((a, b) => {
         if (sort === 'title') {
           const ta = (a.titleHu || a.title || '').toLowerCase();
           const tb = (b.titleHu || b.title || '').toLowerCase();
-          return ta.localeCompare(tb);
+          return baseColl.compare(ta, tb);
         }
         if (sort === 'year') {
           return (b.year || 0) - (a.year || 0);
         }
-        return String(b.listedAt || '').localeCompare(String(a.listedAt || ''));
+        return baseColl.compare(String(b.listedAt || ''), String(a.listedAt || ''));
       });
 
       grid.innerHTML = '';
@@ -1072,16 +1104,17 @@ import {
       const dayEps = [...(grouped.get(dayKey) || [])];
       if (isGlobal) {
         const cmpLocale = lang === 'english' ? 'en' : 'hu';
+        const showColl = getDashboardCollator(cmpLocale, true);
+        const airColl = getDashboardCollator(null, false);
         dayEps.sort((a, b) => {
-          const titleCmp = getDisplayShowTitle(a).localeCompare(
-            getDisplayShowTitle(b),
-            cmpLocale,
-            { sensitivity: 'base', numeric: true }
+          const titleCmp = showColl.compare(
+            getDisplayShowTitle(a),
+            getDisplayShowTitle(b)
           );
           if (titleCmp !== 0) return titleCmp;
           if ((a.season || 0) !== (b.season || 0)) return (a.season || 0) - (b.season || 0);
           if ((a.number || 0) !== (b.number || 0)) return (a.number || 0) - (b.number || 0);
-          return String(a.firstAired || '').localeCompare(String(b.firstAired || ''));
+          return airColl.compare(String(a.firstAired || ''), String(b.firstAired || ''));
         });
       }
       const section = document.createElement('div');
@@ -1304,18 +1337,14 @@ import {
 
       airings.forEach((a) => {
         const startDate = typeof parseEPGDate === 'function' ? parseEPGDate(a.start, a.timeOffset || 0) : new Date(a.startTs * 1000);
-        const fullDateStr = startDate.toLocaleDateString(locale, {
-          year: 'numeric',
-          month: 'long',
-          day: 'numeric',
-        });
+        const fullDateStr = getDashboardDateFmt(locale, 'full').format(startDate);
 
         const targetMid = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
         const diffDays = Math.round((targetMid - todayMid) / 86400000);
         let dayPillText =
           Array.isArray(daysArr) && daysArr[startDate.getDay()]
             ? daysArr[startDate.getDay()]
-            : startDate.toLocaleDateString(locale, { weekday: 'long' });
+            : getDashboardDateFmt(locale, 'weekday').format(startDate);
         let dayPillClass = 'trakt-airing-day-pill';
         if (diffDays === 0) {
           dayPillText = t('day_today');

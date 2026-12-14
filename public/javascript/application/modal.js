@@ -1,4 +1,4 @@
-import { state, invoke } from "./state.js";
+import { state, invoke, isProgrammeFavorite } from "./state.js";
 import { t } from "./i18n.js";
 import { isAndroid } from "./platform.js";
 import { iconHtml } from "./ui.js";
@@ -17,10 +17,11 @@ import {
   detachGoogleCalendarFromModal,
 } from "../google/google-ui.js";
 
-export function setModalContext(title, channel, desc) {
+export function setModalContext(title, channel, desc, favKey = null) {
   state.currentModalTitle = title || "";
   state.currentModalDesc = desc || "";
   state.currentModalChannel = channel || null;
+  state.currentModalFavKey = favKey || null;
   state.currentModalFetchIndex++;
 }
 
@@ -76,6 +77,7 @@ export async function openModal(title, time, desc, channel, options = {}) {
   state.currentModalTitle = title;
   state.currentModalDesc = desc || "";
   state.currentModalChannel = channel;
+  state.currentModalFavKey = options?.favKey || options?.airing?.favKey || null;
   state.currentModalFetchIndex++;
   const fetchIndex = state.currentModalFetchIndex;
 
@@ -114,13 +116,48 @@ export async function openModal(title, time, desc, channel, options = {}) {
     fetchIndex === state.currentModalFetchIndex &&
     document.getElementById("modalOverlay").classList.contains("active");
 
+  const fullDescPromise = options?.descTruncated
+    ? invoke("get_programme_desc", {
+        id: options.progMeta?.id ?? null,
+        sourceId:
+          options.progMeta?.sourceId ||
+          options.airing?.sourceId ||
+          channel?.sourceId ||
+          state.currentSourceId ||
+          "",
+        channelId:
+          options.progMeta?.channelId ||
+          options.airing?.channelId ||
+          channel?.id ||
+          "",
+        startTs: options.progMeta?.startTs ?? null,
+        title,
+      }).catch(() => null)
+    : Promise.resolve(null);
+
+  let resolvedDesc = desc || "";
+
   try {
-    let tmdbData = await invoke("get_tmdb_details", {
-      title,
-      lang,
-    });
+    const [tmdbInitial, fullDesc] = await Promise.all([
+      invoke("get_tmdb_details", {
+        title,
+        lang,
+      }),
+      fullDescPromise,
+    ]);
 
     if (!isStillCurrent()) return;
+
+    if (typeof fullDesc === "string" && fullDesc.length > 0) {
+      resolvedDesc = fullDesc;
+      state.currentModalDesc = fullDesc;
+      const modalDescEl = document.getElementById("modalDesc");
+      if (modalDescEl) {
+        modalDescEl.textContent = fullDesc;
+      }
+    }
+
+    let tmdbData = tmdbInitial;
 
     if (!tmdbData && options && options.fallbackTmdbId) {
       try {
@@ -145,12 +182,23 @@ export async function openModal(title, time, desc, channel, options = {}) {
     });
     attachGoogleCalendarToModal({
       title,
-      desc,
+      desc: resolvedDesc,
       airing: options?.airing || null,
       tmdbData: tmdbData || null,
     });
   } catch (e) {
     console.warn("TMDB betöltési hiba:", e);
+    try {
+      const fullDesc = await fullDescPromise;
+      if (isStillCurrent() && typeof fullDesc === "string" && fullDesc.length > 0) {
+        resolvedDesc = fullDesc;
+        state.currentModalDesc = fullDesc;
+        const modalDescEl = document.getElementById("modalDesc");
+        if (modalDescEl) {
+          modalDescEl.textContent = fullDesc;
+        }
+      }
+    } catch (_) {}
     if (isStillCurrent()) {
       document.getElementById("modalTmdbLoading").classList.add("u-hidden");
       attachToModal({
@@ -161,7 +209,7 @@ export async function openModal(title, time, desc, channel, options = {}) {
       });
       attachGoogleCalendarToModal({
         title,
-        desc,
+        desc: resolvedDesc,
         airing: options?.airing || null,
         tmdbData: null,
       });
@@ -169,10 +217,11 @@ export async function openModal(title, time, desc, channel, options = {}) {
   }
 }
 
-export function updateModalFavStar() {
+export function updateModalFavStar(favKeyOverride = null) {
   const star = document.getElementById("modalFavStar");
   if (!star) return;
-  const isFav = state.favorites.includes(state.currentModalTitle);
+  const favKey = favKeyOverride || state.currentModalFavKey || null;
+  const isFav = isProgrammeFavorite(state.currentModalTitle, favKey);
   if (isFav) {
     star.classList.add("active");
   } else {
@@ -186,7 +235,9 @@ export function initModal() {
     ensureMobileModalLayout();
   }
   document.getElementById("modalFavStar").onclick = () => {
-    if (state.currentModalTitle) toggleFavorite(state.currentModalTitle);
+    if (state.currentModalTitle) {
+      toggleFavorite(state.currentModalTitle, state.currentModalFavKey);
+    }
   };
 
   document.getElementById("modalClose").onclick = () => {

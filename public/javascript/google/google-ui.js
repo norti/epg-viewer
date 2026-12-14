@@ -21,6 +21,7 @@ import { refreshSourcesFromDb } from "../application/sources.js";
 import {
   fetchEPG,
   invalidateEpgSourceCache,
+  refreshMountedCalendarBadge,
   renderEPG,
 } from "../application/epg.js";
 import { refreshFavoritesModalIfOpen } from "../application/favorites.js";
@@ -1111,7 +1112,7 @@ export function attachGoogleCalendarToModal({ title, desc, airing, tmdbData }) {
         if (epgKey) calendarEventKeySet.delete(epgKey);
         trackedEventsCount = calendarEventKeySet.size;
         renderTrackedEventsCount();
-        renderEPG();
+        refreshMountedCalendarBadge(epgKey, false);
         if (seq !== modalCalendarSeq) return;
         trackedEvent = null;
         applyButtonMode();
@@ -1173,7 +1174,7 @@ export function attachGoogleCalendarToModal({ title, desc, airing, tmdbData }) {
       if (epgKey) calendarEventKeySet.add(epgKey);
       trackedEventsCount = calendarEventKeySet.size;
       renderTrackedEventsCount();
-      renderEPG();
+      refreshMountedCalendarBadge(epgKey, true);
 
       if (seq !== modalCalendarSeq) return;
 

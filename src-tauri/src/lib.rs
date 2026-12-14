@@ -400,17 +400,27 @@ struct Channel {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 struct Programme {
+    #[serde(default)]
+    id: Option<i64>,
     channel: String,
     start: String,
     stop: String,
+    #[serde(default)]
+    start_ts: Option<i64>,
+    #[serde(default)]
+    stop_ts: Option<i64>,
     title: String,
     desc: String,
+    #[serde(default)]
+    desc_truncated: bool,
     #[serde(default)]
     source_id: Option<String>,
     #[serde(default)]
     time_offset: Option<i32>,
     #[serde(default)]
     is_trakt_watchlist: Option<bool>,
+    #[serde(default)]
+    fav_key: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -475,7 +485,24 @@ struct WindowProgramme {
     stop_ts: i64,
     title: String,
     desc: String,
+    desc_truncated: bool,
     is_trakt_watchlist: bool,
+    fav_key: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct FavoriteItem {
+    title: String,
+    fav_key: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ToggleFavoriteResult {
+    is_favorite: bool,
+    title: String,
+    fav_key: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -534,7 +561,9 @@ fn resolve_app_data_dir(app: &tauri::App) -> Result<PathBuf, String> {
     #[cfg(not(target_os = "android"))]
     let dir = {
         let _ = app;
-        let mut p = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+        let mut p = dirs::data_dir().ok_or_else(|| {
+            "Nem sikerült lekérdezni a rendszer alkalmazás-adatkönyvtárát.".to_string()
+        })?;
         p.push("epg-viewer");
         p
     };
@@ -851,14 +880,19 @@ async fn get_all_favorites_epg_data(state: &AppState) -> Result<EpgResponse, Str
         let composite_id = format!("{}::{}", src_id, raw_ch_id);
         let offset: i32 = row.get(6)?;
         Ok(Programme {
+            id: None,
             channel: composite_id,
             start: row.get(2)?,
             stop: row.get(3)?,
+            start_ts: None,
+            stop_ts: None,
             title: row.get(4)?,
             desc: row.get(5)?,
+            desc_truncated: false,
             source_id: Some(src_id),
             time_offset: Some(offset),
             is_trakt_watchlist: None,
+            fav_key: None,
         })
     }).map_err(|e| e.to_string())?;
 
@@ -884,14 +918,19 @@ async fn get_epg_data(state: tauri::State<'_, AppState>, source_id: String) -> R
     let mut stmt = conn.prepare("SELECT channel_id, start, stop, title, desc FROM programmes WHERE source_id = ?1").map_err(|e| e.to_string())?;
     let prog_iter = stmt.query_map(params![source_id], |row| {
         Ok(Programme {
+            id: None,
             channel: row.get(0)?,
             start: row.get(1)?,
             stop: row.get(2)?,
+            start_ts: None,
+            stop_ts: None,
             title: row.get(3)?,
             desc: row.get(4)?,
+            desc_truncated: false,
             source_id: Some(source_id.clone()),
             time_offset: None,
             is_trakt_watchlist: None,
+            fav_key: None,
         })
     }).map_err(|e| e.to_string())?;
 
@@ -943,6 +982,22 @@ pub(crate) fn date_str_ymd_window(date_str: &str) -> Option<(String, String)> {
     ))
 }
 
+fn date_str_epoch_window(date_str: &str) -> Option<(i64, i64)> {
+    let digits: String = date_str.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 8 {
+        return None;
+    }
+    let year: i64 = digits[0..4].parse().ok()?;
+    let month: i64 = digits[4..6].parse().ok()?;
+    let day: i64 = digits[6..8].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = civil_days_from_ymd(year, month, day);
+    // ±24h margin around local midnight so any time_offset still hits idx_prog_src_ts without string prefix scans
+    Some(((days - 1) * 86400, (days + 2) * 86400))
+}
+
 fn query_channel_programmes_inner(
     conn: &Connection,
     source_id: &str,
@@ -970,7 +1025,10 @@ fn query_channel_programmes_inner(
 
     let window = date_str.and_then(date_str_ymd_window);
     let mut sql = String::from(
-        "SELECT p.start, p.stop, p.title, p.desc, COALESCE(s.time_offset, 0)
+        "SELECT p.id, p.start, p.stop, p.start_ts, p.stop_ts, p.title,
+                substr(COALESCE(p.desc, ''), 1, 240) AS short_desc,
+                length(COALESCE(p.desc, '')) > 240 AS truncated,
+                COALESCE(s.time_offset, 0)
          FROM programmes p
          LEFT JOIN sources s ON s.id = p.source_id
          WHERE p.source_id = ?1 AND p.channel_id = ?2",
@@ -980,44 +1038,70 @@ fn query_channel_programmes_inner(
     }
     sql.push_str(" ORDER BY COALESCE(p.start_ts, 0) ASC, p.start ASC");
 
+    let mut fav_key_cache: HashMap<String, String> = HashMap::new();
+    let mut resolve_fav_key = |title: &str| -> String {
+        if let Some(k) = fav_key_cache.get(title) {
+            return k.clone();
+        }
+        let (_, fk, _) = compute_fav_key(title);
+        fav_key_cache.insert(title.to_string(), fk.clone());
+        fk
+    };
+
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let mut rows_vec = Vec::new();
     if let Some((prev_ymd, next_ymd)) = window {
         let iter = stmt
             .query_map(params![real_src, real_ch, prev_ymd, next_ymd], |row| {
-                let offset: i32 = row.get(4)?;
+                let offset: i32 = row.get(8)?;
+                let title: String = row.get(5)?;
                 Ok(Programme {
+                    id: row.get(0)?,
                     channel: out_ch.clone(),
-                    start: row.get(0)?,
-                    stop: row.get(1)?,
-                    title: row.get(2)?,
-                    desc: row.get(3)?,
+                    start: row.get(1)?,
+                    stop: row.get(2)?,
+                    start_ts: row.get(3)?,
+                    stop_ts: row.get(4)?,
+                    title,
+                    desc: row.get(6)?,
+                    desc_truncated: row.get::<_, i64>(7).unwrap_or(0) != 0,
                     source_id: Some(real_src.clone()),
                     time_offset: if include_offset { Some(offset) } else { None },
                     is_trakt_watchlist: None,
+                    fav_key: None,
                 })
             })
             .map_err(|e| e.to_string())?;
-        for item in iter.flatten() {
+        for mut item in iter.flatten() {
+            let fk = resolve_fav_key(&item.title);
+            item.fav_key = if fk.is_empty() { None } else { Some(fk) };
             rows_vec.push(item);
         }
     } else {
         let iter = stmt
             .query_map(params![real_src, real_ch], |row| {
-                let offset: i32 = row.get(4)?;
+                let offset: i32 = row.get(8)?;
+                let title: String = row.get(5)?;
                 Ok(Programme {
+                    id: row.get(0)?,
                     channel: out_ch.clone(),
-                    start: row.get(0)?,
-                    stop: row.get(1)?,
-                    title: row.get(2)?,
-                    desc: row.get(3)?,
+                    start: row.get(1)?,
+                    stop: row.get(2)?,
+                    start_ts: row.get(3)?,
+                    stop_ts: row.get(4)?,
+                    title,
+                    desc: row.get(6)?,
+                    desc_truncated: row.get::<_, i64>(7).unwrap_or(0) != 0,
                     source_id: Some(real_src.clone()),
                     time_offset: if include_offset { Some(offset) } else { None },
                     is_trakt_watchlist: None,
+                    fav_key: None,
                 })
             })
             .map_err(|e| e.to_string())?;
-        for item in iter.flatten() {
+        for mut item in iter.flatten() {
+            let fk = resolve_fav_key(&item.title);
+            item.fav_key = if fk.is_empty() { None } else { Some(fk) };
             rows_vec.push(item);
         }
     }
@@ -1184,10 +1268,11 @@ fn search_epg_programmes_inner(
     }
 
     let is_all_fav = source_id == "__ALL_FAVORITES__";
-    let window = date_str.and_then(date_str_ymd_window);
+    let epoch_window = date_str.and_then(date_str_epoch_window);
 
     let mut sql = String::from(
-        "SELECT p.channel_id,
+        "SELECT p.id,
+                p.channel_id,
                 p.source_id,
                 COALESCE(s.name, '') AS source_name,
                 COALESCE(NULLIF(cus.custom_name, ''), c.name) AS channel_name,
@@ -1208,39 +1293,40 @@ fn search_epg_programmes_inner(
 
     if is_all_fav {
         sql.push_str(" AND COALESCE(cus.is_favorite, 0) = 1");
-        if window.is_some() {
-            sql.push_str(" AND substr(p.start, 1, 8) BETWEEN ?1 AND ?2");
+        if epoch_window.is_some() {
+            sql.push_str(" AND p.start_ts < ?2 AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?1");
         }
     } else {
         sql.push_str(" AND p.source_id = ?1");
-        if window.is_some() {
-            sql.push_str(" AND substr(p.start, 1, 8) BETWEEN ?2 AND ?3");
+        if epoch_window.is_some() {
+            sql.push_str(" AND p.start_ts < ?3 AND COALESCE(p.stop_ts, p.start_ts + 1800) > ?2");
         }
     }
-    sql.push_str(" ORDER BY COALESCE(p.start_ts, 0) ASC, p.start ASC");
 
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let mut matches: Vec<(u8, EpgSearchHit)> = Vec::new();
+    let mut matches: Vec<(u8, i64, EpgSearchHit)> = Vec::new();
     let mut title_cache: HashMap<String, bool> = HashMap::new();
 
     let mut process_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-        let title: String = row.get(10)?;
+        let title: String = row.get(11)?;
         let title_matched = *title_cache
             .entry(title.clone())
             .or_insert_with(|| prepared.matches(&title));
-        let desc: String = row.get(11)?;
-        let desc_matched = if title_matched {
-            false
+        let desc_for_hit = if title_matched {
+            // Defer reading/allocating `desc` for title hits until top-K truncation (`PERF-03`).
+            String::new()
         } else {
-            prepared.matches(&desc)
+            let desc: String = row.get(12)?;
+            if !prepared.matches(&desc) {
+                return Ok(());
+            }
+            desc
         };
-        if !title_matched && !desc_matched {
-            return Ok(());
-        }
 
-        let raw_ch_id: String = row.get(0)?;
-        let src_id: String = row.get(1)?;
-        let raw_icon: String = row.get(4)?;
+        let prog_id: i64 = row.get(0)?;
+        let raw_ch_id: String = row.get(1)?;
+        let src_id: String = row.get(2)?;
+        let raw_icon: String = row.get(5)?;
         let trimmed_icon = raw_icon.trim();
         let raw_icon_opt = if trimmed_icon.is_empty() {
             None
@@ -1256,26 +1342,26 @@ fn search_epg_programmes_inner(
 
         let hit = EpgSearchHit {
             channel_id: out_ch_id,
-            channel_name: row.get(3)?,
+            channel_name: row.get(4)?,
             channel_icon: raw_icon_opt,
             source_id: src_id,
-            source_name: row.get(2)?,
-            time_offset: row.get(5)?,
-            start: row.get(6)?,
-            stop: row.get(7)?,
-            start_ts: row.get(8)?,
-            stop_ts: row.get(9)?,
+            source_name: row.get(3)?,
+            time_offset: row.get(6)?,
+            start: row.get(7)?,
+            stop: row.get(8)?,
+            start_ts: row.get(9)?,
+            stop_ts: row.get(10)?,
             title,
-            desc,
+            desc: desc_for_hit,
         };
-        matches.push((if title_matched { 0 } else { 1 }, hit));
+        matches.push((if title_matched { 0 } else { 1 }, prog_id, hit));
         Ok(())
     };
 
     if is_all_fav {
-        if let Some((prev_ymd, next_ymd)) = window {
+        if let Some((w_start, w_end)) = epoch_window {
             let mut rows = stmt
-                .query(params![prev_ymd, next_ymd])
+                .query(params![w_start, w_end])
                 .map_err(|e| e.to_string())?;
             while let Some(r) = rows.next().map_err(|e| e.to_string())? {
                 let _ = process_row(r);
@@ -1286,9 +1372,9 @@ fn search_epg_programmes_inner(
                 let _ = process_row(r);
             }
         }
-    } else if let Some((prev_ymd, next_ymd)) = window {
+    } else if let Some((w_start, w_end)) = epoch_window {
         let mut rows = stmt
-            .query(params![source_id, prev_ymd, next_ymd])
+            .query(params![source_id, w_start, w_end])
             .map_err(|e| e.to_string())?;
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
             let _ = process_row(r);
@@ -1300,10 +1386,21 @@ fn search_epg_programmes_inner(
         }
     }
 
-    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.start_ts.cmp(&b.1.start_ts)));
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.start_ts.cmp(&b.2.start_ts)));
     matches.truncate(limit);
 
-    let mut result: Vec<EpgSearchHit> = matches.into_iter().map(|(_, h)| h).collect();
+    // Stage 2: Load `desc` ONLY for the final truncated title hits that skipped reading `p.desc`
+    if let Ok(mut desc_stmt) = conn.prepare_cached("SELECT COALESCE(desc, '') FROM programmes WHERE id = ?1") {
+        for (rank, prog_id, hit) in &mut matches {
+            if *rank == 0 {
+                if let Ok(d) = desc_stmt.query_row(params![*prog_id], |r| r.get::<_, String>(0)) {
+                    hit.desc = d;
+                }
+            }
+        }
+    }
+
+    let mut result: Vec<EpgSearchHit> = matches.into_iter().map(|(_, _, h)| h).collect();
     if let Ok(mut logo_stmt) = conn.prepare(
         "SELECT img.sha256
          FROM images_db.image_urls iu
@@ -1721,6 +1818,16 @@ fn query_epg_window_inner(
     }
 
     let mut items: Vec<WindowProgramme> = Vec::new();
+    let mut fav_key_cache: HashMap<String, String> = HashMap::new();
+    let mut resolve_fav_key = |title: &str| -> Option<String> {
+        if let Some(k) = fav_key_cache.get(title) {
+            return if k.is_empty() { None } else { Some(k.clone()) };
+        }
+        let (_, fk, _) = compute_fav_key(title);
+        fav_key_cache.insert(title.to_string(), fk.clone());
+        if fk.is_empty() { None } else { Some(fk) }
+    };
+
     if source_id == "__ALL_FAVORITES__" {
         let mut by_src: HashMap<String, Vec<String>> = HashMap::new();
         for cid in channel_ids {
@@ -1730,7 +1837,9 @@ fn query_epg_window_inner(
         }
         let mut stmt = conn
             .prepare_cached(
-                "SELECT p.id, p.channel_id, p.start_ts, COALESCE(p.stop_ts, p.start_ts + 1800) AS eff_stop, p.title, p.desc
+                "SELECT p.id, p.channel_id, p.start_ts, COALESCE(p.stop_ts, p.start_ts + 1800) AS eff_stop, p.title,
+                        substr(COALESCE(p.desc, ''), 1, 240) AS short_desc,
+                        length(COALESCE(p.desc, '')) > 240 AS truncated
                  FROM json_each(?2) j
                  JOIN programmes p
                    ON p.source_id = ?1
@@ -1760,11 +1869,14 @@ fn query_epg_window_inner(
                         stop_ts: e_ts + offset_secs,
                         title: r.get(4)?,
                         desc: r.get(5)?,
+                        desc_truncated: r.get::<_, i64>(6).unwrap_or(0) != 0,
                         is_trakt_watchlist: false,
+                        fav_key: None,
                     })
                 })
                 .map_err(|e| e.to_string())?;
-            for item in rows.flatten() {
+            for mut item in rows.flatten() {
+                item.fav_key = resolve_fav_key(&item.title);
                 items.push(item);
             }
         }
@@ -1778,7 +1890,9 @@ fn query_epg_window_inner(
 
     let mut stmt = conn
         .prepare_cached(
-            "SELECT p.id, p.channel_id, p.start_ts, COALESCE(p.stop_ts, p.start_ts + 1800) AS eff_stop, p.title, p.desc
+            "SELECT p.id, p.channel_id, p.start_ts, COALESCE(p.stop_ts, p.start_ts + 1800) AS eff_stop, p.title,
+                    substr(COALESCE(p.desc, ''), 1, 240) AS short_desc,
+                    length(COALESCE(p.desc, '')) > 240 AS truncated
              FROM json_each(?2) j
              JOIN programmes p
                ON p.source_id = ?1
@@ -1802,15 +1916,72 @@ fn query_epg_window_inner(
                 stop_ts: e_ts + offset_secs,
                 title: r.get(4)?,
                 desc: r.get(5)?,
+                desc_truncated: r.get::<_, i64>(6).unwrap_or(0) != 0,
                 is_trakt_watchlist: false,
+                fav_key: None,
             })
         })
         .map_err(|e| e.to_string())?;
 
-    for item in rows.flatten() {
+    for mut item in rows.flatten() {
+        item.fav_key = resolve_fav_key(&item.title);
         items.push(item);
     }
     Ok(items)
+}
+
+fn query_programme_desc_inner(
+    conn: &Connection,
+    id: Option<i64>,
+    source_id: &str,
+    channel_id: &str,
+    start_ts: Option<i64>,
+    title: &str,
+) -> Result<String, String> {
+    if let Some(pid) = id {
+        if let Ok(desc) = conn.query_row(
+            "SELECT COALESCE(desc, '') FROM programmes WHERE id = ?1 AND title = ?2",
+            params![pid, title],
+            |r| r.get::<_, String>(0),
+        ) {
+            return Ok(desc);
+        }
+    }
+
+    let (real_src, real_ch) = if source_id == "__ALL_FAVORITES__" {
+        channel_id.split_once("::").unwrap_or((source_id, channel_id))
+    } else {
+        (source_id, channel_id)
+    };
+
+    let res = conn
+        .query_row(
+            "SELECT COALESCE(desc, '')
+             FROM programmes
+             WHERE source_id = ?1 AND channel_id = ?2 AND title = ?3
+             ORDER BY ABS(COALESCE(start_ts, 0) - COALESCE(?4, 0)) ASC
+             LIMIT 1",
+            params![real_src, real_ch, title, start_ts],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_default();
+    Ok(res)
+}
+
+#[tauri::command]
+async fn get_programme_desc(
+    state: tauri::State<'_, AppState>,
+    id: Option<i64>,
+    source_id: String,
+    channel_id: String,
+    start_ts: Option<i64>,
+    title: String,
+) -> Result<String, String> {
+    state
+        .run_ro(move |conn| {
+            query_programme_desc_inner(conn, id, &source_id, &channel_id, start_ts, &title)
+        })
+        .await
 }
 
 #[tauri::command]
@@ -2087,10 +2258,22 @@ async fn get_sources(state: tauri::State<'_, AppState>) -> Result<Vec<Source>, S
         .run_ro(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT s.id, s.name, s.url, s.last_downloaded, s.country_code, s.time_offset, s.sort_position,
-                        (SELECT COUNT(*) FROM channels c WHERE c.source_id = s.id) AS ch_count,
-                        (SELECT COUNT(*) FROM channel_user_settings cus WHERE cus.source_id = s.id AND cus.is_favorite = 1) AS fav_count,
-                        (SELECT COUNT(*) FROM channel_user_settings cus WHERE cus.source_id = s.id AND cus.is_hidden = 1) AS hid_count
+                        COALESCE(ch.cnt, 0) AS ch_count,
+                        COALESCE(cus_agg.fav_cnt, 0) AS fav_count,
+                        COALESCE(cus_agg.hid_cnt, 0) AS hid_count
                  FROM sources s
+                 LEFT JOIN (
+                     SELECT source_id, COUNT(*) AS cnt
+                     FROM channels
+                     GROUP BY source_id
+                 ) ch ON ch.source_id = s.id
+                 LEFT JOIN (
+                     SELECT source_id,
+                            SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END) AS fav_cnt,
+                            SUM(CASE WHEN is_hidden = 1 THEN 1 ELSE 0 END) AS hid_cnt
+                     FROM channel_user_settings
+                     GROUP BY source_id
+                 ) cus_agg ON cus_agg.source_id = s.id
                  ORDER BY COALESCE(s.sort_position, s.rowid) ASC"
             ).map_err(|e| e.to_string())?;
 
@@ -2128,7 +2311,8 @@ async fn save_source(state: tauri::State<'_, AppState>, source: Source) -> Resul
             time_offset = excluded.time_offset,
             sort_position = COALESCE(excluded.sort_position, sources.sort_position),
             etag = CASE WHEN sources.url != excluded.url THEN NULL ELSE sources.etag END,
-            last_modified = CASE WHEN sources.url != excluded.url THEN NULL ELSE sources.last_modified END",
+            last_modified = CASE WHEN sources.url != excluded.url THEN NULL ELSE sources.last_modified END,
+            content_sha256 = CASE WHEN sources.url != excluded.url THEN NULL ELSE sources.content_sha256 END",
         params![source.id, source.name, source.url, source.last_downloaded, source.country_code, source.time_offset, source.sort_position],
     ).map_err(|e| e.to_string())?;
     Ok(())
@@ -2194,7 +2378,7 @@ async fn clear_entire_database(state: tauri::State<'_, AppState>) -> Result<(), 
             .map_err(|e| format!("Műsorok törlési hiba: {}", e))?;
         tx.execute("DELETE FROM tmdb_cache WHERE is_manual = 0", [])
             .map_err(|e| format!("TMDB gyorsítótár törlési hiba: {}", e))?;
-        tx.execute("UPDATE sources SET last_downloaded = NULL, etag = NULL, last_modified = NULL", [])
+        tx.execute("UPDATE sources SET last_downloaded = NULL, etag = NULL, last_modified = NULL, content_sha256 = NULL", [])
             .map_err(|e| format!("Források frissítési hiba: {}", e))?;
 
         tx.commit().map_err(|e| format!("Törlési mentési hiba: {}", e))?;
@@ -2220,6 +2404,10 @@ pub struct FavoriteAiring {
     pub time_offset: i32,
     pub title: String,
     pub desc: String,
+    #[serde(default)]
+    pub fav_key: String,
+    #[serde(default)]
+    pub matched_fav_title: String,
 }
 
 pub(crate) fn query_favorite_programmes_airings(
@@ -2228,8 +2416,55 @@ pub(crate) fn query_favorite_programmes_airings(
     include_past: bool,
     now_ts: i64,
 ) -> Result<Vec<FavoriteAiring>, String> {
-    let mut where_clauses = vec!["COALESCE(cus.is_hidden, 0) = 0".to_string()];
-    let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
+    let fav_rows: Vec<(String, Option<String>, Option<String>)> = {
+        let mut f_stmt = conn
+            .prepare("SELECT title, fav_key, title_norm FROM favorites ORDER BY rowid ASC")
+            .map_err(|e| e.to_string())?;
+        let mapped = f_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        mapped.flatten().collect()
+    };
+
+    if fav_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut fav_keys_map: HashMap<String, String> = HashMap::with_capacity(fav_rows.len());
+    let mut norm_set: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(fav_rows.len());
+    for (title, fk_opt, tn_opt) in fav_rows {
+        let (computed_fk, computed_tn) = match (fk_opt, tn_opt) {
+            (Some(fk), Some(tn)) if !fk.is_empty() && !tn.is_empty() => (fk, tn),
+            _ => {
+                let (_, fk, tn) = compute_fav_key(&title);
+                (fk, tn)
+            }
+        };
+        let effective_fk = if computed_fk.is_empty() {
+            title.trim().to_lowercase()
+        } else {
+            computed_fk
+        };
+        fav_keys_map.entry(effective_fk).or_insert(title);
+        if !computed_tn.is_empty() {
+            norm_set.insert(computed_tn);
+        }
+    }
+
+    if norm_set.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let norm_vec: Vec<String> = norm_set.into_iter().collect();
+    let norm_json = serde_json::to_string(&norm_vec).map_err(|e| e.to_string())?;
+
+    let mut where_clauses = vec![
+        "COALESCE(cus.is_hidden, 0) = 0".to_string(),
+        "p.title_norm IN (SELECT DISTINCT value FROM json_each(?))".to_string(),
+    ];
+    let mut param_values: Vec<rusqlite::types::Value> =
+        vec![rusqlite::types::Value::Text(norm_json)];
 
     match source_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some("__ALL_FAVORITES__") => {
@@ -2264,7 +2499,7 @@ pub(crate) fn query_favorite_programmes_airings(
                    COALESCE(p.stop_ts, p.start_ts, 0) AS stop_ts,
                    COALESCE(s.time_offset, 0) AS time_offset,
                    p.title,
-                   COALESCE(p.desc, '') AS desc,
+                   substr(COALESCE(p.desc, ''), 1, 240) AS desc,
                    ROW_NUMBER() OVER (
                        PARTITION BY p.source_id, p.channel_id, COALESCE(CAST(p.start_ts AS TEXT), p.start), p.title
                        ORDER BY
@@ -2273,7 +2508,6 @@ pub(crate) fn query_favorite_programmes_airings(
                            p.id ASC
                    ) AS rn
             FROM programmes p
-            JOIN favorites f ON f.title = p.title
             JOIN sources s ON s.id = p.source_id
             LEFT JOIN channels c ON c.id = p.channel_id AND c.source_id = p.source_id
             LEFT JOIN channel_user_settings cus ON cus.source_id = p.source_id AND cus.channel_id = p.channel_id
@@ -2287,28 +2521,68 @@ pub(crate) fn query_favorite_programmes_airings(
         where_clauses.join(" AND ")
     );
 
+    let mut prog_fav_cache: HashMap<String, String> = HashMap::new();
+    let mut results: Vec<FavoriteAiring> = Vec::new();
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(param_values), |r| {
-            Ok(FavoriteAiring {
-                channel_id: r.get(0)?,
-                channel_name: r.get(1)?,
-                source_id: r.get(2)?,
-                source_name: r.get(3)?,
-                country_code: r.get(4)?,
-                source_sort_pos: r.get(5)?,
-                start: r.get(6)?,
-                stop: r.get(7)?,
-                start_ts: r.get(8)?,
-                stop_ts: r.get(9)?,
-                time_offset: r.get(10)?,
-                title: r.get(11)?,
-                desc: r.get(12)?,
-            })
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i32>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, String>(12)?,
+            ))
         })
         .map_err(|e| e.to_string())?;
 
-    Ok(rows.flatten().collect())
+    for row in rows.flatten() {
+        let prog_fk = if let Some(cached) = prog_fav_cache.get(&row.11) {
+            cached.clone()
+        } else {
+            let (_, fk, _) = compute_fav_key(&row.11);
+            let effective = if fk.is_empty() {
+                row.11.trim().to_lowercase()
+            } else {
+                fk
+            };
+            prog_fav_cache.insert(row.11.clone(), effective.clone());
+            effective
+        };
+        let Some(matched_title) = fav_keys_map.get(&prog_fk) else {
+            continue;
+        };
+        results.push(FavoriteAiring {
+            channel_id: row.0,
+            channel_name: row.1,
+            source_id: row.2,
+            source_name: row.3,
+            country_code: row.4,
+            source_sort_pos: row.5,
+            start: row.6,
+            stop: row.7,
+            start_ts: row.8,
+            stop_ts: row.9,
+            time_offset: row.10,
+            title: row.11,
+            desc: row.12,
+            fav_key: prog_fk,
+            matched_fav_title: matched_title.clone(),
+        });
+        if results.len() >= 2500 {
+            break;
+        }
+    }
+
+    Ok(results)
 }
 
 #[tauri::command]
@@ -2317,40 +2591,81 @@ async fn get_favorite_programmes_airings(
     source_id: Option<String>,
     include_past: Option<bool>,
 ) -> Result<Vec<FavoriteAiring>, String> {
-    let conn = state.db.lock().await;
-    query_favorite_programmes_airings(
-        &conn,
-        source_id.as_deref(),
-        include_past.unwrap_or(false),
-        trakt::now_epoch_secs(),
-    )
+    let inc_past = include_past.unwrap_or(false);
+    let now_ts = trakt::now_epoch_secs();
+    state
+        .run_ro(move |conn| {
+            query_favorite_programmes_airings(conn, source_id.as_deref(), inc_past, now_ts)
+        })
+        .await
 }
 
 #[tauri::command]
-async fn get_favorites(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
-    let conn = state.db.lock().await;
-    let mut stmt = conn.prepare("SELECT title FROM favorites ORDER BY rowid ASC").map_err(|e| e.to_string())?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
-    let mut favs = Vec::new();
-    for title in rows.flatten() { favs.push(title); }
-    Ok(favs)
+async fn get_favorites(state: tauri::State<'_, AppState>) -> Result<Vec<FavoriteItem>, String> {
+    state
+        .run_ro(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT title, fav_key FROM favorites ORDER BY rowid ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let title: String = row.get(0)?;
+                    let fk_opt: Option<String> = row.get(1)?;
+                    let fav_key = fk_opt
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| compute_fav_key(&title).1);
+                    Ok(FavoriteItem { title, fav_key })
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(rows.flatten().collect())
+        })
+        .await
 }
 
 #[tauri::command]
-async fn toggle_favorite(state: tauri::State<'_, AppState>, title: String) -> Result<bool, String> {
+async fn toggle_favorite(
+    state: tauri::State<'_, AppState>,
+    title: String,
+) -> Result<ToggleFavoriteResult, String> {
+    let (display_title, fk, title_norm) = compute_fav_key(&title);
+    let effective_key = if fk.is_empty() {
+        display_title.to_lowercase()
+    } else {
+        fk
+    };
     let conn = state.db.lock().await;
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM favorites WHERE title = ?1)",
-        params![title],
-        |row| row.get(0),
-    ).unwrap_or(false);
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM favorites WHERE fav_key = ?1 OR title = ?2)",
+            params![effective_key, display_title],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
 
     if exists {
-        conn.execute("DELETE FROM favorites WHERE title = ?1", params![title]).map_err(|e| e.to_string())?;
-        Ok(false)
+        conn.execute(
+            "DELETE FROM favorites WHERE fav_key = ?1 OR title = ?2",
+            params![effective_key, display_title],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(ToggleFavoriteResult {
+            is_favorite: false,
+            title: display_title,
+            fav_key: effective_key,
+        })
     } else {
-        conn.execute("INSERT OR REPLACE INTO favorites (title) VALUES (?1)", params![title]).map_err(|e| e.to_string())?;
-        Ok(true)
+        conn.execute(
+            "INSERT INTO favorites (title, fav_key, title_norm)
+             VALUES (?1, ?2, NULLIF(?3, ''))
+             ON CONFLICT(fav_key) DO UPDATE SET title = excluded.title, title_norm = excluded.title_norm",
+            params![display_title, effective_key, title_norm],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(ToggleFavoriteResult {
+            is_favorite: true,
+            title: display_title,
+            fav_key: effective_key,
+        })
     }
 }
 
@@ -3457,12 +3772,23 @@ fn find_duplicate_logos_inner(conn: &Connection) -> Result<DuplicateReport, Stri
         "SELECT url FROM images_db.image_urls WHERE image_id = ?1 AND image_type = 'logo' ORDER BY length(url) ASC, url ASC"
     ).map_err(|e| e.to_string())?;
 
-    let mut ch_stmt = conn.prepare(
-        "SELECT DISTINCT COALESCE(NULLIF(cus.custom_name, ''), c.name) AS ch_name
-         FROM channels c
-         LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
-         WHERE COALESCE(NULLIF(cus.custom_icon, ''), c.icon) = ?1"
-    ).map_err(|e| e.to_string())?;
+    let mut channel_names_by_icon: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut ch_stmt = conn.prepare(
+            "SELECT DISTINCT COALESCE(NULLIF(cus.custom_icon, ''), c.icon) AS icon_url,
+                             COALESCE(NULLIF(cus.custom_name, ''), c.name) AS ch_name
+             FROM channels c
+             LEFT JOIN channel_user_settings cus ON cus.source_id = c.source_id AND cus.channel_id = c.id
+             WHERE COALESCE(NULLIF(cus.custom_icon, ''), c.icon) IS NOT NULL
+               AND COALESCE(NULLIF(cus.custom_icon, ''), c.icon) != ''"
+        ).map_err(|e| e.to_string())?;
+        let rows = ch_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for (icon_url, ch_name) in rows.flatten() {
+            channel_names_by_icon.entry(icon_url).or_default().push(ch_name);
+        }
+    }
 
     for (image_id, sha256, mime_type, byte_size, data) in group_rows {
         let urls: Vec<String> = url_stmt.query_map(params![image_id], |r| r.get(0))
@@ -3507,11 +3833,9 @@ fn find_duplicate_logos_inner(conn: &Connection) -> Result<DuplicateReport, Stri
 
         let mut ch_names = Vec::new();
         for u in &urls {
-            let names: Vec<String> = ch_stmt.query_map(params![u], |r| r.get(0))
-                .map_err(|e| e.to_string())?
-                .flatten()
-                .collect();
-            ch_names.extend(names);
+            if let Some(names) = channel_names_by_icon.get(u) {
+                ch_names.extend(names.iter().cloned());
+            }
         }
         ch_names.sort();
         ch_names.dedup();
@@ -7396,11 +7720,23 @@ pub(crate) fn import_settings_into_conn_with_options(
     if options.favorite_programmes {
         tx.execute("DELETE FROM favorites", [])
             .map_err(|e| format!("Kedvencek törlési hiba: {}", e))?;
+        let mut fav_stmt = tx
+            .prepare_cached(
+                "INSERT INTO favorites (title, fav_key, title_norm)
+                 VALUES (?1, ?2, NULLIF(?3, ''))
+                 ON CONFLICT(fav_key) DO UPDATE SET title = excluded.title, title_norm = excluded.title_norm",
+            )
+            .map_err(|e| format!("Kedvenc importálási előkészítési hiba: {}", e))?;
         for fav in backup.favorites {
-            tx.execute(
-                "INSERT OR REPLACE INTO favorites (title) VALUES (?1)",
-                params![fav],
-            ).map_err(|e| format!("Kedvenc importálási hiba: {}", e))?;
+            let (display_title, fk, tn) = compute_fav_key(&fav);
+            let effective_key = if fk.is_empty() {
+                display_title.to_lowercase()
+            } else {
+                fk
+            };
+            fav_stmt
+                .execute(params![display_title, effective_key, tn])
+                .map_err(|e| format!("Kedvenc importálási hiba: {}", e))?;
         }
     }
 
@@ -7499,8 +7835,14 @@ async fn import_settings(
     options: Option<RestoreOptions>,
 ) -> Result<(), String> {
     let opts = options.unwrap_or_default();
-    let mut conn = state.db.lock().await;
-    import_settings_into_conn_with_options(&mut conn, backup, &opts)
+    let res = {
+        let mut conn = state.db.lock().await;
+        import_settings_into_conn_with_options(&mut conn, backup, &opts)
+    };
+    if res.is_ok() {
+        state.trakt.invalidate_config_cache();
+    }
+    res
 }
 
 pub(crate) fn get_settings_from_conn(conn: &Connection) -> Result<HashMap<String, String>, String> {
@@ -7537,8 +7879,14 @@ pub(crate) fn set_setting_in_conn(conn: &Connection, key: &str, value: &str) -> 
 
 #[tauri::command]
 async fn set_setting(state: tauri::State<'_, AppState>, key: String, value: String) -> Result<(), String> {
-    let conn = state.db.lock().await;
-    set_setting_in_conn(&conn, &key, &value)
+    let res = {
+        let conn = state.db.lock().await;
+        set_setting_in_conn(&conn, &key, &value)
+    };
+    if res.is_ok() && (key == "trakt_enabled" || key.starts_with("trakt_")) {
+        state.trakt.invalidate_config_cache();
+    }
+    res
 }
 
 fn load_language_content_from_conn(conn: &Connection, lang: &str) -> Result<String, String> {
@@ -7799,62 +8147,87 @@ static RE_TITLE_TAIL_PAREN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*[
 static RE_YEAR_HINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]").unwrap());
 
 pub(crate) fn clean_title(title: &str) -> String {
-    let mut s = title.replace('\u{a0}', " ").trim().to_string();
+    use std::borrow::Cow;
+    let normalized_nbsp;
+    let trimmed_base: &str = if title.contains('\u{a0}') {
+        normalized_nbsp = title.replace('\u{a0}', " ");
+        normalized_nbsp.trim()
+    } else {
+        title.trim()
+    };
+
+    let mut s: Cow<'_, str> = Cow::Borrowed(trimmed_base);
 
     // 1. Remove year in parentheses / brackets e.g. (1999), [2021]
-    s = RE_TITLE_YEAR.replace_all(&s, "").to_string();
+    if let Cow::Owned(next) = RE_TITLE_YEAR.replace_all(&s, "") {
+        s = Cow::Owned(next);
+    }
 
     // 2. Remove rating and tech tags e.g. (12), (16), (18), (HD), (élő), (ism.), etc.
-    s = RE_TITLE_TAGS.replace_all(&s, "").to_string();
+    if let Cow::Owned(next) = RE_TITLE_TAGS.replace_all(&s, "") {
+        s = Cow::Owned(next);
+    }
 
     // 3. Remove written-out Hungarian season names e.g. " - Második évad"
-    let trimmed_cand = RE_TITLE_HU_SEASON.replace(&s, "").to_string();
-    if trimmed_cand.trim().len() >= 2 {
-        s = trimmed_cand;
+    if let Cow::Owned(next) = RE_TITLE_HU_SEASON.replace(&s, "") {
+        if next.trim().len() >= 2 {
+            s = Cow::Owned(next);
+        }
     }
 
-    // 4. Remove episode / season patterns with delimiter or explicit keyword:
-    // e.g. " - 1. rész", " 2. évad", " - S01E02", " - Ep. 5", " 1. epizód"
-    let trimmed_cand = RE_TITLE_EP1.replace(&s, "").to_string();
-    if trimmed_cand.trim().len() >= 2 {
-        s = trimmed_cand;
+    // 4. Remove episode / season patterns with delimiter or explicit keyword
+    if let Cow::Owned(next) = RE_TITLE_EP1.replace(&s, "") {
+        if next.trim().len() >= 2 {
+            s = Cow::Owned(next);
+        }
+    }
+    if let Cow::Owned(next) = RE_TITLE_EP2.replace(&s, "") {
+        if next.trim().len() >= 2 {
+            s = Cow::Owned(next);
+        }
     }
 
-    let trimmed_cand = RE_TITLE_EP2.replace(&s, "").to_string();
-    if trimmed_cand.trim().len() >= 2 {
-        s = trimmed_cand;
+    // 5. Roman numeral season/part WITH explicit keyword only
+    if let Cow::Owned(next) = RE_TITLE_ROMAN_PART.replace(&s, "") {
+        if next.trim().len() >= 2 {
+            s = Cow::Owned(next);
+        }
     }
 
-    // 5. Roman numeral season/part WITH explicit keyword only (e.g. " - I. évad", " II. rész")
-    // Requires word boundary \b and explicit keyword to prevent matching words starting with Roman letters (like "Das...", "Megtorlás")
-    let trimmed_cand = RE_TITLE_ROMAN_PART.replace(&s, "").to_string();
-    if trimmed_cand.trim().len() >= 2 {
-        s = trimmed_cand;
-    }
-
-    // 6. Season / episode slash numbering e.g. " I./3.", " I/3.", " - I./3.", " 1./3.", " 1/3", " II/4. rész"
-    let trimmed_cand = RE_TITLE_SLASH.replace(&s, "").to_string();
-    if trimmed_cand.trim().len() >= 2 {
-        s = trimmed_cand;
+    // 6. Season / episode slash numbering
+    if let Cow::Owned(next) = RE_TITLE_SLASH.replace(&s, "") {
+        if next.trim().len() >= 2 {
+            s = Cow::Owned(next);
+        }
     }
 
     // 7. Remove trailing generic parenthesis/bracket tag if it still exists at the end
-    let trimmed_cand = RE_TITLE_TAIL_PAREN.replace(&s, "").to_string();
-    if trimmed_cand.trim().len() >= 2 {
-        s = trimmed_cand;
+    if let Cow::Owned(next) = RE_TITLE_TAIL_PAREN.replace(&s, "") {
+        if next.trim().len() >= 2 {
+            s = Cow::Owned(next);
+        }
     }
 
     // 8. Remove trailing punctuation: dashes, colons, dots, slashes, commas
-    s = s.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—' | ':' | ',' | '.' | '/' | '\\')).to_string();
+    let end_trimmed = s.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | '–' | '—' | ':' | ',' | '.' | '/' | '\\')
+    });
+    if end_trimmed.len() != s.len() {
+        s = Cow::Owned(end_trimmed.to_string());
+    }
 
     // 9. Collapse multiple spaces
-    s = RE_SPACES.replace_all(&s, " ").to_string();
+    if let Cow::Owned(next) = RE_SPACES.replace_all(&s, " ") {
+        s = Cow::Owned(next);
+    }
 
-    s = s.trim().to_string();
-    if s.len() < 2 {
+    let final_trimmed = s.trim();
+    if final_trimmed.len() < 2 {
         title.trim().to_string()
+    } else if final_trimmed.len() == s.len() {
+        s.into_owned()
     } else {
-        s
+        final_trimmed.to_string()
     }
 }
 
@@ -8083,14 +8456,13 @@ pub fn xmltv_to_epoch(ts: &str) -> Option<i64> {
 
 // Score how well a TMDB candidate title matches the cleaned query.
 // Returns a value in roughly [0.0, 1.5]; higher is better.
-pub(crate) fn tmdb_title_score(
-    query: &str,
+fn tmdb_title_score_norm(
+    nq: &str,
     cand_title: &str,
     cand_orig: Option<&str>,
     year_hint: Option<u32>,
     cand_year: Option<u32>,
 ) -> f64 {
-    let nq = normalise_for_match(query);
     let nc = normalise_for_match(cand_title);
     let no = cand_orig.map(normalise_for_match);
 
@@ -8104,21 +8476,21 @@ pub(crate) fn tmdb_title_score(
         inter / denom
     };
 
-    let mut score = jaccard(&nq, &nc);
-    let jaro = strsim::jaro_winkler(&nq, &nc);
+    let mut score = jaccard(nq, &nc);
+    let jaro = strsim::jaro_winkler(nq, &nc);
     score = score.max(jaro * 0.9);
 
     if let Some(ref no_str) = no {
-        score = score.max(jaccard(&nq, no_str));
-        let jaro_orig = strsim::jaro_winkler(&nq, no_str);
+        score = score.max(jaccard(nq, no_str));
+        let jaro_orig = strsim::jaro_winkler(nq, no_str);
         score = score.max(jaro_orig * 0.9);
     }
 
     // Bonus: exact substring match (query inside title or vice versa)
-    if !nq.is_empty() && !nc.is_empty() && (nc.contains(nq.as_str()) || nq.contains(nc.as_str())) {
+    if !nq.is_empty() && !nc.is_empty() && (nc.contains(nq) || nq.contains(nc.as_str())) {
         score += 0.2;
     } else if let Some(ref no_str) = no {
-        if !nq.is_empty() && !no_str.is_empty() && (no_str.contains(nq.as_str()) || nq.contains(no_str.as_str())) {
+        if !nq.is_empty() && !no_str.is_empty() && (no_str.contains(nq) || nq.contains(no_str.as_str())) {
             score += 0.2;
         }
     }
@@ -8138,6 +8510,19 @@ pub(crate) fn tmdb_title_score(
     score
 }
 
+// Compute similarity score between normalized query title and a TMDB candidate.
+// Returns a value in roughly [0.0, 1.5]; higher is better.
+pub(crate) fn tmdb_title_score(
+    query: &str,
+    cand_title: &str,
+    cand_orig: Option<&str>,
+    year_hint: Option<u32>,
+    cand_year: Option<u32>,
+) -> f64 {
+    let nq = normalise_for_match(query);
+    tmdb_title_score_norm(&nq, cand_title, cand_orig, year_hint, cand_year)
+}
+
 // Pick the best movie/tv candidate from a list by title similarity.
 // Tie-breaks by original TMDB relevance order (position).
 fn best_tmdb_match(
@@ -8145,6 +8530,7 @@ fn best_tmdb_match(
     clean_query: &str,
     year_hint: Option<u32>,
 ) -> Option<TmdbRawItem> {
+    let nq = normalise_for_match(clean_query);
     let scored: Vec<(usize, f64, TmdbRawItem)> = candidates
         .into_iter()
         .enumerate()
@@ -8159,7 +8545,7 @@ fn best_tmdb_match(
                 .or(item.first_air_date.as_deref())
                 .and_then(|d| d.get(..4))
                 .and_then(|y| y.parse().ok());
-            let s = tmdb_title_score(clean_query, cand_title, cand_orig, year_hint, cand_year);
+            let s = tmdb_title_score_norm(&nq, cand_title, cand_orig, year_hint, cand_year);
             (pos, s, item)
         })
         .collect();
@@ -9740,25 +10126,32 @@ async fn update_source_epg_with_app(
         }
     };
 
-    // Read cached HTTP validators only if we actually have imported channels for this source
-    let (cached_etag, cached_last_modified) = {
+    // Read cached HTTP validators + content SHA-256 only if both channels and programmes exist for this source
+    let (cached_etag, cached_last_modified, cached_sha256) = {
         let conn = state.db.lock().await;
-        let has_channels: bool = conn
+        let has_data: bool = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM channels WHERE source_id = ?1)",
+                "SELECT EXISTS(SELECT 1 FROM channels WHERE source_id = ?1)
+                    AND EXISTS(SELECT 1 FROM programmes WHERE source_id = ?1)",
                 params![source_id],
                 |r| r.get(0),
             )
             .unwrap_or(false);
-        if has_channels {
+        if has_data {
             conn.query_row(
-                "SELECT etag, last_modified FROM sources WHERE id = ?1",
+                "SELECT etag, last_modified, content_sha256 FROM sources WHERE id = ?1",
                 params![source_id],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )
-            .unwrap_or((None, None))
+            .unwrap_or((None, None, None))
         } else {
-            (None, None)
+            (None, None, None)
         }
     };
 
@@ -9854,11 +10247,13 @@ async fn update_source_epg_with_app(
 
     let mut is_gzip = false;
     let mut bytes_downloaded: u64 = 0;
-    {
+    let downloaded_sha256 = {
+        use sha2::{Digest, Sha256};
         use std::io::Write;
         let file = std::fs::File::create(&tmp_path)
             .map_err(|e| format!("Átmeneti fájl létrehozási hiba: {}", e))?;
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut hasher = Sha256::new();
         let mut magic = [0u8; 2];
         let mut magic_filled = 0usize;
         let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
@@ -9888,6 +10283,7 @@ async fn update_source_epg_with_app(
                 }
             }
 
+            hasher.update(&chunk);
             writer
                 .write_all(&chunk)
                 .map_err(|e| format!("Átmeneti fájl írási hiba: {}", e))?;
@@ -9908,6 +10304,18 @@ async fn update_source_epg_with_app(
         writer
             .flush()
             .map_err(|e| format!("Átmeneti fájl mentési hiba: {}", e))?;
+        format!("{:x}", hasher.finalize())
+    };
+
+    if cached_sha256.as_deref() == Some(downloaded_sha256.as_str()) {
+        drop(_tmp_guard);
+        let conn = state.db.lock().await;
+        conn.execute(
+            "UPDATE sources SET last_downloaded = datetime('now', 'localtime'), etag = ?2, last_modified = ?3 WHERE id = ?1",
+            params![source_id, new_etag, new_last_modified],
+        )
+        .ok();
+        return Ok(());
     }
 
     emit_epg_import_progress(app, source_id, "parsing", bytes_downloaded, bytes_total, 0);
@@ -9970,8 +10378,8 @@ async fn update_source_epg_with_app(
         write_parsed_xmltv_into_tx(&tx, source_id, parsed_channels, programmes)?;
 
         tx.execute(
-            "UPDATE sources SET last_downloaded = datetime('now', 'localtime'), etag = ?2, last_modified = ?3 WHERE id = ?1",
-            params![source_id, new_etag, new_last_modified],
+            "UPDATE sources SET last_downloaded = datetime('now', 'localtime'), etag = ?2, last_modified = ?3, content_sha256 = ?4 WHERE id = ?1",
+            params![source_id, new_etag, new_last_modified, downloaded_sha256],
         )
         .map_err(|e| format!("Forrás frissítési hiba: {}", e))?;
 
@@ -10182,11 +10590,37 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum XmlTag {
+        None,
+        Channel,
+        DisplayName,
+        Icon,
+        Programme,
+        Title,
+        Desc,
+        Other,
+    }
+    impl XmlTag {
+        #[inline]
+        fn from_bytes(bytes: &[u8]) -> Self {
+            match bytes {
+                b"channel" => Self::Channel,
+                b"display-name" => Self::DisplayName,
+                b"icon" => Self::Icon,
+                b"programme" => Self::Programme,
+                b"title" => Self::Title,
+                b"desc" => Self::Desc,
+                _ => Self::Other,
+            }
+        }
+    }
+
     let mut reader = Reader::from_reader(buf_read);
     reader.trim_text(true);
 
     let mut buf = Vec::with_capacity(4096);
-    let mut current_tag = String::new();
+    let mut current_tag = XmlTag::None;
     let mut tag_buf = String::new();
     let mut in_channel = false;
     let mut in_programme = false;
@@ -10202,6 +10636,7 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
 
     let mut parsed_channels: Vec<(String, String, String)> = Vec::new();
     let mut ch_interner: HashMap<String, std::sync::Arc<str>> = HashMap::new();
+    let mut norm_title_cache: HashMap<String, Box<str>> = HashMap::with_capacity(8192);
     let mut programmes: Vec<ParsedProgramme> = Vec::new();
     let mut dedup_buckets: HashMap<u64, DedupBucket> = HashMap::new();
     let mut last_progress_report = std::time::Instant::now();
@@ -10209,13 +10644,10 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name_bytes = e.name();
-                let name_str = String::from_utf8_lossy(name_bytes.as_ref());
-                current_tag.clear();
-                current_tag.push_str(&name_str);
+                current_tag = XmlTag::from_bytes(e.name().as_ref());
                 tag_buf.clear();
 
-                if current_tag == "channel" {
+                if current_tag == XmlTag::Channel {
                     in_channel = true;
                     curr_ch_id.clear();
                     curr_ch_name.clear();
@@ -10225,7 +10657,7 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
                             curr_ch_id = String::from_utf8_lossy(&attr.value).to_string();
                         }
                     }
-                } else if current_tag == "programme" {
+                } else if current_tag == XmlTag::Programme {
                     in_programme = true;
                     curr_prog_ch.clear();
                     curr_prog_start.clear();
@@ -10241,7 +10673,7 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
                             curr_prog_stop = String::from_utf8_lossy(&attr.value).to_string();
                         }
                     }
-                } else if current_tag == "icon" && in_channel {
+                } else if current_tag == XmlTag::Icon && in_channel {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"src" {
                             curr_ch_icon = attr
@@ -10265,55 +10697,60 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
                 }
             }
             Ok(Event::Text(e)) => {
-                if matches!(current_tag.as_str(), "display-name" | "title" | "desc") {
+                if matches!(current_tag, XmlTag::DisplayName | XmlTag::Title | XmlTag::Desc) {
                     let raw = String::from_utf8_lossy(e.as_ref());
                     let text = lenient_unescape(&raw);
                     tag_buf.push_str(&text);
                 }
             }
             Ok(Event::CData(e)) => {
-                if matches!(current_tag.as_str(), "display-name" | "title" | "desc") {
+                if matches!(current_tag, XmlTag::DisplayName | XmlTag::Title | XmlTag::Desc) {
                     let text = String::from_utf8_lossy(e.as_ref());
                     tag_buf.push_str(&text);
                 }
             }
             Ok(Event::End(e)) => {
-                let end_name_bytes = e.name();
-                let name = String::from_utf8_lossy(end_name_bytes.as_ref());
-                if name == "display-name" && in_channel {
+                let end_tag = XmlTag::from_bytes(e.name().as_ref());
+                if end_tag == XmlTag::DisplayName && in_channel {
                     let val = tag_buf.trim();
                     if curr_ch_name.is_empty() && !val.is_empty() {
                         curr_ch_name = val.to_string();
                     }
-                } else if name == "title" && in_programme {
+                } else if end_tag == XmlTag::Title && in_programme {
                     let val = tag_buf.trim();
                     if curr_prog_title.is_empty() && !val.is_empty() {
                         curr_prog_title = val.to_string();
                     }
-                } else if name == "desc" && in_programme {
+                } else if end_tag == XmlTag::Desc && in_programme {
                     let val = tag_buf.trim();
                     if curr_prog_desc.is_empty() && !val.is_empty() {
                         curr_prog_desc = val.to_string();
                     }
-                } else if name == "channel" {
+                } else if end_tag == XmlTag::Channel {
                     in_channel = false;
                     parsed_channels.push((
-                        curr_ch_id.clone(),
-                        curr_ch_name.clone(),
+                        std::mem::take(&mut curr_ch_id),
+                        std::mem::take(&mut curr_ch_name),
                         normalize_logo_url(&curr_ch_icon),
                     ));
-                } else if name == "programme" {
+                } else if end_tag == XmlTag::Programme {
                     in_programme = false;
                     if curr_prog_ch.trim().is_empty()
                         || curr_prog_start.trim().is_empty()
                         || curr_prog_title.trim().is_empty()
                     {
-                        current_tag.clear();
+                        current_tag = XmlTag::None;
                         tag_buf.clear();
                         buf.clear();
                         continue;
                     }
-                    let title_norm_str = normalise_for_match(&clean_title(&curr_prog_title));
+                    let title_norm_box: Box<str> = if let Some(cached) = norm_title_cache.get(&curr_prog_title) {
+                        cached.clone()
+                    } else {
+                        let norm = normalise_for_match(&clean_title(&curr_prog_title)).into_boxed_str();
+                        norm_title_cache.insert(curr_prog_title.clone(), norm.clone());
+                        norm
+                    };
                     let start_ts = xmltv_to_epoch(&curr_prog_start);
                     let stop_ts = xmltv_to_epoch(&curr_prog_stop);
                     let ch_arc = if let Some(existing_arc) = ch_interner.get(&curr_prog_ch) {
@@ -10326,8 +10763,8 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
 
                     let dedup_hash = {
                         let fallback_title_key;
-                        let title_key: &str = if !title_norm_str.is_empty() {
-                            &title_norm_str
+                        let title_key: &str = if !title_norm_box.is_empty() {
+                            &title_norm_box
                         } else {
                             fallback_title_key = curr_prog_title.trim().to_lowercase();
                             &fallback_title_key
@@ -10337,11 +10774,11 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
 
                     let mut cand = ParsedProgramme {
                         channel_id: std::sync::Arc::clone(&ch_arc),
-                        start: curr_prog_start.clone().into_boxed_str(),
-                        stop: curr_prog_stop.clone().into_boxed_str(),
-                        title: curr_prog_title.clone().into_boxed_str(),
-                        desc: curr_prog_desc.clone().into_boxed_str(),
-                        title_norm: title_norm_str.into_boxed_str(),
+                        start: std::mem::take(&mut curr_prog_start).into_boxed_str(),
+                        stop: std::mem::take(&mut curr_prog_stop).into_boxed_str(),
+                        title: std::mem::take(&mut curr_prog_title).into_boxed_str(),
+                        desc: std::mem::take(&mut curr_prog_desc).into_boxed_str(),
+                        title_norm: title_norm_box,
                         start_ts,
                         stop_ts,
                     };
@@ -10465,7 +10902,7 @@ fn parse_xmltv_reader<R: std::io::BufRead>(
                         }
                     }
                 }
-                current_tag.clear();
+                current_tag = XmlTag::Other;
                 tag_buf.clear();
             }
             Ok(Event::Eof) => break,
@@ -11040,6 +11477,7 @@ pub fn run() {
             get_source_epg_meta,
             get_day_active_channels,
             get_epg_window,
+            get_programme_desc,
             search_epg_grid,
             get_source_channels,
             get_channel_programmes,
@@ -13122,10 +13560,10 @@ mod tests {
                 ('s1', 'c1', 1, 0, 'M1 HD'),
                 ('s1', 'c2', 0, 1, NULL);
              INSERT INTO programmes (channel_id, source_id, start, stop, title, desc, title_norm, start_ts, stop_ts) VALUES
-                ('c1', 's1', '20261205230000 +0100', '20261206010000 +0100', 'Éjféli Film', 'Izgalmas thriller', 'ejfeli film', 1000, 1200),
-                ('c1', 's1', '20261206193000 +0100', '20261206200000 +0100', 'Híradó', 'Esti hírek és időjárás', 'hirado', 1500, 1800),
-                ('c1', 's1', '20261210200000 +0100', '20261210210000 +0100', 'Későbbi Műsor', 'Jövő heti adás', 'kesobbi musor', 5000, 5200),
-                ('c2', 's1', '20261206193000 +0100', '20261206200000 +0100', 'Híradó', 'Rejtett csatornán', 'hirado', 1500, 1800);",
+                ('c1', 's1', '20261205230000 +0100', '20261206010000 +0100', 'Éjféli Film', 'Izgalmas thriller', 'ejfeli film', 1796508000, 1796515200),
+                ('c1', 's1', '20261206193000 +0100', '20261206200000 +0100', 'Híradó', 'Esti hírek és időjárás', 'hirado', 1796581800, 1796583600),
+                ('c1', 's1', '20261210200000 +0100', '20261210210000 +0100', 'Későbbi Műsor', 'Jövő heti adás', 'kesobbi musor', 1796929200, 1796932800),
+                ('c2', 's1', '20261206193000 +0100', '20261206200000 +0100', 'Híradó', 'Rejtett csatornán', 'hirado', 1796581800, 1796583600);",
         )
         .unwrap();
 
@@ -13146,11 +13584,11 @@ mod tests {
         assert_eq!(fav_progs[0].time_offset, Some(1));
 
         // 4. get_source_channels_with_now merges currently airing programme
-        let with_now = query_source_channels_with_now_inner(&conn, "s1", 1600).unwrap();
+        let with_now = query_source_channels_with_now_inner(&conn, "s1", 1796582400).unwrap();
         assert_eq!(with_now.len(), 2);
         let c1_now = with_now.iter().find(|c| c.channel.id == "c1").unwrap();
         assert_eq!(c1_now.now_title.as_deref(), Some("Híradó"));
-        assert_eq!(c1_now.now_start_ts, Some(1500));
+        assert_eq!(c1_now.now_start_ts, Some(1796581800));
 
         // 5. search_epg_programmes is accent-insensitive, excludes hidden channels, and respects limit
         let hits = search_epg_programmes_inner(&conn, "s1", "hirado", Some("2026-12-06"), 50).unwrap();
@@ -13853,7 +14291,8 @@ mod tests {
                 icon TEXT,
                 PRIMARY KEY (source_id, id)
              );
-             CREATE TABLE favorites (title TEXT PRIMARY KEY);
+             CREATE TABLE favorites (title TEXT PRIMARY KEY, fav_key TEXT, title_norm TEXT);
+             CREATE UNIQUE INDEX idx_favorites_fav_key ON favorites(fav_key);
              CREATE TABLE channel_user_settings (
                 source_id TEXT NOT NULL,
                 channel_id TEXT NOT NULL,
@@ -13941,7 +14380,8 @@ mod tests {
                 time_offset INTEGER DEFAULT 0,
                 sort_position INTEGER
              );
-             CREATE TABLE favorites (title TEXT PRIMARY KEY);
+             CREATE TABLE favorites (title TEXT PRIMARY KEY, fav_key TEXT, title_norm TEXT);
+             CREATE UNIQUE INDEX idx_favorites_fav_key ON favorites(fav_key);
              CREATE TABLE channel_user_settings (
                 source_id TEXT NOT NULL,
                 channel_id TEXT NOT NULL,
@@ -14396,6 +14836,65 @@ mod tests {
         let (_, fk_orok2, tn_orok2) = compute_fav_key("Örök");
         assert_ne!(fk_orok1, fk_orok2);
         assert_eq!(tn_orok1, tn_orok2);
+    }
+
+    #[test]
+    fn test_query_favorite_programmes_d06_year_diacritics_and_episode_matching() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrations::run_migrations(&conn, None).unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO sources (id, name, url, country_code, time_offset, sort_position) VALUES
+                ('s1', 'Forrás 1', 'https://a', 'HU', 0, 0);
+             INSERT INTO channels (id, source_id, name, icon) VALUES
+                ('c1', 's1', 'M1', '');
+             INSERT INTO favorites (title, fav_key, title_norm) VALUES
+                ('A mi kis falunk - 3. rész', 'a mi kis falunk', 'a mi kis falunk'),
+                ('Dűne (1984)', 'dűne (1984)', 'dune'),
+                ('Őrök', 'őrök', 'orok');
+             INSERT INTO programmes (channel_id, source_id, start, stop, title, desc, title_norm, start_ts, stop_ts) VALUES
+                ('c1', 's1', '20261126180000 +0000', '20261126190000 +0000', 'A mi kis falunk - 4. rész', 'Epizód', 'a mi kis falunk', 2000, 2100),
+                ('c1', 's1', '20261126190000 +0000', '20261126210000 +0000', 'Dűne (1984)', 'Klasszikus', 'dune', 2200, 2400),
+                ('c1', 's1', '20261126210000 +0000', '20261126230000 +0000', 'Dűne (2021)', 'Új film', 'dune', 2500, 2700),
+                ('c1', 's1', '20261126230000 +0000', '20261126233000 +0000', 'Őrök', 'Helyes', 'orok', 2800, 2900),
+                ('c1', 's1', '20261126233000 +0000', '20261126235900 +0000', 'Örök', 'Más szó', 'orok', 3000, 3100);",
+        )
+        .unwrap();
+
+        let hits = query_favorite_programmes_airings(&conn, None, false, 1500).unwrap();
+        let titles: Vec<&str> = hits.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, vec!["A mi kis falunk - 4. rész", "Dűne (1984)", "Őrök"]);
+    }
+
+    #[test]
+    fn test_get_programme_desc_lazy_truncation_and_reimport_fallback() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrations::run_migrations(&conn, None).unwrap();
+
+        let long_desc = "A".repeat(320);
+        conn.execute(
+            "INSERT INTO sources (id, name, url, country_code, time_offset, sort_position) VALUES ('s1', 'S1', 'https://a', 'HU', 1, 0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO programmes (id, channel_id, source_id, start, stop, title, desc, title_norm, start_ts, stop_ts)
+             VALUES (10, 'c1', 's1', '20261214200000 +0100', '20261214210000 +0100', 'Long Show', ?1, 'long show', 5000, 5600)",
+            params![long_desc],
+        ).unwrap();
+
+        let progs = query_channel_programmes_inner(&conn, "s1", "c1", None).unwrap();
+        assert_eq!(progs.len(), 1);
+        assert!(progs[0].desc_truncated);
+        assert_eq!(progs[0].desc.chars().count(), 240);
+
+        // Direct ID hit
+        let full1 = query_programme_desc_inner(&conn, Some(10), "s1", "c1", Some(5000), "Long Show").unwrap();
+        assert_eq!(full1.len(), 320);
+
+        // Stale ID (e.g., after EPG reimport re-numbered PK to 999) falls back cleanly to (source_id, channel_id, title, start_ts)
+        conn.execute("UPDATE programmes SET id = 999 WHERE id = 10", []).unwrap();
+        let full2 = query_programme_desc_inner(&conn, Some(10), "s1", "c1", Some(5000), "Long Show").unwrap();
+        assert_eq!(full2.len(), 320);
     }
 }
 

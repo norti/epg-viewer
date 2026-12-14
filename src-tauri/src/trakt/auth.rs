@@ -927,6 +927,7 @@ pub async fn logout(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<
     }
 
     *state.trakt.token.lock().await = None;
+    state.trakt.invalidate_config_cache();
 
     let new_ver = {
         let ver = state.trakt.watchlist_version.fetch_add(1, Ordering::SeqCst) + 1;
