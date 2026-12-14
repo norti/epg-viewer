@@ -234,6 +234,32 @@ pub(crate) fn compute_fav_key(raw_title: &str) -> (String, String, String) {
     (display_title, fav_key, title_norm)
 }
 
+#[cfg(target_os = "android")]
+const MAX_FAV_KEY_CACHE_ENTRIES: usize = 4_096;
+#[cfg(not(target_os = "android"))]
+const MAX_FAV_KEY_CACHE_ENTRIES: usize = 16_384;
+
+static FAV_KEY_CACHE: LazyLock<RwLock<HashMap<String, String>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Process-wide bounded cache for `title -> fav_key` so repeated `get_epg_window` /
+/// `get_channel_programmes` scroll batches avoid re-running the regex `compute_fav_key` pipeline.
+pub(crate) fn resolve_fav_key_cached(raw_title: &str) -> String {
+    if let Ok(guard) = FAV_KEY_CACHE.read() {
+        if let Some(cached) = guard.get(raw_title) {
+            return cached.clone();
+        }
+    }
+    let (_, fk, _) = compute_fav_key(raw_title);
+    if let Ok(mut guard) = FAV_KEY_CACHE.write() {
+        if guard.len() >= MAX_FAV_KEY_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(raw_title.to_string(), fk.clone());
+    }
+    fk
+}
+
 /// Normalizes punctuation delimiters (`:`, `-`, `–`, `—`, `.`, `/`, `;`, `,`) into spaces for
 /// a fallback TMDB search when the literal query returns no hits (e.g. EPG uses `3: ` while
 /// TMDB indexes `3. - `, or `:` interferes with TMDB's search tokenizer).

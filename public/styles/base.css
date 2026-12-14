@@ -876,7 +876,6 @@ input[type="text"] {
   z-index: 1;
   display: flex;
   flex-direction: column;
-  contain: layout paint style;
 }
 .programme > * {
   position: relative;
@@ -920,16 +919,16 @@ input[type="text"] {
   color: var(--text-secondary);
 }
 @media (hover: hover) {
-  .programme:hover,
-  .programme.trakt-watchlist:hover,
-  .programme.favorite:hover,
-  .programme.actual:hover,
-  .programme.highlight:hover {
-    --prog-bg: var(--accent-green-hover);
+  .epg-viewport:not(.is-scrolling):not(.is-panning) .programme:hover,
+  .epg-viewport:not(.is-scrolling):not(.is-panning) .programme.trakt-watchlist:hover,
+  .epg-viewport:not(.is-scrolling):not(.is-panning) .programme.favorite:hover,
+  .epg-viewport:not(.is-scrolling):not(.is-panning) .programme.actual:hover,
+  .epg-viewport:not(.is-scrolling):not(.is-panning) .programme.highlight:hover {
+    background-color: var(--accent-green-hover);
   }
 }
 @media (hover: hover) {
-  .programme.actual:hover .prog-desc {
+  .epg-viewport:not(.is-scrolling):not(.is-panning) .programme.actual:hover .prog-desc {
     color: var(--text-primary);
   }
 }
@@ -980,12 +979,25 @@ input[type="text"] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 15px;
+  height: 15px;
   transition:
     color 0.2s,
     transform 0.1s;
   flex-shrink: 0;
   margin-left: auto;
   padding-left: 2px;
+}
+.fav-star::before {
+  content: "";
+  display: block;
+  width: 15px;
+  height: 15px;
+  background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 17.75l-6.172 3.245l1.179-6.873l-5-4.867l6.9-1l3.086-6.253l3.086 6.253l6.9 1l-5 4.867l1.179 6.873l-6.158-3.245'/%3E%3C/svg%3E")
+    no-repeat center / contain;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 17.75l-6.172 3.245l1.179-6.873l-5-4.867l6.9-1l3.086-6.253l3.086 6.253l6.9 1l-5 4.867l1.179 6.873l-6.158-3.245'/%3E%3C/svg%3E")
+    no-repeat center / contain;
 }
 @media (hover: hover) {
   .fav-star:hover {
@@ -995,6 +1007,12 @@ input[type="text"] {
 }
 .fav-star.active {
   color: var(--accent-yellow) !important;
+}
+.fav-star.active::before {
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Cpath d='M8.243 7.34l-6.38.925l-.113.023a1 1 0 0 0-.44 1.684l4.622 4.499l-1.09 6.355l-.013.11a1 1 0 0 0 1.464.944l5.706-3l5.693 3l.1.046a1 1 0 0 0 1.352-1.1l-1.091-6.355l4.624-4.5l.078-.085a1 1 0 0 0-.633-1.62l-6.38-.926l-2.852-5.78a1 1 0 0 0-1.794 0l-2.853 5.78z'/%3E%3C/svg%3E")
+    no-repeat center / contain;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Cpath d='M8.243 7.34l-6.38.925l-.113.023a1 1 0 0 0-.44 1.684l4.622 4.499l-1.09 6.355l-.013.11a1 1 0 0 0 1.464.944l5.706-3l5.693 3l.1.046a1 1 0 0 0 1.352-1.1l-1.091-6.355l4.624-4.5l.078-.085a1 1 0 0 0-.633-1.62l-6.38-.926l-2.852-5.78a1 1 0 0 0-1.794 0l-2.853 5.78z'/%3E%3C/svg%3E")
+    no-repeat center / contain;
 }
 
 .prog-desc {
@@ -5354,23 +5372,32 @@ body.trakt-mode #epgViewport {
   width: 100%;
   box-sizing: border-box;
 }
-@keyframes trakt-jump-pulse {
+@keyframes trakt-jump-opacity-pulse {
   0%,
   100% {
-    box-shadow:
-      0 0 0 2px var(--accent-blue),
-      0 0 14px var(--accent-blue-glow-strong);
+    opacity: 0.15;
   }
   50% {
-    box-shadow:
-      0 0 0 4px var(--accent-yellow),
-      0 0 20px var(--accent-yellow-glow);
+    opacity: 1;
   }
 }
 .programme.trakt-jump-flash {
   z-index: 30;
-  contain: layout style;
-  animation: trakt-jump-pulse 0.8s ease-in-out infinite;
+  box-shadow:
+    0 0 0 2px var(--accent-blue),
+    0 0 12px var(--accent-blue-glow-strong);
+}
+.programme.trakt-jump-flash::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 3px solid var(--accent-yellow);
+  box-shadow: inset 0 0 14px var(--accent-yellow-glow);
+  pointer-events: none;
+  z-index: 5;
+  will-change: opacity;
+  animation: trakt-jump-opacity-pulse 0.8s ease-in-out infinite;
 }
 
 .jump-progress-overlay {
@@ -5578,10 +5605,17 @@ body.trakt-mode #epgViewport {
   display: none !important;
 }
 
-/* EPG Viewport drag-to-pan active state */
+/* EPG Viewport drag-to-pan and active-scroll states */
 .epg-viewport.is-panning {
   cursor: grabbing;
   user-select: none;
+}
+.epg-viewport.is-panning .channels-container {
+  pointer-events: none;
+}
+.epg-viewport.is-scrolling .programme,
+.epg-viewport.is-panning .programme {
+  transition: none;
 }
 
 /* Header & Settings inline-style migrations */

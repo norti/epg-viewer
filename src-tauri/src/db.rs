@@ -784,12 +784,17 @@ pub(crate) fn maintain_database_inner(
             "DELETE FROM images_db.failed_logo_cache WHERE expires_at <= ?1",
             params![trakt::now_epoch_secs()],
         );
-        conn.execute(
-            "DELETE FROM images_db.images
+        let removed = conn
+            .execute(
+                "DELETE FROM images_db.images
              WHERE id NOT IN (SELECT DISTINCT image_id FROM images_db.image_urls)",
-            [],
-        )
-        .unwrap_or(0)
+                [],
+            )
+            .unwrap_or(0);
+        if removed > 0 {
+            epgimg_mem_clear();
+        }
+        removed
     } else {
         0
     };

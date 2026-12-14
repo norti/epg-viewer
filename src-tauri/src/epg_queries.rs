@@ -458,6 +458,19 @@ pub(crate) fn date_str_epoch_window(date_str: &str) -> Option<(i64, i64)> {
     Some(((days - 1) * 86400, (days + 2) * 86400))
 }
 
+pub(crate) const DESC_PREVIEW_MAX_CHARS: usize = 240;
+
+/// Splits a `substr(COALESCE(desc, ''), 1, 241)` SQL result into `(preview_desc, desc_truncated)`
+/// in-place without extra allocation or a second SQLite UTF-8 scan.
+pub(crate) fn split_truncated_desc(mut raw: String) -> (String, bool) {
+    if let Some((byte_idx, _)) = raw.char_indices().nth(DESC_PREVIEW_MAX_CHARS) {
+        raw.truncate(byte_idx);
+        (raw, true)
+    } else {
+        (raw, false)
+    }
+}
+
 pub(crate) fn query_channel_programmes_inner(
     conn: &Connection,
     source_id: &str,
@@ -486,8 +499,7 @@ pub(crate) fn query_channel_programmes_inner(
     let window = date_str.and_then(date_str_ymd_window);
     let mut sql = String::from(
         "SELECT p.id, p.start, p.stop, p.start_ts, p.stop_ts, p.title,
-                substr(COALESCE(p.desc, ''), 1, 240) AS short_desc,
-                length(COALESCE(p.desc, '')) > 240 AS truncated,
+                substr(COALESCE(p.desc, ''), 1, 241) AS short_desc,
                 COALESCE(s.time_offset, 0)
          FROM programmes p
          LEFT JOIN sources s ON s.id = p.source_id
@@ -498,23 +510,14 @@ pub(crate) fn query_channel_programmes_inner(
     }
     sql.push_str(" ORDER BY COALESCE(p.start_ts, 0) ASC, p.start ASC");
 
-    let mut fav_key_cache: HashMap<String, String> = HashMap::new();
-    let mut resolve_fav_key = |title: &str| -> String {
-        if let Some(k) = fav_key_cache.get(title) {
-            return k.clone();
-        }
-        let (_, fk, _) = compute_fav_key(title);
-        fav_key_cache.insert(title.to_string(), fk.clone());
-        fk
-    };
-
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let mut rows_vec = Vec::new();
     if let Some((prev_ymd, next_ymd)) = window {
         let iter = stmt
             .query_map(params![real_src, real_ch, prev_ymd, next_ymd], |row| {
-                let offset: i32 = row.get(8)?;
+                let offset: i32 = row.get(7)?;
                 let title: String = row.get(5)?;
+                let (desc, desc_truncated) = split_truncated_desc(row.get(6)?);
                 Ok(Programme {
                     id: row.get(0)?,
                     channel: out_ch.clone(),
@@ -523,8 +526,8 @@ pub(crate) fn query_channel_programmes_inner(
                     start_ts: row.get(3)?,
                     stop_ts: row.get(4)?,
                     title,
-                    desc: row.get(6)?,
-                    desc_truncated: row.get::<_, i64>(7).unwrap_or(0) != 0,
+                    desc,
+                    desc_truncated,
                     source_id: Some(real_src.clone()),
                     time_offset: if include_offset { Some(offset) } else { None },
                     is_trakt_watchlist: None,
@@ -533,15 +536,16 @@ pub(crate) fn query_channel_programmes_inner(
             })
             .map_err(|e| e.to_string())?;
         for mut item in iter.flatten() {
-            let fk = resolve_fav_key(&item.title);
+            let fk = resolve_fav_key_cached(&item.title);
             item.fav_key = if fk.is_empty() { None } else { Some(fk) };
             rows_vec.push(item);
         }
     } else {
         let iter = stmt
             .query_map(params![real_src, real_ch], |row| {
-                let offset: i32 = row.get(8)?;
+                let offset: i32 = row.get(7)?;
                 let title: String = row.get(5)?;
+                let (desc, desc_truncated) = split_truncated_desc(row.get(6)?);
                 Ok(Programme {
                     id: row.get(0)?,
                     channel: out_ch.clone(),
@@ -550,8 +554,8 @@ pub(crate) fn query_channel_programmes_inner(
                     start_ts: row.get(3)?,
                     stop_ts: row.get(4)?,
                     title,
-                    desc: row.get(6)?,
-                    desc_truncated: row.get::<_, i64>(7).unwrap_or(0) != 0,
+                    desc,
+                    desc_truncated,
                     source_id: Some(real_src.clone()),
                     time_offset: if include_offset { Some(offset) } else { None },
                     is_trakt_watchlist: None,
@@ -560,7 +564,7 @@ pub(crate) fn query_channel_programmes_inner(
             })
             .map_err(|e| e.to_string())?;
         for mut item in iter.flatten() {
-            let fk = resolve_fav_key(&item.title);
+            let fk = resolve_fav_key_cached(&item.title);
             item.fav_key = if fk.is_empty() { None } else { Some(fk) };
             rows_vec.push(item);
         }
@@ -1278,13 +1282,8 @@ pub(crate) fn query_epg_window_inner(
     }
 
     let mut items: Vec<WindowProgramme> = Vec::new();
-    let mut fav_key_cache: HashMap<String, String> = HashMap::new();
-    let mut resolve_fav_key = |title: &str| -> Option<String> {
-        if let Some(k) = fav_key_cache.get(title) {
-            return if k.is_empty() { None } else { Some(k.clone()) };
-        }
-        let (_, fk, _) = compute_fav_key(title);
-        fav_key_cache.insert(title.to_string(), fk.clone());
+    let resolve_opt_fav_key = |title: &str| -> Option<String> {
+        let fk = resolve_fav_key_cached(title);
         if fk.is_empty() { None } else { Some(fk) }
     };
 
@@ -1298,8 +1297,7 @@ pub(crate) fn query_epg_window_inner(
         let mut stmt = conn
             .prepare_cached(
                 "SELECT p.id, p.channel_id, p.start_ts, COALESCE(p.stop_ts, p.start_ts + 1800) AS eff_stop, p.title,
-                        substr(COALESCE(p.desc, ''), 1, 240) AS short_desc,
-                        length(COALESCE(p.desc, '')) > 240 AS truncated
+                        substr(COALESCE(p.desc, ''), 1, 241) AS short_desc
                  FROM json_each(?2) j
                  JOIN programmes p
                    ON p.source_id = ?1
@@ -1321,6 +1319,7 @@ pub(crate) fn query_epg_window_inner(
                     let raw_ch: String = r.get(1)?;
                     let s_ts: i64 = r.get(2)?;
                     let e_ts: i64 = r.get(3)?;
+                    let (desc, desc_truncated) = split_truncated_desc(r.get(5)?);
                     Ok(WindowProgramme {
                         id: r.get(0)?,
                         source_id: src.clone(),
@@ -1328,15 +1327,15 @@ pub(crate) fn query_epg_window_inner(
                         start_ts: s_ts + offset_secs,
                         stop_ts: e_ts + offset_secs,
                         title: r.get(4)?,
-                        desc: r.get(5)?,
-                        desc_truncated: r.get::<_, i64>(6).unwrap_or(0) != 0,
+                        desc,
+                        desc_truncated,
                         is_trakt_watchlist: false,
                         fav_key: None,
                     })
                 })
                 .map_err(|e| e.to_string())?;
             for mut item in rows.flatten() {
-                item.fav_key = resolve_fav_key(&item.title);
+                item.fav_key = resolve_opt_fav_key(&item.title);
                 items.push(item);
             }
         }
@@ -1351,8 +1350,7 @@ pub(crate) fn query_epg_window_inner(
     let mut stmt = conn
         .prepare_cached(
             "SELECT p.id, p.channel_id, p.start_ts, COALESCE(p.stop_ts, p.start_ts + 1800) AS eff_stop, p.title,
-                    substr(COALESCE(p.desc, ''), 1, 240) AS short_desc,
-                    length(COALESCE(p.desc, '')) > 240 AS truncated
+                    substr(COALESCE(p.desc, ''), 1, 241) AS short_desc
              FROM json_each(?2) j
              JOIN programmes p
                ON p.source_id = ?1
@@ -1368,6 +1366,7 @@ pub(crate) fn query_epg_window_inner(
         .query_map(params![source_id, json_ids, raw_start, raw_end], |r| {
             let s_ts: i64 = r.get(2)?;
             let e_ts: i64 = r.get(3)?;
+            let (desc, desc_truncated) = split_truncated_desc(r.get(5)?);
             Ok(WindowProgramme {
                 id: r.get(0)?,
                 source_id: source_id.to_string(),
@@ -1375,8 +1374,8 @@ pub(crate) fn query_epg_window_inner(
                 start_ts: s_ts + offset_secs,
                 stop_ts: e_ts + offset_secs,
                 title: r.get(4)?,
-                desc: r.get(5)?,
-                desc_truncated: r.get::<_, i64>(6).unwrap_or(0) != 0,
+                desc,
+                desc_truncated,
                 is_trakt_watchlist: false,
                 fav_key: None,
             })
@@ -1384,7 +1383,7 @@ pub(crate) fn query_epg_window_inner(
         .map_err(|e| e.to_string())?;
 
     for mut item in rows.flatten() {
-        item.fav_key = resolve_fav_key(&item.title);
+        item.fav_key = resolve_opt_fav_key(&item.title);
         items.push(item);
     }
     Ok(items)
@@ -1981,7 +1980,6 @@ pub(crate) fn query_favorite_programmes_airings(
         where_clauses.join(" AND ")
     );
 
-    let mut prog_fav_cache: HashMap<String, String> = HashMap::new();
     let mut results: Vec<FavoriteAiring> = Vec::new();
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -2005,17 +2003,11 @@ pub(crate) fn query_favorite_programmes_airings(
         .map_err(|e| e.to_string())?;
 
     for row in rows.flatten() {
-        let prog_fk = if let Some(cached) = prog_fav_cache.get(&row.11) {
-            cached.clone()
+        let fk = resolve_fav_key_cached(&row.11);
+        let prog_fk = if fk.is_empty() {
+            row.11.trim().to_lowercase()
         } else {
-            let (_, fk, _) = compute_fav_key(&row.11);
-            let effective = if fk.is_empty() {
-                row.11.trim().to_lowercase()
-            } else {
-                fk
-            };
-            prog_fav_cache.insert(row.11.clone(), effective.clone());
-            effective
+            fk
         };
         let Some(matched_title) = fav_keys_map.get(&prog_fk) else {
             continue;

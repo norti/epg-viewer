@@ -21,7 +21,8 @@ semver = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "json", "multipart", "query", "form", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "gzip", "json", "multipart", "query", "form", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rand = "0.8"
 zeroize = { version = "1.9", features = ["derive"] }
 flate2 = "1.1"
@@ -36,6 +37,9 @@ strsim = "0.11"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-root-certs = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [

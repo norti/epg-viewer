@@ -142,6 +142,112 @@ pub(crate) fn read_cached_image_url(conn: &Connection, url: &str) -> Option<Stri
     .map(|sha| image_protocol_url(&sha))
 }
 
+#[cfg(target_os = "android")]
+const MAX_EPGIMG_MEM_ENTRIES: usize = 64;
+#[cfg(not(target_os = "android"))]
+const MAX_EPGIMG_MEM_ENTRIES: usize = 512;
+
+#[cfg(target_os = "android")]
+const MAX_EPGIMG_MEM_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const MAX_EPGIMG_MEM_BYTES: usize = 12 * 1024 * 1024;
+
+#[cfg(target_os = "android")]
+const MAX_EPGIMG_ITEM_BYTES: usize = 256 * 1024;
+#[cfg(not(target_os = "android"))]
+const MAX_EPGIMG_ITEM_BYTES: usize = 512 * 1024;
+
+struct EpgImgMemCache {
+    entries: HashMap<String, (u64, std::sync::Arc<(String, Vec<u8>)>)>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl EpgImgMemCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, sha256: &str) -> Option<std::sync::Arc<(String, Vec<u8>)>> {
+        let next_tick = self.tick.wrapping_add(1);
+        if let Some((last_used, val)) = self.entries.get_mut(sha256) {
+            self.tick = next_tick;
+            *last_used = next_tick;
+            return Some(std::sync::Arc::clone(val));
+        }
+        None
+    }
+
+    fn insert(&mut self, sha256: String, mime: String, bytes: Vec<u8>) -> std::sync::Arc<(String, Vec<u8>)> {
+        let item_bytes = bytes.len();
+        let val = std::sync::Arc::new((mime, bytes));
+        if item_bytes > MAX_EPGIMG_ITEM_BYTES {
+            return val;
+        }
+        if let Some((_, prev)) = self.entries.remove(&sha256) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.1.len());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_EPGIMG_MEM_ENTRIES
+                || self.total_bytes.saturating_add(item_bytes) > MAX_EPGIMG_MEM_BYTES)
+        {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some((_, evicted)) = self.entries.remove(&oldest_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.1.len());
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(item_bytes);
+        self.entries.insert(sha256, (self.tick, std::sync::Arc::clone(&val)));
+        val
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
+static EPGIMG_MEM_CACHE: LazyLock<std::sync::Mutex<EpgImgMemCache>> =
+    LazyLock::new(|| std::sync::Mutex::new(EpgImgMemCache::new()));
+
+pub(crate) fn epgimg_mem_get(sha256: &str) -> Option<std::sync::Arc<(String, Vec<u8>)>> {
+    EPGIMG_MEM_CACHE
+        .lock()
+        .ok()
+        .and_then(|mut c| c.get(sha256))
+}
+
+pub(crate) fn epgimg_mem_insert(
+    sha256: String,
+    mime: String,
+    bytes: Vec<u8>,
+) -> std::sync::Arc<(String, Vec<u8>)> {
+    if let Ok(mut c) = EPGIMG_MEM_CACHE.lock() {
+        c.insert(sha256, mime, bytes)
+    } else {
+        std::sync::Arc::new((mime, bytes))
+    }
+}
+
+pub(crate) fn epgimg_mem_clear() {
+    if let Ok(mut c) = EPGIMG_MEM_CACHE.lock() {
+        c.clear();
+    }
+}
+
 pub(crate) fn read_image_bytes_by_sha256(conn: &Connection, sha256: &str) -> Option<(String, Vec<u8>)> {
     conn.query_row(
         "SELECT mime_type, data FROM images WHERE sha256 = ?1",
@@ -1122,6 +1228,9 @@ pub(crate) fn deduplicate_logos_inner(conn: &Connection) -> Result<Deduplication
         "DELETE FROM images_db.images WHERE id NOT IN (SELECT DISTINCT image_id FROM images_db.image_urls)",
         [],
     ).unwrap_or(0);
+    if removed_images > 0 {
+        epgimg_mem_clear();
+    }
 
     let _ = conn.execute("VACUUM images_db", []);
 
@@ -1238,6 +1347,7 @@ pub(crate) fn clear_logo_cache_in_conn(conn: &Connection) -> Result<usize, Strin
         [],
     )
     .map_err(|e| e.to_string())?;
+    epgimg_mem_clear();
     checkpoint_wal_truncate(conn);
     conn.execute("VACUUM images_db", [])
         .map_err(|e| format!("images.db VACUUM hiba: {}", e))?;
@@ -1263,6 +1373,7 @@ pub(crate) fn clear_poster_cache_in_conn(conn: &Connection) -> Result<usize, Str
         [],
     )
     .map_err(|e| e.to_string())?;
+    epgimg_mem_clear();
     checkpoint_wal_truncate(conn);
     conn.execute("VACUUM images_db", [])
         .map_err(|e| format!("images.db VACUUM hiba: {}", e))?;
@@ -1277,6 +1388,7 @@ pub(crate) fn clear_all_image_cache_in_conn(conn: &Connection) -> Result<(), Str
         .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM images_db.failed_logo_cache", [])
         .map_err(|e| e.to_string())?;
+    epgimg_mem_clear();
     checkpoint_wal_truncate(conn);
     conn.execute("VACUUM images_db", [])
         .map_err(|e| format!("images.db VACUUM hiba: {}", e))?;

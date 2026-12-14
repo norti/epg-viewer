@@ -349,7 +349,7 @@ pub async fn trakt_get_cached(
     .await
 }
 
-async fn resolve_trakt_config(state: &AppState) -> (bool, String) {
+pub(crate) async fn resolve_trakt_config(state: &AppState) -> (bool, String) {
     if let Some(cfg) = state
         .trakt
         .cached_config

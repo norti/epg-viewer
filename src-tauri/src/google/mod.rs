@@ -46,7 +46,7 @@ pub struct GoogleState {
 impl GoogleState {
     pub fn new() -> Self {
         let ua = format!("EPGViewer/{}", env!("CARGO_PKG_VERSION"));
-        let client = reqwest::Client::builder()
+        let client = crate::new_http_client_builder()
             .user_agent(ua)
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::limited(5))

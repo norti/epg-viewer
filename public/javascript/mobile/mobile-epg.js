@@ -41,6 +41,8 @@ import {
 import { hidePosterZoom, closeFixOverlay } from "../tmdb/tmdb.js";
 import { openMobileChannelSheet } from "./mobile-channel-sheet.js";
 
+const MOBILE_JUMP_FLASH_DURATION_MS = 10000;
+
 const mobileEpgState = {
   channels: [],
   activeChannelId: null,
@@ -54,8 +56,32 @@ const mobileEpgState = {
   swipeBound: false,
   nowTimer: null,
   jumpFlashTarget: null,
+  jumpFlashTimer: null,
   pendingSlideDir: 0,
 };
+
+function clearMobileJumpFlash() {
+  if (mobileEpgState.jumpFlashTimer !== null) {
+    clearTimeout(mobileEpgState.jumpFlashTimer);
+    mobileEpgState.jumpFlashTimer = null;
+  }
+  mobileEpgState.jumpFlashTarget = null;
+  document
+    .querySelectorAll("#mobileEpgStage .mobile-prog-card.trakt-jump-flash")
+    .forEach((el) => el.classList.remove("trakt-jump-flash"));
+}
+
+function setMobileJumpFlash(target) {
+  clearMobileJumpFlash();
+  if (!target) return;
+  mobileEpgState.jumpFlashTarget = {
+    ...target,
+    expiresAt: Date.now() + MOBILE_JUMP_FLASH_DURATION_MS,
+  };
+  mobileEpgState.jumpFlashTimer = setTimeout(() => {
+    clearMobileJumpFlash();
+  }, MOBILE_JUMP_FLASH_DURATION_MS);
+}
 
 function getVisibleChannels() {
   return mobileEpgState.channels.filter((c) => !c.isHidden);
@@ -685,7 +711,11 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
     const epgKey = buildCalendarEpgKey(progSourceId, progChannelId, prog.start);
     const isGoogleCal = isOnGoogleCalendar(epgKey);
     const isActual = prog.start <= now && prog.stop > now;
-    const jf = mobileEpgState.jumpFlashTarget;
+    let jf = mobileEpgState.jumpFlashTarget;
+    if (jf && jf.expiresAt && Date.now() >= jf.expiresAt) {
+      clearMobileJumpFlash();
+      jf = null;
+    }
     const isJumpFlash =
       !!jf &&
       jf.sourceId === progSourceId &&
@@ -908,6 +938,11 @@ function ensureMobileStageDelegation(stage) {
 
     const progCard = e.target.closest(".mobile-prog-card");
     if (progCard && progCard._mobileProgData) {
+      if (progCard.classList.contains("trakt-jump-flash")) {
+        e.stopPropagation();
+        clearMobileJumpFlash();
+        return;
+      }
       const { prog, channel, progSourceId, progChannelId, startStr, stopStr } =
         progCard._mobileProgData;
       const srcObj = state.sources.find((s) => s.id === progSourceId);
@@ -1180,10 +1215,7 @@ export async function jumpMobileToEpgAiring(airing) {
   await new Promise((resolve) => requestAnimationFrame(resolve));
 
   try {
-    mobileEpgState.jumpFlashTarget = null;
-    document
-      .querySelectorAll("#mobileEpgStage .mobile-prog-card.trakt-jump-flash")
-      .forEach((el) => el.classList.remove("trakt-jump-flash"));
+    clearMobileJumpFlash();
 
     const startDate = airing.startTs
       ? new Date(airing.startTs * 1000)
@@ -1259,12 +1291,12 @@ export async function jumpMobileToEpgAiring(airing) {
       if (targetCard) {
         const md = targetCard._mobileProgData;
         if (md?.prog) {
-          mobileEpgState.jumpFlashTarget = {
+          setMobileJumpFlash({
             sourceId: md.progSourceId,
             channelId: md.progChannelId,
             title: md.prog.title,
             startMs: md.prog.start.getTime(),
-          };
+          });
         }
         targetCard.classList.remove("trakt-jump-flash");
         void targetCard.offsetWidth;

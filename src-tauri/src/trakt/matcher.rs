@@ -492,6 +492,91 @@ pub fn check_title_against_index(
     find_matching_watchlist_ref(conn, index, raw_title).is_some()
 }
 
+/// Evaluates a pre-filtered list of `(raw_title, clean, year_hint, cache_key, norm)` candidates
+/// that already matched `index.lookup(&norm)` using a single batched `tmdb_cache` SQL query.
+/// Produces identical boolean results to calling `check_title_against_index` per title.
+pub(crate) fn evaluate_indexed_candidates_batch(
+    conn: &Connection,
+    index: &TitleIndex,
+    candidates: &[(String, String, Option<u32>, String, String)],
+) -> Vec<(String, bool)> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut query_keys_set: HashSet<&str> = HashSet::with_capacity(candidates.len() * 2);
+    for (_, clean, _, cache_key, _) in candidates {
+        query_keys_set.insert(cache_key.as_str());
+        query_keys_set.insert(clean.as_str());
+    }
+    let query_keys: Vec<&str> = query_keys_set.into_iter().collect();
+
+    // Best tmdb_cache row per `query_title`: (is_manual, is_hu, updated_at, tmdb_id, media_type)
+    type BestRow = (i64, u8, String, Option<i64>, Option<String>);
+    let mut best_by_query: HashMap<String, BestRow> = HashMap::new();
+
+    if let Ok(json_keys) = serde_json::to_string(&query_keys) {
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT query_title, tmdb_id, media_type, COALESCE(is_manual, 0), COALESCE(lang, ''), COALESCE(updated_at, '')
+             FROM tmdb_cache
+             WHERE query_title IN (SELECT DISTINCT value FROM json_each(?1))
+               AND NOT (media_type = 'none' AND is_manual = 0 AND updated_at < datetime('now', 'localtime', '-7 days'))",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![json_keys], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for (qt, tmdb_id, media_type, is_manual, lang, updated_at) in rows.flatten() {
+                    let is_hu: u8 = if lang == "hu-HU" { 1 } else { 0 };
+                    let replace = match best_by_query.get(&qt) {
+                        None => true,
+                        Some(prev) => {
+                            (is_manual, is_hu, updated_at.as_str())
+                                > (prev.0, prev.1, prev.2.as_str())
+                        }
+                    };
+                    if replace {
+                        best_by_query.insert(qt, (is_manual, is_hu, updated_at, tmdb_id, media_type));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(candidates.len());
+    for (raw_title, clean, year_hint, cache_key, norm) in candidates {
+        let Some(refs) = index.lookup(norm) else {
+            out.push((raw_title.clone(), false));
+            continue;
+        };
+        let tmdb_row = best_by_query
+            .get(cache_key)
+            .or_else(|| best_by_query.get(clean));
+        let is_match = if let Some((_, _, _, tmdb_id_opt, media_type_opt)) = tmdb_row {
+            if media_type_opt.as_deref() == Some("none") || tmdb_id_opt.is_none() {
+                false
+            } else if let Some(cache_tmdb_id) = tmdb_id_opt {
+                refs.iter().any(|r| r.tmdb_id == Some(*cache_tmdb_id))
+            } else {
+                false
+            }
+        } else {
+            refs.iter().any(|r| match (*year_hint, r.year) {
+                (Some(yh), Some(wy)) => (yh as i64 - wy).abs() <= 1,
+                _ => true,
+            })
+        };
+        out.push((raw_title.clone(), is_match));
+    }
+    out
+}
+
 pub async fn match_titles_for_state(
     state: &AppState,
     raw_titles: &[String],
@@ -500,17 +585,16 @@ pub async fn match_titles_for_state(
         return HashSet::new();
     }
 
-    {
+    let idx_arc = {
         let idx = state.trakt.title_index.read().await;
         if idx.is_empty() {
             return HashSet::new();
         }
-    }
+        std::sync::Arc::clone(&*idx)
+    };
 
-    let enabled = state
-        .run_ro(|conn| Ok(crate::trakt::is_trakt_enabled(conn)))
-        .await
-        .unwrap_or(false);
+    // Use in-memory cached Trakt config (invalidated on settings change) to avoid a SQLite RO hop on every scroll batch.
+    let (enabled, _) = crate::trakt::client::resolve_trakt_config(state).await;
     if !enabled {
         return HashSet::new();
     }
@@ -540,31 +624,32 @@ pub async fn match_titles_for_state(
         return matched;
     }
 
-    let idx_arc = {
-        let idx = state.trakt.title_index.read().await;
-        if idx.is_empty() {
-            return HashSet::new();
+    // Fast in-memory pre-filter against TitleIndex: titles not in the index never need a SQLite tmdb_cache query.
+    let mut computed: Vec<(String, bool)> = Vec::with_capacity(uncached.len());
+    let mut db_candidates: Vec<(String, String, Option<u32>, String, String)> = Vec::new();
+    for t in uncached {
+        let (clean, year_hint, cache_key) = crate::tmdb_cache_query_key(&t);
+        let norm = normalise_for_match(&clean);
+        if norm.is_empty() || idx_arc.lookup(&norm).is_none() {
+            computed.push((t, false));
+        } else {
+            db_candidates.push((t, clean, year_hint, cache_key, norm));
         }
-        std::sync::Arc::clone(&*idx)
-    };
-    let uncached_owned = uncached;
-    let computed: Vec<(String, bool)> = state
-        .run_ro(move |conn| {
-            let out = uncached_owned
-                .into_iter()
-                .map(|t| {
-                    let is_match = check_title_against_index(conn, &idx_arc, &t);
-                    (t, is_match)
-                })
-                .collect();
-            Ok(out)
-        })
-        .await
-        .unwrap_or_default();
+    }
 
-    for (t, is_match) in &computed {
-        if *is_match {
-            matched.insert(t.clone());
+    if !db_candidates.is_empty() {
+        let idx_for_db = std::sync::Arc::clone(&idx_arc);
+        let db_results: Vec<(String, bool)> = state
+            .run_ro(move |conn| {
+                Ok(evaluate_indexed_candidates_batch(conn, &idx_for_db, &db_candidates))
+            })
+            .await
+            .unwrap_or_default();
+        for (t, is_match) in db_results {
+            if is_match {
+                matched.insert(t.clone());
+            }
+            computed.push((t, is_match));
         }
     }
 
@@ -665,5 +750,57 @@ mod tests {
             [],
         ).unwrap();
         assert!(check_title_against_index(&conn, &idx, "Dűne"));
+    }
+
+    #[test]
+    fn test_evaluate_indexed_candidates_batch_parity_with_single() {
+        let conn = setup_test_db();
+        conn.execute(
+            "INSERT INTO trakt_watchlist_cache (trakt_id, media_type, title, title_hu, aliases_json, year, tmdb_id, poster_path, listed_at, updated_at)
+             VALUES
+               (100, 'movie', 'Dune', 'Dűne', '[]', 2021, 438631, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               (101, 'show', 'Dark', 'Sötétség', '[]', 2017, 70523, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tmdb_cache (query_title, lang, tmdb_id, media_type, is_manual, updated_at) VALUES
+               ('Dűne', 'hu-HU', 841, 'movie', 0, '2026-11-25 10:00:00'),
+               ('Dűne', 'en-US', 438631, 'movie', 1, '2026-11-25 09:00:00'),
+               ('Dűne (1984)', 'hu-HU', 841, 'movie', 0, '2026-11-25 10:00:00'),
+               ('Sötétség', 'hu-HU', NULL, 'none', 1, '2020-01-01 00:00:00')",
+            [],
+        )
+        .unwrap();
+
+        let idx = TitleIndex::build_from_db(&conn).unwrap();
+        let raw_titles = vec![
+            "Dűne".to_string(),
+            "Dűne (1984)".to_string(),
+            "Dűne (2021)".to_string(),
+            "Sötétség".to_string(),
+            "Dark (2017)".to_string(),
+            "Dark (1999)".to_string(),
+        ];
+
+        let candidates: Vec<(String, String, Option<u32>, String, String)> = raw_titles
+            .iter()
+            .map(|t| {
+                let (clean, year_hint, cache_key) = crate::tmdb_cache_query_key(t);
+                let norm = normalise_for_match(&clean);
+                (t.clone(), clean, year_hint, cache_key, norm)
+            })
+            .collect();
+
+        let batch_res = evaluate_indexed_candidates_batch(&conn, &idx, &candidates);
+        assert_eq!(batch_res.len(), raw_titles.len());
+        for (title, batch_hit) in batch_res {
+            let single_hit = check_title_against_index(&conn, &idx, &title);
+            assert_eq!(
+                batch_hit, single_hit,
+                "Batch/single parity mismatch for title: {}",
+                title
+            );
+        }
     }
 }

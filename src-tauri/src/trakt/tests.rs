@@ -19,8 +19,8 @@ pub(crate) fn make_test_state(api_base: String, auth_base: String) -> AppState {
     let conn = Connection::open_in_memory().unwrap();
     run_migrations(&conn, None).unwrap();
     let trakt = TraktState::with_bases(&conn, api_base, auth_base);
-    let http = reqwest::Client::new();
-    let http_epg = reqwest::Client::new();
+    let http = crate::new_http_client_builder().build().unwrap();
+    let http_epg = crate::new_http_client_builder().build().unwrap();
     AppState {
         data_dir: std::path::PathBuf::new(),
         db: Mutex::new(conn),

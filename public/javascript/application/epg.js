@@ -52,11 +52,18 @@ import {
   getGoogleCalendarIconSvg,
 } from "../google/google-calendar-utils.js";
 
-const OVERSCAN = 4;
-const CHUNK_SIZE = 25;
+const OVERSCAN = 2;
+const UNMOUNT_MARGIN = 4;
+const CHUNK_SIZE = 40;
 const MAX_CACHED_EPG_SOURCES = 5;
-const MAX_WINDOW_CACHE_ENTRIES = 280;
+const MAX_WINDOW_CACHE_ENTRIES = 2000;
 const MAX_SINGLE_CHANNEL_CACHE = 10;
+const MAX_DETACHED_WRAPPER_CACHE = 80;
+const MOUNT_FRAME_BUDGET_MS = 6;
+const MAX_PREWARM_CHANNELS = 400;
+const PREWARM_INITIAL_DELAY_MS = 300;
+const JUMP_FLASH_DURATION_MS = 10000;
+const SCROLL_IDLE_MS = 120;
 
 export function parseEPGDate(str, manualOffsetHours = 0) {
   if (!str || typeof str !== "string") return new Date(NaN);
@@ -189,16 +196,41 @@ let searchSeq = 0;
 let phase2SearchTimer = null;
 let pinnedDragChannelId = null;
 let activeJumpFlashTarget = null;
+let jumpFlashTimer = null;
 
 function clearActiveJumpFlash() {
+  if (jumpFlashTimer !== null) {
+    clearTimeout(jumpFlashTimer);
+    jumpFlashTimer = null;
+  }
   activeJumpFlashTarget = null;
+  clearDetachedWrapperCache();
   document
     .querySelectorAll("#channelsContainer .programme.trakt-jump-flash")
     .forEach((el) => el.classList.remove("trakt-jump-flash"));
 }
 
+function setActiveJumpFlash(target) {
+  clearActiveJumpFlash();
+  if (!target) return;
+  activeJumpFlashTarget = {
+    ...target,
+    expiresAt: Date.now() + JUMP_FLASH_DURATION_MS,
+  };
+  jumpFlashTimer = setTimeout(() => {
+    clearActiveJumpFlash();
+  }, JUMP_FLASH_DURATION_MS);
+}
+
 function isJumpFlashTarget(progSourceId, progChannelId, prog) {
   if (!activeJumpFlashTarget || !prog?.start) return false;
+  if (
+    activeJumpFlashTarget.expiresAt &&
+    Date.now() >= activeJumpFlashTarget.expiresAt
+  ) {
+    clearActiveJumpFlash();
+    return false;
+  }
   return (
     activeJumpFlashTarget.sourceId === progSourceId &&
     activeJumpFlashTarget.channelId === progChannelId &&
@@ -211,6 +243,21 @@ const sourceMetaCache = new Map();
 const windowProgramCache = new Map();
 const singleChannelProgCache = new Map();
 const inflightChunks = new Map();
+const detachedWrapperCache = new Map();
+
+function clearDetachedWrapperCache() {
+  detachedWrapperCache.clear();
+}
+
+function getDetachedWrapperKey(sourceId, dateStr, channelId) {
+  return `${sourceId}|${dateStr}|${virtualState.isHorizontal ? "H" : "V"}|${virtualState.minuteScale}|${state.currentMinuteHeight}|${channelId}`;
+}
+
+function formatTimeHHMM(date) {
+  const h = date.getHours();
+  const m = date.getMinutes();
+  return `${h < 10 ? "0" : ""}${h}:${m < 10 ? "0" : ""}${m}`;
+}
 
 let gridSearchState = {
   query: "",
@@ -233,10 +280,63 @@ let virtualState = {
   dayStartTs: 0,
   dayEndTs: 0,
   dateStr: "",
-  lastStartIdx: 0,
+  lastStartIdx: -1,
+  lastEndIdx: -1,
+  lastRawStart: 0,
+  lastRawEnd: 0,
+  lastPinnedId: null,
+  viewportExtent: 0,
+  containerOffset: 0,
+  pendingMountIds: [],
+  pendingMountSet: new Set(),
+  pendingPopulateIds: [],
+  pendingPopulateSet: new Set(),
+  mountFlushRafId: null,
+  prewarmTimerId: null,
+  prewarmIdleId: null,
   scrollRafId: null,
+  scrollIdleTimer: null,
+  isScrollingClassActive: false,
   scrollListenerAttached: false,
+  resizeObserverAttached: false,
 };
+
+function cancelPendingMountFlush() {
+  if (virtualState.mountFlushRafId !== null) {
+    cancelAnimationFrame(virtualState.mountFlushRafId);
+    virtualState.mountFlushRafId = null;
+  }
+  virtualState.pendingMountIds = [];
+  virtualState.pendingMountSet.clear();
+  virtualState.pendingPopulateIds = [];
+  virtualState.pendingPopulateSet.clear();
+}
+
+function cancelDayPrewarm() {
+  if (virtualState.prewarmTimerId !== null) {
+    clearTimeout(virtualState.prewarmTimerId);
+    virtualState.prewarmTimerId = null;
+  }
+  if (virtualState.prewarmIdleId !== null) {
+    if (typeof cancelIdleCallback === "function") {
+      cancelIdleCallback(virtualState.prewarmIdleId);
+    } else {
+      clearTimeout(virtualState.prewarmIdleId);
+    }
+    virtualState.prewarmIdleId = null;
+  }
+}
+
+function syncVirtualViewportMetrics(viewport, channelsContainer) {
+  if (!viewport || !channelsContainer) return;
+  const isHorizontal = virtualState.isHorizontal;
+  virtualState.containerOffset = isHorizontal
+    ? channelsContainer.offsetTop || 0
+    : channelsContainer.offsetLeft || 0;
+  virtualState.viewportExtent = isHorizontal
+    ? viewport.clientHeight || 600
+    : viewport.clientWidth || 900;
+}
 
 function precomputeChannelSearchFields(channels) {
   for (const ch of channels || []) {
@@ -264,6 +364,8 @@ function getLruEntry(map, key) {
 
 export function invalidateEpgSourceCache(sourceId = null) {
   cacheInvalidationGen += 1;
+  cancelDayPrewarm();
+  clearDetachedWrapperCache();
   invalidateMobileEpgCache(sourceId);
   if (!sourceId) {
     sourceMetaCache.clear();
@@ -738,8 +840,8 @@ function createProgrammeCardElement(prog, channel, opts) {
     progEl.style.height = `${Math.max(16, durationMin * state.currentMinuteHeight - 1)}px`;
   }
 
-  const startStr = prog.start.toTimeString().substring(0, 5);
-  const stopStr = prog.stop.toTimeString().substring(0, 5);
+  const startStr = prog._startStr || formatTimeHHMM(prog.start);
+  const stopStr = prog._stopStr || formatTimeHHMM(prog.stop);
 
   progEl._progData = {
     prog,
@@ -773,7 +875,7 @@ function createProgrammeCardElement(prog, channel, opts) {
     <div class="prog-header">
       <span class="start-badge">${startStr}</span>
       <span class="prog-title" title="${escapeHtml(prog.title)}">${escapeHtml(prog.title)}</span>
-      <span class="fav-star ${isFav ? "active" : ""}">${iconHtml(isFav ? "star-filled" : "star", 15)}</span>
+      <span class="fav-star ${isFav ? "active" : ""}"></span>
     </div>
     ${prog.desc ? `<div class="prog-desc">${escapeHtml(prog.desc)}</div>` : ""}
     ${cornerBadgesHtml}
@@ -1166,38 +1268,279 @@ function getWindowCacheKey(sourceId, dateStr, channelId) {
   return `${sourceId}|${dateStr}|${channelId}`;
 }
 
-function populateChannelGridTrack(grid, channel, progs) {
-  grid.innerHTML = "";
-  const now = new Date();
+function populateChannelGridTrack(grid, channel, progs, wrapper = null) {
+  if (!progs || progs.length === 0) {
+    grid.innerHTML = "";
+    if (wrapper) wrapper._hasPopulatedProgs = true;
+    return;
+  }
+  const nowMs = Date.now();
+  const todayDayNum = new Date(nowMs).getDate();
   const matchedTitles =
     gridSearchState.query && gridSearchState.matchedTitleSet
       ? gridSearchState.matchedTitleSet
       : null;
 
-  const frag = document.createDocumentFragment();
-  for (const prog of progs) {
+  const dayStart = virtualState.dayStart;
+  const totalMinutes = virtualState.totalMinutes;
+  const isHorizontal = virtualState.isHorizontal;
+  const minuteScale = virtualState.minuteScale;
+  const minuteHeight = state.currentMinuteHeight;
+  const fallbackSourceId = channel?.sourceId || state.currentSourceId;
+  const fallbackChannelId = channel?.id;
+
+  let traktBadgeIcon = null;
+  let traktTooltipEsc = null;
+  let gcalIcon = null;
+  let gcalTooltipEsc = null;
+
+  const htmlParts = [];
+  const metaList = [];
+
+  for (let i = 0; i < progs.length; i++) {
+    const prog = progs[i];
+    if (!prog?.start || !prog?.stop) continue;
+    const startMs = prog.start.getTime();
+    const stopMs = prog.stop.getTime();
+    if (Number.isNaN(startMs) || Number.isNaN(stopMs)) continue;
+
+    const { startDiffMin, durationMin } = computeProgrammeSpanMinutes(
+      prog.start,
+      prog.stop,
+      dayStart,
+      totalMinutes,
+    );
+    if (durationMin <= 0) continue;
+
+    const isFav = isProgrammeFavorite(prog.title, prog.favKey);
+    const isTrakt = !!prog.isTraktWatchlist;
+    const progSourceId = prog.sourceId || fallbackSourceId;
+    const progChannelId = fallbackChannelId || prog.channel;
+    const epgKey = buildCalendarEpgKey(progSourceId, progChannelId, prog.start);
+    const isGoogleCal = isOnGoogleCalendar(epgKey);
+    const isActual = startMs <= nowMs && stopMs > nowMs;
     const isHighlight = matchedTitles ? matchedTitles.has(prog.title) : false;
-    const progEl = createProgrammeCardElement(prog, channel, {
-      dayStart: virtualState.dayStart,
-      dayEnd: virtualState.dayEnd,
-      totalMinutes: virtualState.totalMinutes,
-      isHorizontal: virtualState.isHorizontal,
-      minuteScale: virtualState.minuteScale,
-      now,
-      isHighlight,
-    });
-    if (progEl) {
-      frag.appendChild(progEl);
+    const isJumpFlash = isJumpFlashTarget(progSourceId, progChannelId, prog);
+    const startStr = prog._startStr || formatTimeHHMM(prog.start);
+    const stopStr = prog._stopStr || formatTimeHHMM(prog.stop);
+
+    const styleAttr = isHorizontal
+      ? `left:${startDiffMin * minuteScale}px;width:${Math.max(20, durationMin * minuteScale - 1)}px`
+      : `top:${startDiffMin * minuteHeight}px;height:${Math.max(16, durationMin * minuteHeight - 1)}px`;
+
+    let cls = "programme";
+    if (isFav) cls += " favorite";
+    if (isTrakt) cls += " trakt-watchlist";
+    if (isHighlight) cls += " highlight";
+    if (isActual) cls += " actual";
+    if (isJumpFlash) cls += " trakt-jump-flash";
+
+    let cornerBadgesHtml = "";
+    if (isGoogleCal || isTrakt) {
+      let inner = "";
+      if (isGoogleCal) {
+        if (gcalIcon === null) {
+          gcalIcon = getGoogleCalendarIconSvg(todayDayNum, 12);
+          gcalTooltipEsc = escapeHtml(t("google_calendar_epg_tooltip"));
+        }
+        inner += `<span class="google-cal-epg-badge" title="${gcalTooltipEsc}">${gcalIcon}</span>`;
+      }
+      if (isTrakt) {
+        if (traktBadgeIcon === null) {
+          traktBadgeIcon = iconHtml("trakt-epg-badge", 12);
+          traktTooltipEsc = escapeHtml(t("trakt_on_watchlist_tooltip"));
+        }
+        inner += `<span class="trakt-epg-badge" title="${traktTooltipEsc}">${traktBadgeIcon}</span>`;
+      }
+      cornerBadgesHtml = `<div class="prog-corner-badges">${inner}</div>`;
     }
+
+    const escTitle = escapeHtml(prog.title);
+    const descHtml = prog.desc ? `<div class="prog-desc">${escapeHtml(prog.desc)}</div>` : "";
+
+    htmlParts.push(
+      `<div class="${cls}" style="${styleAttr}" data-rendered="true"><div class="prog-header"><span class="start-badge">${startStr}</span><span class="prog-title" title="${escTitle}">${escTitle}</span><span class="fav-star${isFav ? " active" : ""}"></span></div>${descHtml}${cornerBadgesHtml}</div>`,
+    );
+
+    metaList.push({
+      prog,
+      channel,
+      progSourceId,
+      progChannelId,
+      epgKey,
+      isFav,
+      isTrakt,
+      isGoogleCal,
+      isHighlight,
+      isActual,
+      startStr,
+      stopStr,
+    });
   }
-  grid.appendChild(frag);
+
+  grid.innerHTML = htmlParts.join("");
+  const children = grid.children;
+  for (let i = 0; i < metaList.length && i < children.length; i++) {
+    children[i]._progData = metaList[i];
+  }
+  if (wrapper) wrapper._hasPopulatedProgs = true;
 }
 
-async function fetchWindowBatch(channelIds, epoch) {
+function buildChannelWrapperElement(channel, idx, cachedProgs, missingIds) {
+  const isHorizontal = virtualState.isHorizontal;
+  const unitSize = virtualState.unitSize;
+  const sourceId = state.currentSourceId;
+  const dateStr = virtualState.dateStr;
+
+  const detachedKey = getDetachedWrapperKey(sourceId, dateStr, channel.id);
+  const detached = detachedWrapperCache.get(detachedKey);
+  if (detached) {
+    detachedWrapperCache.delete(detachedKey);
+    if (detached._vIdx !== idx) {
+      detached._vIdx = idx;
+      if (isHorizontal) {
+        detached.style.top = `${idx * unitSize}px`;
+      } else {
+        detached.style.left = `${idx * unitSize}px`;
+      }
+    }
+    return detached;
+  }
+
+  const wrapper = document.createElement("div");
+  wrapper.className = isHorizontal
+    ? "channel-row-wrapper virtual-row"
+    : "channel-column-wrapper virtual-col";
+  wrapper.dataset.channelId = channel.id;
+  wrapper._vIdx = idx;
+  if (isHorizontal) {
+    wrapper.style.top = `${idx * unitSize}px`;
+    wrapper.style.height = `${unitSize}px`;
+  } else {
+    wrapper.style.left = `${idx * unitSize}px`;
+    wrapper.style.width = `${unitSize}px`;
+  }
+
+  const headerItem = buildChannelHeaderElement(channel, isHorizontal);
+  setupMainHeaderPointerDrag(headerItem, wrapper, channel.id);
+  wrapper.appendChild(headerItem);
+
+  const grid = document.createElement("div");
+  grid.className = isHorizontal ? "channel-row-programmes" : "programme-grid";
+  wrapper._gridEl = grid;
+  wrapper._hasPopulatedProgs = false;
+  if (cachedProgs) {
+    populateChannelGridTrack(grid, channel, cachedProgs, wrapper);
+  } else {
+    grid.innerHTML = '<div class="channel-loading-skeleton"></div>';
+    if (missingIds) missingIds.push(channel.id);
+  }
+  wrapper.appendChild(grid);
+  return wrapper;
+}
+
+function scheduleMountFlush(epoch) {
+  if (virtualState.mountFlushRafId !== null) return;
+  virtualState.mountFlushRafId = requestAnimationFrame(() => {
+    virtualState.mountFlushRafId = null;
+    flushPendingMounts(epoch);
+  });
+}
+
+function flushPendingMounts(epoch) {
+  if (
+    epoch !== renderEpoch ||
+    state.activeSingleChannelId ||
+    !virtualState.canvasEl
+  ) {
+    cancelPendingMountFlush();
+    return;
+  }
+
+  const sourceId = state.currentSourceId;
+  const dateStr = virtualState.dateStr;
+  const frameStart = performance.now();
+  const frag = document.createDocumentFragment();
+  const missingIds = [];
+  let workDone = 0;
+
+  // 1. Populate mounted skeleton wrappers whose data arrived
+  while (virtualState.pendingPopulateIds.length > 0) {
+    if (workDone > 0 && performance.now() - frameStart >= MOUNT_FRAME_BUDGET_MS) {
+      break;
+    }
+    const cid = virtualState.pendingPopulateIds.shift();
+    virtualState.pendingPopulateSet.delete(cid);
+    const wrapper = virtualState.mountedWrappers.get(cid);
+    if (!wrapper || !wrapper.isConnected || wrapper._hasPopulatedProgs) continue;
+    const cacheKey = getWindowCacheKey(sourceId, dateStr, cid);
+    const progs = getLruEntry(windowProgramCache, cacheKey);
+    if (!progs) continue;
+    const idx = virtualState.channelIdxById.get(cid);
+    const ch = idx !== undefined ? virtualState.channels[idx] : null;
+    const grid =
+      wrapper._gridEl ||
+      wrapper.querySelector(
+        virtualState.isHorizontal ? ".channel-row-programmes" : ".programme-grid",
+      );
+    if (grid && ch) {
+      populateChannelGridTrack(grid, ch, progs, wrapper);
+      workDone++;
+    }
+  }
+
+  // 2. Mount pending wrappers (visible channels prioritized before overscan)
+  while (virtualState.pendingMountIds.length > 0) {
+    if (workDone > 0 && performance.now() - frameStart >= MOUNT_FRAME_BUDGET_MS) {
+      break;
+    }
+    const entry = virtualState.pendingMountIds.shift();
+    virtualState.pendingMountSet.delete(entry.channelId);
+    if (virtualState.mountedWrappers.has(entry.channelId)) continue;
+    const idx = virtualState.channelIdxById.get(entry.channelId);
+    if (idx === undefined) continue;
+    if (
+      idx < virtualState.lastStartIdx ||
+      idx > virtualState.lastEndIdx
+    ) {
+      if (entry.channelId !== pinnedDragChannelId) continue;
+    }
+    const channel = virtualState.channels[idx];
+    if (!channel) continue;
+    const cacheKey = getWindowCacheKey(sourceId, dateStr, channel.id);
+    const cachedProgs = getLruEntry(windowProgramCache, cacheKey);
+    const wrapper = buildChannelWrapperElement(channel, idx, cachedProgs, missingIds);
+    virtualState.mountedWrappers.set(channel.id, wrapper);
+    frag.appendChild(wrapper);
+    workDone++;
+  }
+
+  if (frag.childNodes.length > 0) {
+    virtualState.canvasEl.appendChild(frag);
+  }
+
+  if (missingIds.length > 0) {
+    const dedupIds = Array.from(new Set(missingIds));
+    fetchWindowBatch(dedupIds, epoch).catch((err) =>
+      console.error("[EPG] window batch error:", err),
+    );
+  }
+
+  if (
+    virtualState.pendingMountIds.length > 0 ||
+    virtualState.pendingPopulateIds.length > 0
+  ) {
+    scheduleMountFlush(epoch);
+  }
+}
+
+async function fetchWindowBatch(channelIds, epoch, options = {}) {
   if (!channelIds || channelIds.length === 0) return;
   const sourceId = state.currentSourceId;
   const dateStr = virtualState.dateStr;
   const { dayStartTs, dayEndTs } = virtualState;
+  const dataOnly = !!options.dataOnly;
+  const syncPopulate = !!options.syncPopulate;
 
   const batches = [];
   for (let i = 0; i < channelIds.length; i += CHUNK_SIZE) {
@@ -1233,14 +1576,18 @@ async function fetchWindowBatch(channelIds, epoch) {
             for (const r of rows || []) {
               const list = grouped.get(r.channelId);
               if (list) {
+                const startDate = new Date(r.startTs * 1000);
+                const stopDate = new Date(r.stopTs * 1000);
                 list.push({
                   id: r.id,
                   channel: r.channelId,
                   sourceId: r.sourceId,
                   startTs: r.startTs,
                   stopTs: r.stopTs,
-                  start: new Date(r.startTs * 1000),
-                  stop: new Date(r.stopTs * 1000),
+                  start: startDate,
+                  stop: stopDate,
+                  _startStr: formatTimeHHMM(startDate),
+                  _stopStr: formatTimeHHMM(stopDate),
                   title: r.title,
                   desc: r.desc || "",
                   descTruncated: !!r.descTruncated,
@@ -1274,26 +1621,142 @@ async function fetchWindowBatch(channelIds, epoch) {
         await Promise.all(waitPromises);
       }
 
-      if (epoch !== renderEpoch || state.currentSourceId !== sourceId || virtualState.dateStr !== dateStr) {
+      if (
+        dataOnly ||
+        epoch !== renderEpoch ||
+        state.currentSourceId !== sourceId ||
+        virtualState.dateStr !== dateStr
+      ) {
         return;
       }
 
+      if (syncPopulate) {
+        for (const cid of batchIds) {
+          const wrapper = virtualState.mountedWrappers.get(cid);
+          if (!wrapper || !wrapper.isConnected || wrapper._hasPopulatedProgs) continue;
+          const cacheKey = getWindowCacheKey(sourceId, dateStr, cid);
+          const progs = getLruEntry(windowProgramCache, cacheKey);
+          if (!progs) continue;
+          const ch = virtualState.channels[virtualState.channelIdxById.get(cid)];
+          const grid =
+            wrapper._gridEl ||
+            wrapper.querySelector(
+              virtualState.isHorizontal ? ".channel-row-programmes" : ".programme-grid",
+            );
+          if (grid && ch) {
+            populateChannelGridTrack(grid, ch, progs, wrapper);
+          }
+        }
+        return;
+      }
+
+      let queuedAny = false;
+      const visibleFirst = [];
+      const overscanLater = [];
       for (const cid of batchIds) {
         const wrapper = virtualState.mountedWrappers.get(cid);
-        if (!wrapper || !wrapper.isConnected) continue;
-        const cacheKey = getWindowCacheKey(sourceId, dateStr, cid);
-        const progs = getLruEntry(windowProgramCache, cacheKey);
-        if (!progs) continue;
-        const ch = virtualState.channels[virtualState.channelIdxById.get(cid)];
-        const grid = wrapper.querySelector(
-          virtualState.isHorizontal ? ".channel-row-programmes" : ".programme-grid",
-        );
-        if (grid && ch) {
-          populateChannelGridTrack(grid, ch, progs);
+        if (!wrapper || !wrapper.isConnected || wrapper._hasPopulatedProgs) continue;
+        if (virtualState.pendingPopulateSet.has(cid)) continue;
+        const idx = virtualState.channelIdxById.get(cid);
+        if (idx === undefined) continue;
+        virtualState.pendingPopulateSet.add(cid);
+        if (idx >= virtualState.lastRawStart && idx <= virtualState.lastRawEnd) {
+          visibleFirst.push(cid);
+        } else {
+          overscanLater.push(cid);
         }
+        queuedAny = true;
+      }
+      if (queuedAny) {
+        if (visibleFirst.length > 0) {
+          virtualState.pendingPopulateIds.unshift(...visibleFirst);
+        }
+        if (overscanLater.length > 0) {
+          virtualState.pendingPopulateIds.push(...overscanLater);
+        }
+        scheduleMountFlush(epoch);
       }
     }),
   );
+}
+
+function scheduleDayPrewarm(epoch) {
+  cancelDayPrewarm();
+  if (isAndroid() || state.activeSingleChannelId || gridSearchState.query) return;
+  const total = virtualState.channels.length;
+  if (total <= 0) return;
+
+  const sourceId = state.currentSourceId;
+  const dateStr = virtualState.dateStr;
+  const myCacheGen = cacheInvalidationGen;
+
+  // Build outward channel list capped at MAX_PREWARM_CHANNELS
+  const limit = Math.min(total, MAX_PREWARM_CHANNELS);
+  let cursor = 0;
+
+  const scheduleNextIdle = () => {
+    if (
+      epoch !== renderEpoch ||
+      myCacheGen !== cacheInvalidationGen ||
+      state.currentSourceId !== sourceId ||
+      virtualState.dateStr !== dateStr ||
+      state.activeSingleChannelId
+    ) {
+      return;
+    }
+
+    const runStep = async () => {
+      virtualState.prewarmIdleId = null;
+      if (
+        epoch !== renderEpoch ||
+        myCacheGen !== cacheInvalidationGen ||
+        state.currentSourceId !== sourceId ||
+        virtualState.dateStr !== dateStr ||
+        state.activeSingleChannelId
+      ) {
+        return;
+      }
+      // Pause pre-warming while user is actively scrolling
+      if (virtualState.isScrollingClassActive) {
+        virtualState.prewarmTimerId = setTimeout(() => {
+          virtualState.prewarmTimerId = null;
+          scheduleNextIdle();
+        }, SCROLL_IDLE_MS + 80);
+        return;
+      }
+
+      const batch = [];
+      while (cursor < limit && batch.length < CHUNK_SIZE) {
+        const ch = virtualState.channels[cursor++];
+        if (!ch) continue;
+        const k = getWindowCacheKey(sourceId, dateStr, ch.id);
+        if (!windowProgramCache.has(k) && !inflightChunks.has(k)) {
+          batch.push(ch.id);
+        }
+      }
+
+      if (batch.length > 0) {
+        try {
+          await fetchWindowBatch(batch, epoch, { dataOnly: true });
+        } catch (_err) {}
+      }
+
+      if (cursor < limit) {
+        scheduleNextIdle();
+      }
+    };
+
+    if (typeof requestIdleCallback === "function") {
+      virtualState.prewarmIdleId = requestIdleCallback(runStep, { timeout: 500 });
+    } else {
+      virtualState.prewarmIdleId = setTimeout(runStep, 80);
+    }
+  };
+
+  virtualState.prewarmTimerId = setTimeout(() => {
+    virtualState.prewarmTimerId = null;
+    scheduleNextIdle();
+  }, PREWARM_INITIAL_DELAY_MS);
 }
 
 async function updateVisibleChannels(options = {}) {
@@ -1307,94 +1770,174 @@ async function updateVisibleChannels(options = {}) {
 
   const isHorizontal = virtualState.isHorizontal;
   const unitSize = virtualState.unitSize;
+  if (virtualState.viewportExtent <= 0) {
+    syncVirtualViewportMetrics(viewport, channelsContainer);
+  }
   const viewOffset = isHorizontal
-    ? Math.max(0, viewport.scrollTop - (channelsContainer.offsetTop || 0))
-    : Math.max(0, viewport.scrollLeft - (channelsContainer.offsetLeft || 0));
-  const viewExtent = isHorizontal
-    ? viewport.clientHeight || 600
-    : viewport.clientWidth || 900;
+    ? Math.max(0, viewport.scrollTop - virtualState.containerOffset)
+    : Math.max(0, viewport.scrollLeft - virtualState.containerOffset);
+  const viewExtent = virtualState.viewportExtent || (isHorizontal ? 600 : 900);
 
-  const rawStart = Math.floor(viewOffset / unitSize);
-  const rawEnd = Math.floor((viewOffset + viewExtent) / unitSize);
+  const rawStart = Math.max(0, Math.floor(viewOffset / unitSize));
+  const rawEnd = Math.min(total - 1, Math.floor((viewOffset + viewExtent) / unitSize));
   const startIdx = Math.max(0, rawStart - OVERSCAN);
   const endIdx = Math.min(total - 1, rawEnd + OVERSCAN);
+  const unmountStart = Math.max(0, rawStart - UNMOUNT_MARGIN);
+  const unmountEnd = Math.min(total - 1, rawEnd + UNMOUNT_MARGIN);
 
-  const delta = rawStart - virtualState.lastStartIdx;
-  virtualState.lastStartIdx = rawStart;
-
-  const targetIndices = new Set();
-  for (let i = startIdx; i <= endIdx; i++) {
-    targetIndices.add(i);
+  if (
+    !options.force &&
+    !options.awaitFetch &&
+    startIdx === virtualState.lastStartIdx &&
+    endIdx === virtualState.lastEndIdx &&
+    pinnedDragChannelId === virtualState.lastPinnedId
+  ) {
+    return;
   }
-  if (pinnedDragChannelId && virtualState.channelIdxById.has(pinnedDragChannelId)) {
-    targetIndices.add(virtualState.channelIdxById.get(pinnedDragChannelId));
-  }
 
+  const delta = rawStart - virtualState.lastRawStart;
+  virtualState.lastRawStart = rawStart;
+  virtualState.lastRawEnd = rawEnd;
+  virtualState.lastStartIdx = startIdx;
+  virtualState.lastEndIdx = endIdx;
+  virtualState.lastPinnedId = pinnedDragChannelId;
+
+  const sourceId = state.currentSourceId;
+  const dateStr = virtualState.dateStr;
+  const pinnedIdx =
+    pinnedDragChannelId && virtualState.channelIdxById.has(pinnedDragChannelId)
+      ? virtualState.channelIdxById.get(pinnedDragChannelId)
+      : -1;
+
+  // Hysteresis unmount: keep wrappers inside [unmountStart..unmountEnd] to avoid DOM churn on back-and-forth scroll
   for (const [chId, wrapper] of virtualState.mountedWrappers.entries()) {
     const idx = virtualState.channelIdxById.get(chId);
-    if (idx === undefined || !targetIndices.has(idx)) {
+    const keep =
+      idx !== undefined &&
+      ((idx >= unmountStart && idx <= unmountEnd) || idx === pinnedIdx);
+    if (!keep) {
       wrapper.remove();
       virtualState.mountedWrappers.delete(chId);
+      if (
+        wrapper._hasPopulatedProgs &&
+        !wrapper.classList.contains("dragging") &&
+        idx !== undefined
+      ) {
+        const dKey = getDetachedWrapperKey(sourceId, dateStr, chId);
+        setLruEntry(detachedWrapperCache, dKey, wrapper, MAX_DETACHED_WRAPPER_CACHE);
+      }
     }
   }
 
   const missingIds = [];
-  const sourceId = state.currentSourceId;
-  const dateStr = virtualState.dateStr;
   const frag = document.createDocumentFragment();
+  const visibleToBuild = [];
+  const overscanToBuild = [];
+  const syncAll = !!options.awaitFetch;
+  const syncVisible = !!options.syncVisible;
+  const centerIdx = (rawStart + rawEnd) * 0.5;
 
-  const sortedIndices = Array.from(targetIndices).sort((a, b) => a - b);
-  for (const idx of sortedIndices) {
+  const visitIndex = (idx) => {
     const channel = virtualState.channels[idx];
-    if (!channel) continue;
-
-    let wrapper = virtualState.mountedWrappers.get(channel.id);
+    if (!channel) return;
     const cacheKey = getWindowCacheKey(sourceId, dateStr, channel.id);
     const cachedProgs = getLruEntry(windowProgramCache, cacheKey);
+    const existing = virtualState.mountedWrappers.get(channel.id);
 
-    if (!wrapper) {
-      wrapper = document.createElement("div");
-      wrapper.className = isHorizontal
-        ? "channel-row-wrapper virtual-row"
-        : "channel-column-wrapper virtual-col";
-      wrapper.dataset.channelId = channel.id;
-      if (isHorizontal) {
-        wrapper.style.top = `${idx * unitSize}px`;
-        wrapper.style.height = `${unitSize}px`;
-      } else {
-        wrapper.style.left = `${idx * unitSize}px`;
-        wrapper.style.width = `${unitSize}px`;
+    if (existing) {
+      if (existing._vIdx !== idx) {
+        existing._vIdx = idx;
+        if (isHorizontal) {
+          existing.style.top = `${idx * unitSize}px`;
+        } else {
+          existing.style.left = `${idx * unitSize}px`;
+        }
       }
-
-      const headerItem = buildChannelHeaderElement(channel, isHorizontal);
-      setupMainHeaderPointerDrag(headerItem, wrapper, channel.id);
-      wrapper.appendChild(headerItem);
-
-      const grid = document.createElement("div");
-      grid.className = isHorizontal ? "channel-row-programmes" : "programme-grid";
-      if (cachedProgs) {
-        populateChannelGridTrack(grid, channel, cachedProgs);
-      } else {
-        grid.innerHTML = '<div class="channel-loading-skeleton"></div>';
+      if (!cachedProgs && !existing._hasPopulatedProgs) {
         missingIds.push(channel.id);
       }
-      wrapper.appendChild(grid);
-      virtualState.mountedWrappers.set(channel.id, wrapper);
-      frag.appendChild(wrapper);
+      return;
+    }
+
+    // Fast path: re-attach recently detached wrapper without rebuilding DOM
+    const dKey = getDetachedWrapperKey(sourceId, dateStr, channel.id);
+    if (detachedWrapperCache.has(dKey)) {
+      const reused = buildChannelWrapperElement(channel, idx, cachedProgs, missingIds);
+      virtualState.mountedWrappers.set(channel.id, reused);
+      frag.appendChild(reused);
+      return;
+    }
+
+    if (!cachedProgs) {
+      missingIds.push(channel.id);
+    }
+
+    const isVis = (idx >= rawStart && idx <= rawEnd) || idx === pinnedIdx;
+    const item = { idx, channel, cachedProgs, isVisible: isVis };
+    if (isVis) {
+      visibleToBuild.push(item);
     } else {
-      if (isHorizontal) {
-        wrapper.style.top = `${idx * unitSize}px`;
+      overscanToBuild.push(item);
+    }
+  };
+
+  for (let idx = startIdx; idx <= endIdx; idx++) {
+    visitIndex(idx);
+  }
+  if (pinnedIdx !== -1 && (pinnedIdx < startIdx || pinnedIdx > endIdx)) {
+    visitIndex(pinnedIdx);
+  }
+
+  // Prioritize closest to viewport center first
+  visibleToBuild.sort((a, b) => Math.abs(a.idx - centerIdx) - Math.abs(b.idx - centerIdx));
+  overscanToBuild.sort((a, b) => Math.abs(a.idx - centerIdx) - Math.abs(b.idx - centerIdx));
+
+  // Reset stale pending mounts outside the new [startIdx..endIdx]
+  virtualState.pendingMountIds = [];
+  virtualState.pendingMountSet.clear();
+
+  const frameStart = performance.now();
+  let builtThisFrame = 0;
+
+  const mountOrDefer = (list, mustBuildSync) => {
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const withinBudget =
+        mustBuildSync ||
+        builtThisFrame === 0 ||
+        performance.now() - frameStart < MOUNT_FRAME_BUDGET_MS;
+      if (withinBudget) {
+        const wrapper = buildChannelWrapperElement(
+          item.channel,
+          item.idx,
+          item.cachedProgs,
+          null,
+        );
+        virtualState.mountedWrappers.set(item.channel.id, wrapper);
+        frag.appendChild(wrapper);
+        builtThisFrame++;
       } else {
-        wrapper.style.left = `${idx * unitSize}px`;
-      }
-      if (!cachedProgs) {
-        missingIds.push(channel.id);
+        if (!virtualState.pendingMountSet.has(item.channel.id)) {
+          virtualState.pendingMountSet.add(item.channel.id);
+          virtualState.pendingMountIds.push({
+            idx: item.idx,
+            channelId: item.channel.id,
+            isVisible: item.isVisible,
+          });
+        }
       }
     }
-  }
+  };
+
+  mountOrDefer(visibleToBuild, syncAll || syncVisible);
+  mountOrDefer(overscanToBuild, syncAll);
 
   if (frag.childNodes.length > 0) {
     virtualState.canvasEl.appendChild(frag);
+  }
+
+  if (virtualState.pendingMountIds.length > 0) {
+    scheduleMountFlush(renderEpoch);
   }
 
   // Directional prefetch of up to 1 chunk ahead
@@ -1420,9 +1963,9 @@ async function updateVisibleChannels(options = {}) {
 
   if (missingIds.length > 0) {
     const dedupIds = Array.from(new Set(missingIds));
-    const p = fetchWindowBatch(dedupIds, renderEpoch).catch((err) =>
-      console.error("[EPG] window batch error:", err),
-    );
+    const p = fetchWindowBatch(dedupIds, renderEpoch, {
+      syncPopulate: syncAll,
+    }).catch((err) => console.error("[EPG] window batch error:", err));
     if (options.awaitFetch) {
       await p;
     }
@@ -1430,6 +1973,7 @@ async function updateVisibleChannels(options = {}) {
 }
 
 function refreshMountedProgramHighlights() {
+  clearDetachedWrapperCache();
   const matchedTitles =
     gridSearchState.query && gridSearchState.matchedTitleSet
       ? gridSearchState.matchedTitleSet
@@ -1488,9 +2032,20 @@ export function renderEPG(options = {}) {
   }
 
   renderEpoch += 1;
+  cancelPendingMountFlush();
+  cancelDayPrewarm();
+  clearDetachedWrapperCache();
   const viewport = document.getElementById("epgViewport");
   const prevScrollLeft = options.preserveScroll && viewport ? viewport.scrollLeft : null;
   const prevScrollTop = options.preserveScroll && viewport ? viewport.scrollTop : null;
+
+  const rootStyleBefore = getComputedStyle(document.documentElement);
+  const channelColWidth =
+    parseInt(rootStyleBefore.getPropertyValue("--channel-col-width"), 10) || 300;
+  const channelRowHeight =
+    parseInt(rootStyleBefore.getPropertyValue("--channel-row-height"), 10) || 80;
+  const headerHeight =
+    parseInt(rootStyleBefore.getPropertyValue("--header-height"), 10) || 80;
 
   const filterText = (document.getElementById("searchInput")?.value || "")
     .toLowerCase()
@@ -1503,6 +2058,11 @@ export function renderEPG(options = {}) {
   channelsContainer.innerHTML = "";
   virtualState.mountedWrappers.clear();
   virtualState.canvasEl = null;
+  virtualState.lastStartIdx = -1;
+  virtualState.lastEndIdx = -1;
+  virtualState.lastRawStart = 0;
+  virtualState.lastRawEnd = 0;
+  virtualState.lastPinnedId = null;
 
   const isHorizontal = state.currentLayout === "horizontal";
   const minuteScale = getEffectiveMinuteScale();
@@ -1614,14 +2174,6 @@ export function renderEPG(options = {}) {
 
   const activeBounds = bounds || getLocalDayBoundsTs(state.selectedDateStr);
   const visibleChannels = getFilteredVisibleChannels(filterText);
-
-  const rootStyle = getComputedStyle(document.documentElement);
-  const channelColWidth =
-    parseInt(rootStyle.getPropertyValue("--channel-col-width"), 10) || 300;
-  const channelRowHeight =
-    parseInt(rootStyle.getPropertyValue("--channel-row-height"), 10) || 80;
-  const headerHeight =
-    parseInt(rootStyle.getPropertyValue("--header-height"), 10) || 80;
   const unitSize = isHorizontal ? channelRowHeight : channelColWidth;
 
   const canvas = document.createElement("div");
@@ -1650,24 +2202,56 @@ export function renderEPG(options = {}) {
   virtualState.dayStartTs = activeBounds.dayStartTs;
   virtualState.dayEndTs = activeBounds.dayEndTs;
   virtualState.dateStr = activeBounds.dateStr;
+  syncVirtualViewportMetrics(viewport, channelsContainer);
+
+  if (!virtualState.resizeObserverAttached && viewport && typeof ResizeObserver === "function") {
+    virtualState.resizeObserverAttached = true;
+    const ro = new ResizeObserver(() => {
+      if (state.activeSingleChannelId || !virtualState.canvasEl) return;
+      const cc = document.getElementById("channelsContainer");
+      syncVirtualViewportMetrics(viewport, cc);
+      updateVisibleChannels({ force: true });
+    });
+    ro.observe(viewport);
+  }
 
   if (!virtualState.scrollListenerAttached && viewport) {
     virtualState.scrollListenerAttached = true;
-    viewport.addEventListener("scroll", () => {
-      if (state.activeSingleChannelId) return;
-      if (virtualState.scrollRafId !== null) return;
-      virtualState.scrollRafId = requestAnimationFrame(() => {
-        virtualState.scrollRafId = null;
-        updateVisibleChannels();
-      });
-    });
+    viewport.addEventListener(
+      "scroll",
+      () => {
+        if (state.activeSingleChannelId) return;
+        if (!virtualState.isScrollingClassActive) {
+          virtualState.isScrollingClassActive = true;
+          viewport.classList.add("is-scrolling");
+        }
+        if (virtualState.scrollIdleTimer !== null) {
+          clearTimeout(virtualState.scrollIdleTimer);
+        }
+        virtualState.scrollIdleTimer = setTimeout(() => {
+          virtualState.scrollIdleTimer = null;
+          if (virtualState.isScrollingClassActive) {
+            virtualState.isScrollingClassActive = false;
+            viewport.classList.remove("is-scrolling");
+          }
+        }, SCROLL_IDLE_MS);
+
+        if (virtualState.scrollRafId !== null) return;
+        virtualState.scrollRafId = requestAnimationFrame(() => {
+          virtualState.scrollRafId = null;
+          updateVisibleChannels();
+        });
+      },
+      { passive: true },
+    );
   }
 
   if (prevScrollLeft !== null && viewport) viewport.scrollLeft = prevScrollLeft;
   if (prevScrollTop !== null && viewport) viewport.scrollTop = prevScrollTop;
 
-  updateVisibleChannels();
+  updateVisibleChannels({ force: true, syncVisible: true });
   renderNowLine();
+  scheduleDayPrewarm(renderEpoch);
 }
 
 function setSearchSpinnerVisible(visible) {
@@ -1931,12 +2515,12 @@ export async function jumpToEpgAiring(airing) {
           }
           const pd = targetProgEl._progData;
           if (pd?.prog) {
-            activeJumpFlashTarget = {
+            setActiveJumpFlash({
               sourceId: pd.progSourceId,
               channelId: pd.progChannelId,
               title: pd.prog.title,
               startMs: pd.prog.start.getTime(),
-            };
+            });
           }
           targetProgEl.classList.remove("trakt-jump-flash");
           void targetProgEl.offsetWidth;
@@ -1952,6 +2536,8 @@ export async function jumpToEpgAiring(airing) {
 }
 
 export async function refreshEpgAfterWatchlistChange({ rerender = true } = {}) {
+  cancelDayPrewarm();
+  clearDetachedWrapperCache();
   windowProgramCache.clear();
   singleChannelProgCache.clear();
   inflightChunks.clear();
@@ -1968,6 +2554,7 @@ export async function refreshEpgAfterWatchlistChange({ rerender = true } = {}) {
 
 export function refreshMountedChannelHeader(channel) {
   if (!channel) return;
+  clearDetachedWrapperCache();
   const wrapper = virtualState.mountedWrappers.get(channel.id);
   if (wrapper && wrapper.isConnected) {
     const badge = wrapper.querySelector(".channel-name-badge");
@@ -2006,6 +2593,7 @@ export function refreshMountedFavoriteStates(title = null, favKey = null) {
     refreshMobileFavoriteStates(title, favKey);
     return;
   }
+  clearDetachedWrapperCache();
   const container = document.getElementById("channelsContainer");
   if (!container) return;
   const progs = container.querySelectorAll(".programme");
@@ -2026,7 +2614,6 @@ export function refreshMountedFavoriteStates(title = null, favKey = null) {
     const star = el.querySelector(".fav-star");
     if (star) {
       star.classList.toggle("active", isFav);
-      star.innerHTML = iconHtml(isFav ? "star-filled" : "star", 15);
     }
   }
 }
@@ -2037,6 +2624,7 @@ export function refreshMountedCalendarBadge(epgKey, added) {
     refreshMobileCalendarBadge(epgKey, added);
     return;
   }
+  clearDetachedWrapperCache();
   const container = document.getElementById("channelsContainer");
   if (!container) return;
   const progs = container.querySelectorAll(".programme");
@@ -2084,6 +2672,11 @@ function ensureChannelsContainerDelegation(container) {
     }
     const progEl = e.target.closest(".programme");
     if (!progEl) return;
+    if (progEl.classList.contains("trakt-jump-flash")) {
+      e.stopPropagation();
+      clearActiveJumpFlash();
+      return;
+    }
     const pd = progEl._progData;
     if (!pd?.prog) return;
     const { prog, channel, startStr, stopStr, progSourceId, progChannelId } = pd;
@@ -2273,6 +2866,16 @@ function setupViewportPan() {
   let panScrollLeft = 0;
   let panScrollTop = 0;
   let panPointerId = null;
+  let panRafId = null;
+  let latestPanX = 0;
+  let latestPanY = 0;
+
+  const applyPanScroll = () => {
+    panRafId = null;
+    if (!isPanning) return;
+    viewport.scrollLeft = panScrollLeft - (latestPanX - panStartX);
+    viewport.scrollTop = panScrollTop - (latestPanY - panStartY);
+  };
 
   viewport.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
@@ -2291,6 +2894,8 @@ function setupViewportPan() {
     hasDragged = false;
     panStartX = e.clientX;
     panStartY = e.clientY;
+    latestPanX = e.clientX;
+    latestPanY = e.clientY;
     panScrollLeft = viewport.scrollLeft;
     panScrollTop = viewport.scrollTop;
     panPointerId = e.pointerId;
@@ -2303,8 +2908,10 @@ function setupViewportPan() {
       return;
     }
 
-    const dx = e.clientX - panStartX;
-    const dy = e.clientY - panStartY;
+    latestPanX = e.clientX;
+    latestPanY = e.clientY;
+    const dx = latestPanX - panStartX;
+    const dy = latestPanY - panStartY;
 
     if (!hasDragged && Math.hypot(dx, dy) > 5) {
       hasDragged = true;
@@ -2315,9 +2922,8 @@ function setupViewportPan() {
       viewport.classList.add("is-panning");
     }
 
-    if (isPanning) {
-      viewport.scrollLeft = panScrollLeft - dx;
-      viewport.scrollTop = panScrollTop - dy;
+    if (isPanning && panRafId === null) {
+      panRafId = requestAnimationFrame(applyPanScroll);
     }
   });
 
@@ -2327,6 +2933,15 @@ function setupViewportPan() {
       (e.pointerId !== undefined && e.pointerId !== panPointerId)
     ) {
       return;
+    }
+
+    if (panRafId !== null) {
+      cancelAnimationFrame(panRafId);
+      panRafId = null;
+      if (isPanning) {
+        viewport.scrollLeft = panScrollLeft - (latestPanX - panStartX);
+        viewport.scrollTop = panScrollTop - (latestPanY - panStartY);
+      }
     }
 
     if (hasDragged) {

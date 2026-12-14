@@ -184,8 +184,38 @@ fn spawn_programmes_backfill(app_handle: tauri::AppHandle) {
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 EPGViewer/1.0";
 
+pub(crate) fn ensure_rustls_crypto_provider() {
+    // Matches tauri & tauri-plugin-updater's ring provider (avoids duplicate aws-lc-rs/cmake builds).
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+#[cfg(target_os = "android")]
+fn android_webpki_root_certs() -> &'static [reqwest::Certificate] {
+    static CERTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
+    CERTS.get_or_init(|| {
+        let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|cert| reqwest::Certificate::from_der(cert.as_ref()).ok())
+            .collect();
+        assert!(
+            !certs.is_empty(),
+            "webpki-root-certs must provide at least one root certificate"
+        );
+        certs
+    })
+}
+
+pub(crate) fn new_http_client_builder() -> reqwest::ClientBuilder {
+    ensure_rustls_crypto_provider();
+    let builder = reqwest::Client::builder();
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_certs_only(android_webpki_root_certs().iter().cloned());
+    builder
+}
+
 fn base_http_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    new_http_client_builder()
         .user_agent(DEFAULT_USER_AGENT)
         .redirect(reqwest::redirect::Policy::limited(10))
         .pool_idle_timeout(std::time::Duration::from_secs(90))
@@ -263,23 +293,46 @@ pub fn run() {
     builder
         .register_asynchronous_uri_scheme_protocol("epgimg", move |_ctx, request, responder| {
             let sha = request.uri().path().trim_start_matches('/').to_string();
+
+            let build_ok = |mime: &str, bytes: Vec<u8>| {
+                let mut builder = tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", mime)
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header("Cache-Control", "public, max-age=31536000, immutable")
+                    .header("Access-Control-Allow-Origin", "*");
+                if mime.eq_ignore_ascii_case("image/svg+xml") {
+                    builder = builder.header(
+                        "Content-Security-Policy",
+                        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                    );
+                }
+                builder.body(bytes).unwrap()
+            };
+
+            let build_not_found = || {
+                tauri::http::Response::builder()
+                    .status(404)
+                    .header("Content-Type", "text/plain")
+                    .header("Cache-Control", "no-store")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(Vec::new())
+                    .unwrap()
+            };
+
+            if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                responder.respond(build_not_found());
+                return;
+            }
+
+            // Fast path: serve cached logos/posters directly from bounded in-memory LRU without SQLite mutex or spawn_blocking.
+            if let Some(cached) = epgimg_mem_get(&sha) {
+                responder.respond(build_ok(&cached.0, cached.1.clone()));
+                return;
+            }
+
             let conn_opt = images_ro_for_proto.get().cloned();
             tauri::async_runtime::spawn_blocking(move || {
-                let not_found = || {
-                    tauri::http::Response::builder()
-                        .status(404)
-                        .header("Content-Type", "text/plain")
-                        .header("Cache-Control", "no-store")
-                        .header("Access-Control-Allow-Origin", "*")
-                        .body(Vec::new())
-                        .unwrap()
-                };
-
-                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    responder.respond(not_found());
-                    return;
-                }
-
                 let found = conn_opt.and_then(|arc| {
                     let guard = arc.lock().ok()?;
                     let conn = guard.as_ref()?;
@@ -288,22 +341,10 @@ pub fn run() {
 
                 match found {
                     Some((mime, bytes)) => {
-                        let mut builder = tauri::http::Response::builder()
-                            .status(200)
-                            .header("Content-Type", mime.as_str())
-                            .header("X-Content-Type-Options", "nosniff")
-                            .header("Cache-Control", "public, max-age=31536000, immutable")
-                            .header("Access-Control-Allow-Origin", "*");
-                        if mime.eq_ignore_ascii_case("image/svg+xml") {
-                            builder = builder.header(
-                                "Content-Security-Policy",
-                                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
-                            );
-                        }
-                        let resp = builder.body(bytes).unwrap();
-                        responder.respond(resp);
+                        let cached = epgimg_mem_insert(sha, mime, bytes);
+                        responder.respond(build_ok(&cached.0, cached.1.clone()));
                     }
-                    None => responder.respond(not_found()),
+                    None => responder.respond(build_not_found()),
                 }
             });
         })
@@ -2829,8 +2870,8 @@ mod tests {
             epg_ro_db: open_epg_ro_pool(&dir),
             images_ro_db: open_images_ro_connection(&dir)
                 .map(|c| std::sync::Arc::new(std::sync::Mutex::new(Some(c)))),
-            http: reqwest::Client::new(),
-            http_epg: reqwest::Client::new(),
+            http: new_http_client_builder().build().unwrap(),
+            http_epg: new_http_client_builder().build().unwrap(),
             trakt,
             tmdb: TmdbRuntime::new(),
             stats: RequestStats::default(),
@@ -3977,8 +4018,8 @@ mod tests {
             db: Mutex::new(conn),
             epg_ro_db: ro_pool,
             images_ro_db: Some(std::sync::Arc::clone(&img_ro_arc)),
-            http: reqwest::Client::new(),
-            http_epg: reqwest::Client::new(),
+            http: new_http_client_builder().build().unwrap(),
+            http_epg: new_http_client_builder().build().unwrap(),
             trakt: trakt::TraktState::new(&Connection::open_in_memory().unwrap()),
             tmdb: TmdbRuntime::new(),
             stats: RequestStats::default(),
@@ -4012,6 +4053,64 @@ mod tests {
         drop(st);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_split_truncated_desc_utf8_boundaries() {
+        let short = "Rövid magyar leírás: áéíóöőúüű".to_string();
+        let (d0, t0) = split_truncated_desc(short.clone());
+        assert_eq!(d0, short);
+        assert!(!t0);
+
+        let exact_240: String = "ő".repeat(240);
+        let (d1, t1) = split_truncated_desc(exact_240.clone());
+        assert_eq!(d1.chars().count(), 240);
+        assert_eq!(d1, exact_240);
+        assert!(!t1);
+
+        let over_241: String = format!("{}ű", "ő".repeat(240));
+        let (d2, t2) = split_truncated_desc(over_241);
+        assert_eq!(d2.chars().count(), 240);
+        assert_eq!(d2, exact_240);
+        assert!(t2);
+    }
+
+    #[test]
+    fn test_resolve_fav_key_cached_parity() {
+        let samples = [
+            "Dűne (2021) [HD]",
+            "Híradó - 3. évad 4. rész (12)",
+            "Az ördög ügyvédje",
+        ];
+        for s in samples {
+            let (_, expected, _) = compute_fav_key(s);
+            assert_eq!(resolve_fav_key_cached(s), expected);
+            // Second call hits the process-wide cache
+            assert_eq!(resolve_fav_key_cached(s), expected);
+        }
+    }
+
+    #[test]
+    fn test_epgimg_mem_cache_hit_and_clear() {
+        let sha = "f".repeat(64);
+        epgimg_mem_clear();
+        assert!(epgimg_mem_get(&sha).is_none());
+
+        let inserted = epgimg_mem_insert(sha.clone(), "image/png".to_string(), b"\x89PNGtest".to_vec());
+        assert_eq!(inserted.0, "image/png");
+        assert_eq!(inserted.1, b"\x89PNGtest");
+
+        let hit = epgimg_mem_get(&sha).expect("expected in-memory cache hit");
+        assert_eq!(hit.0, "image/png");
+        assert_eq!(hit.1, b"\x89PNGtest");
+
+        // Oversized items (> MAX_EPGIMG_ITEM_BYTES) are returned but not retained in cache
+        let big_sha = "e".repeat(64);
+        let _ = epgimg_mem_insert(big_sha.clone(), "image/jpeg".to_string(), vec![7u8; 600 * 1024]);
+        assert!(epgimg_mem_get(&big_sha).is_none());
+
+        epgimg_mem_clear();
+        assert!(epgimg_mem_get(&sha).is_none());
     }
 }
 

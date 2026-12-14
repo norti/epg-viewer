@@ -573,7 +573,22 @@ body.platform-android .mobile-prog-card.current.is-favorite {
 body.platform-android .mobile-prog-card.trakt-jump-flash {
   z-index: 30;
   contain: layout style;
-  animation: trakt-jump-pulse 0.8s ease-in-out infinite;
+  box-shadow:
+    0 0 0 2px var(--accent-blue),
+    0 0 12px var(--accent-blue-glow-strong);
+}
+
+body.platform-android .mobile-prog-card.trakt-jump-flash::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 3px solid var(--accent-yellow);
+  box-shadow: inset 0 0 14px var(--accent-yellow-glow);
+  pointer-events: none;
+  z-index: 5;
+  will-change: opacity;
+  animation: trakt-jump-opacity-pulse 0.8s ease-in-out infinite;
 }
 
 body.platform-android .mobile-prog-card.current .mobile-prog-title {
