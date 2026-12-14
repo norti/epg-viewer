@@ -183,7 +183,7 @@
     <div class="trakt-viewport custom-scroll u-hidden" id="traktViewport"></div>
 
     <!-- MŰSOR RÉSZLETEI MODAL -->
-    <div class="modal-overlay" id="modalOverlay">
+    <div class="modal-overlay" id="modalOverlay" role="dialog" aria-modal="true">
       <div class="modal-content" id="modalContent">
         <div
           class="modal-backdrop-img u-hidden"
@@ -401,7 +401,7 @@
     </div>
 
     <!-- BEÁLLÍTÁSOK MODAL -->
-    <div class="modal-overlay" id="settingsOverlay">
+    <div class="modal-overlay" id="settingsOverlay" role="dialog" aria-modal="true">
       <div class="settings-modal-dialog">
         <div class="settings-modal-header">
           <div class="settings-title-group">
@@ -422,36 +422,36 @@
         </div>
 
         <div class="settings-modal-body">
-          <div class="settings-sidebar">
-            <div class="settings-nav-item active" data-tab="sources">
+          <div class="settings-sidebar" role="tablist">
+            <div class="settings-nav-item active" data-tab="sources" role="tab" tabindex="0" aria-selected="true">
               <span data-icon="folder" data-icon-size="16"></span>
               <span data-i18n="tab_sources">Források</span>
             </div>
-            <div class="settings-nav-item" data-tab="channels">
+            <div class="settings-nav-item" data-tab="channels" role="tab" tabindex="0" aria-selected="false">
               <span data-icon="device-tv" data-icon-size="16"></span>
               <span data-i18n="tab_channels">Csatornák</span>
             </div>
-            <div class="settings-nav-item" data-tab="logos">
+            <div class="settings-nav-item" data-tab="logos" role="tab" tabindex="0" aria-selected="false">
               <span data-icon="photo" data-icon-size="16"></span>
               <span data-i18n="tab_channel_logos">Csatorna logók</span>
             </div>
-            <div class="settings-nav-item" data-tab="tmdb">
+            <div class="settings-nav-item" data-tab="tmdb" role="tab" tabindex="0" aria-selected="false">
               <span data-icon="movie" data-icon-size="16"></span>
               <span data-i18n="tab_tmdb">TMDB</span>
             </div>
-            <div class="settings-nav-item" data-tab="trakt">
+            <div class="settings-nav-item" data-tab="trakt" role="tab" tabindex="0" aria-selected="false">
               <span data-icon="trakt-logo" data-icon-size="16"></span>
               <span data-i18n="tab_trakt">Trakt</span>
             </div>
-            <div class="settings-nav-item" data-tab="google">
+            <div class="settings-nav-item" data-tab="google" role="tab" tabindex="0" aria-selected="false">
               <span data-icon="brand-google" data-icon-size="16"></span>
               <span data-i18n="google_settings_tab">Google Fiók</span>
             </div>
-            <div class="settings-nav-item" data-tab="export">
+            <div class="settings-nav-item" data-tab="export" role="tab" tabindex="0" aria-selected="false">
               <span data-icon="arrows-exchange" data-icon-size="16"></span>
               <span data-i18n="tab_export">Exportálás / Importálás</span>
             </div>
-            <div class="settings-nav-item settings-nav-item--bottom" data-tab="about">
+            <div class="settings-nav-item settings-nav-item--bottom" data-tab="about" role="tab" tabindex="0" aria-selected="false">
               <span data-icon="info-circle" data-icon-size="16"></span>
               <span data-i18n="tab_about">Névjegy</span>
             </div>
@@ -1432,7 +1432,7 @@
     </div>
 
     <!-- KEDVENC MŰSOROK MODAL -->
-    <div class="modal-overlay" id="favoritesModalOverlay">
+    <div class="modal-overlay" id="favoritesModalOverlay" role="dialog" aria-modal="true">
       <div class="modal-content favorites-modal-content">
         <div class="modal-header">
           <div class="favorites-modal-title-group">
@@ -1468,7 +1468,7 @@
     </div>
 
     <!-- MEGERŐSÍTŐ MODAL -->
-    <div class="modal-overlay" id="customConfirmOverlay">
+    <div class="modal-overlay" id="customConfirmOverlay" role="dialog" aria-modal="true">
       <div class="custom-dialog-card">
         <div class="custom-dialog-header">
           <span class="custom-dialog-title" id="customConfirmTitle"></span>
@@ -1485,7 +1485,7 @@
     </div>
 
     <!-- PROMPT MODAL -->
-    <div class="modal-overlay" id="customPromptOverlay">
+    <div class="modal-overlay" id="customPromptOverlay" role="dialog" aria-modal="true">
       <div class="custom-dialog-card">
         <div class="custom-dialog-header">
           <span class="custom-dialog-title" id="customPromptTitle"></span>
@@ -1507,7 +1507,7 @@
     </div>
 
     <!-- SZELEKTÍV VISSZAÁLLÍTÁS MODAL -->
-    <div class="modal-overlay" id="restoreOptionsOverlay">
+    <div class="modal-overlay" id="restoreOptionsOverlay" role="dialog" aria-modal="true">
       <div class="custom-dialog-card restore-options-dialog">
         <div class="custom-dialog-header">
           <span class="custom-dialog-title" id="restoreOptionsTitle" data-i18n="restore_modal_title">Biztonsági mentés visszaállítása</span>
@@ -1537,6 +1537,8 @@
     <div
       class="modal-overlay"
       id="channelEditModalOverlay"
+      role="dialog"
+      aria-modal="true"
     >
       <div class="channel-edit-dialog">
         <div class="channel-edit-header">
@@ -1631,7 +1633,7 @@
     </div>
 
     <!-- HIÁNYZÓ LOGÓJÚ CSATORNÁK MODAL -->
-    <div class="modal-overlay u-hidden" id="missingLogosModal">
+    <div class="modal-overlay u-hidden" id="missingLogosModal" role="dialog" aria-modal="true">
       <div class="modal-content missing-logos-modal-content">
         <div class="modal-header">
           <div class="missing-logos-header-title">
@@ -1668,7 +1670,7 @@
     </div>
 
     <!-- LOGO KERESŐ MODAL (MANUÁLIS VIZUÁLIS KERESÉS) -->
-    <div class="modal-overlay u-hidden" id="logoSearchModal">
+    <div class="modal-overlay u-hidden" id="logoSearchModal" role="dialog" aria-modal="true">
       <div class="modal-content logo-search-modal-content">
         <div class="modal-header">
           <h2 data-i18n="logo_search_modal_title">Csatornalogó Keresése</h2>
@@ -1702,7 +1704,7 @@
     </div>
 
     <!-- FRISSÍTÉS ELÉRHETŐ MODAL -->
-    <div class="modal-overlay" id="updateAvailableOverlay">
+    <div class="modal-overlay" id="updateAvailableOverlay" role="dialog" aria-modal="true">
       <div class="custom-dialog-card update-modal-card">
         <div class="custom-dialog-header">
           <div class="update-modal-title-group">

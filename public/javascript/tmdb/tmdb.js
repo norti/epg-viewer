@@ -786,7 +786,7 @@ async function triggerFixSearch(query) {
     if (seq !== fixSearchSeq) return;
     spinner.classList.add("u-hidden");
     const errStr = String(e);
-    if (errStr.includes("TMDB API")) {
+    if (errStr.includes("ERR_TMDB_KEY_MISSING") || errStr.includes("TMDB API")) {
       statusEl.textContent = t("tmdb_fix_api_key_missing");
     } else {
       statusEl.textContent = errStr;
@@ -1065,6 +1065,8 @@ export function initTmdb() {
   const modalPosterColEl = document.getElementById("modalPosterCol");
   if (modalPosterColEl) {
     if (isAndroid()) {
+      modalPosterColEl.setAttribute("aria-label", t("mobile_poster_tap_zoom"));
+      modalPosterColEl.title = t("mobile_poster_tap_zoom");
       if (!modalPosterColEl.querySelector(".mobile-poster-zoom-badge")) {
         const zoomBadge = document.createElement("span");
         zoomBadge.className = "mobile-poster-zoom-badge";

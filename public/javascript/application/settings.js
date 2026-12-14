@@ -92,10 +92,19 @@ function initMobileSettingsTabScrollIndicators() {
   requestAnimationFrame(update);
 }
 
+export function openSettingsModal(initialTab = "sources") {
+  switchSettingsTab(initialTab);
+  document.getElementById("settingsOverlay")?.classList.add("active");
+  if (typeof updateMobileSettingsTabIndicators === "function") {
+    requestAnimationFrame(updateMobileSettingsTabIndicators);
+  }
+}
+
 export function switchSettingsTab(tabName) {
   document.querySelectorAll(".settings-nav-item").forEach((btn) => {
-    if (btn.dataset.tab === tabName) btn.classList.add("active");
-    else btn.classList.remove("active");
+    const isActive = btn.dataset.tab === tabName;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-selected", isActive ? "true" : "false");
   });
 
   document
@@ -230,8 +239,25 @@ async function applyImportedSettingsJson(text, fileName = "") {
 }
 
 function initSettingsExportHandlers() {
-  document.querySelectorAll(".settings-nav-item").forEach((item) => {
+  const navItems = Array.from(document.querySelectorAll(".settings-nav-item"));
+  navItems.forEach((item, idx) => {
     item.onclick = () => switchSettingsTab(item.dataset.tab);
+    item.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        switchSettingsTab(item.dataset.tab);
+      } else if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+        e.preventDefault();
+        const next = navItems[(idx + 1) % navItems.length];
+        next?.focus();
+        if (next) switchSettingsTab(next.dataset.tab);
+      } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        const prev = navItems[(idx - 1 + navItems.length) % navItems.length];
+        prev?.focus();
+        if (prev) switchSettingsTab(prev.dataset.tab);
+      }
+    };
   });
 
   const exportSettingsBtn = document.getElementById("exportSettingsBtn");
@@ -876,11 +902,7 @@ export function initSettings() {
   });
 
   document.getElementById("settingsBtn").onclick = () => {
-    switchSettingsTab("sources");
-    document.getElementById("settingsOverlay").classList.add("active");
-    if (typeof updateMobileSettingsTabIndicators === "function") {
-      requestAnimationFrame(updateMobileSettingsTabIndicators);
-    }
+    openSettingsModal("sources");
   };
 
   document.getElementById("settingsClose").onclick = () => {

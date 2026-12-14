@@ -17,6 +17,16 @@ This is NOT a player/stream application, only a rich guide viewer.
 - **[Download latest APK (Android Universal)](https://epg.norti.workers.dev/download/latest/android)** _(Cloudflare R2)_
 - **[Changelog](CHANGELOG.md)** · **[Releases](https://github.com/norti/epg-viewer/releases)** · **[Privacy Policy](PRIVACY_POLICY.md)** · **[Terms of Service](TERMS_OF_SERVICE.md)**
 
+## Development & Testing (Windows & Android)
+
+- **Prerequisites:** Rust toolchain (`rustup`, `aarch64-linux-android` target for Android), Tauri CLI (`cargo-tauri`), Node.js (with ESLint), and Android SDK/NDK (NDK r28+ & JDK 17+ when building Android APKs).
+- **Run full verification gate (Windows + Android check + Node tests + ESLint):**
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
+  ```
+- **Rust unit tests only:** `cargo test --manifest-path src-tauri/Cargo.toml`
+- **Build Android debug APK:** `cargo tauri android build --debug --apk --target aarch64`
+
 ![](screenshots/epg-viewer_01.png)
 ![](screenshots/epg-viewer_02.png)
 ![](screenshots/epg-viewer_03.png)

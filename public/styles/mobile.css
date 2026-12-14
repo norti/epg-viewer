@@ -473,7 +473,8 @@ body.platform-android .mobile-prog-card:active {
 }
 
 /* Page-turn / slide animations for channel swipe */
-body.platform-android .mobile-epg-stage {
+body.platform-android .mobile-epg-stage.is-dragging-x,
+body.platform-android .mobile-epg-stage[class*="is-sliding-"] {
   will-change: transform, opacity;
 }
 
@@ -1604,7 +1605,7 @@ body.platform-android #modalFixOverlay .fix-overlay-search-bar {
 body.platform-android .fix-search-input-wrap,
 body.platform-android .fix-search-input {
   flex: 1 1 100%;
-  min-width: 0 !important;
+  min-width: 0;
   width: 100%;
 }
 
@@ -2516,15 +2517,7 @@ body.platform-android #googleCalendarCleanupBtn {
   border-radius: 8px;
 }
 
-/* Remove duplicate left-aligned target-name override from earlier Google section */
-body.platform-android #modalGoogleCalendarSection .google-calendar-target-name {
-  justify-content: flex-end;
-  text-align: right;
-  font-size: 11px;
-}
-
-/* ==========================================================================
-   M7: Remaining Settings Tabs & Admin Sub-Modals
+/* M7: Remaining Settings Tabs & Admin Sub-Modals */
    ========================================================================== */
 
 /* Sources Tab */

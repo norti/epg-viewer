@@ -8594,7 +8594,7 @@ pub(crate) enum TmdbError {
 impl TmdbError {
     fn into_user_message(self, context: &str) -> String {
         match self {
-            TmdbError::Unauthorized => "Érvénytelen TMDB API kulcs / Invalid TMDB API key".to_string(),
+            TmdbError::Unauthorized => "ERR_TMDB_INVALID_KEY: Érvénytelen TMDB API kulcs / Invalid TMDB API key".to_string(),
             TmdbError::NotFound => format!("{}: nem található (404)", context),
             TmdbError::RateLimited => format!("{}: TMDB sebességkorlát (429), próbáld később", context),
             TmdbError::Transient(m) => format!("{}: {}", context, m),
@@ -9590,7 +9590,7 @@ async fn get_tmdb_by_id_inner(
 
         let api_key = match get_tmdb_api_key_from_state(state).await {
             Some(k) => k,
-            _ => return Err("TMDB API kulcs nincs beállítva / TMDB API key is not configured".to_string()),
+            _ => return Err("ERR_TMDB_KEY_MISSING: TMDB API kulcs nincs beállítva / TMDB API key is not configured".to_string()),
         };
 
         let details_url = format!("{}/{}/{}", state.tmdb.base, media_type, tmdb_id);
@@ -9676,7 +9676,7 @@ pub(crate) async fn search_tmdb_inner(
 
     let api_key = match get_tmdb_api_key_from_state(state).await {
         Some(k) => k,
-        _ => return Err("TMDB API kulcs nincs beállítva / TMDB API key is not configured".to_string()),
+        _ => return Err("ERR_TMDB_KEY_MISSING: TMDB API kulcs nincs beállítva / TMDB API key is not configured".to_string()),
     };
 
     let mut results = tmdb_search_items(state, &api_key, &q, &target_lang).await?;

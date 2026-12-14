@@ -11,7 +11,7 @@ import {
 import { Icons } from '../utils/icons.js';
 import { TraktDates } from './trakt-dates.js';
 import { createTraktResumeHandler } from './trakt-mobile-resume.js';
-import { iconHtml, showConfirm, showAlert } from '../application/ui.js';
+import { iconHtml, escapeHtml as esc, showConfirm, showAlert } from '../application/ui.js';
 import { refreshEpgAfterWatchlistChange, renderEPG } from '../application/epg.js';
 import {
   updateModalLeftColVisibility,
@@ -51,6 +51,7 @@ import {
   let loginPollFallbackTimer = null;
   let modalAttachSeq = 0;
   let viewLoadSeq = 0;
+  let globalFilterTimer = null;
   let manualSyncInFlight = false;
   let cachedAvatarUrl = null;
   let cachedAvatarDataUri = null;
@@ -94,16 +95,6 @@ import {
         }
       } catch (_) {}
     }, 3000);
-  }
-
-  function esc(str) {
-    if (str === null || str === undefined) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
   }
 
   function formatTraktError(err) {
@@ -536,29 +527,33 @@ import {
           invoke('trakt_get_global_calendar_filters').catch(() => ({ countries: '', languages: '' })),
         ]);
         if (seq !== viewLoadSeq || !traktModeActive) return;
-        const handleGlobalFilterChange = async (nextFilters) => {
+        const handleGlobalFilterChange = (nextFilters) => {
+          clearTimeout(globalFilterTimer);
           const filterSeq = ++viewLoadSeq;
-          try {
-            await invoke('trakt_set_global_calendar_filters', {
-              countries: nextFilters.countries || '',
-              languages: nextFilters.languages || '',
-            });
+          globalFilterTimer = setTimeout(async () => {
             if (filterSeq !== viewLoadSeq || !traktModeActive) return;
-            viewport.innerHTML = `<div class="trakt-loading-box"><span class="spinner-small"></span> ${esc(t('trakt_loading'))}</div>`;
-            const updated = await invoke('trakt_get_calendar_global', {
-              startDate,
-              forceRefresh: true,
-            });
-            const saved = await invoke('trakt_get_global_calendar_filters').catch(() => nextFilters);
-            if (filterSeq !== viewLoadSeq || !traktModeActive) return;
-            renderCalendarView(viewport, updated, 'global', {
-              filters: saved,
-              onChangeFilters: handleGlobalFilterChange,
-            });
-          } catch (err) {
-            if (filterSeq !== viewLoadSeq || !traktModeActive) return;
-            viewport.innerHTML = `<div class="trakt-error-box">${esc(formatTraktError(err))}</div>`;
-          }
+            try {
+              await invoke('trakt_set_global_calendar_filters', {
+                countries: nextFilters.countries || '',
+                languages: nextFilters.languages || '',
+              });
+              if (filterSeq !== viewLoadSeq || !traktModeActive) return;
+              viewport.innerHTML = `<div class="trakt-loading-box"><span class="spinner-small"></span> ${esc(t('trakt_loading'))}</div>`;
+              const updated = await invoke('trakt_get_calendar_global', {
+                startDate,
+                forceRefresh: false,
+              });
+              const saved = await invoke('trakt_get_global_calendar_filters').catch(() => nextFilters);
+              if (filterSeq !== viewLoadSeq || !traktModeActive) return;
+              renderCalendarView(viewport, updated, 'global', {
+                filters: saved,
+                onChangeFilters: handleGlobalFilterChange,
+              });
+            } catch (err) {
+              if (filterSeq !== viewLoadSeq || !traktModeActive) return;
+              viewport.innerHTML = `<div class="trakt-error-box">${esc(formatTraktError(err))}</div>`;
+            }
+          }, 350);
         };
         renderCalendarView(viewport, eps, 'global', {
           filters,
@@ -1440,4 +1435,5 @@ export {
   showTraktError,
   showToast,
   isTraktMode,
+  triggerManualSync as triggerManualTraktSync,
 };

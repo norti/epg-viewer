@@ -229,7 +229,7 @@
     return formatted;
   }
 
-  function formatRelativeTime(isoStr, lang, nowDate) {
+  function formatRelativeTime(isoStr, lang, nowDate, labels) {
     if (!isoStr) return '';
     const d = new Date(isoStr);
     if (isNaN(d.getTime())) return '';
@@ -239,15 +239,24 @@
     const diffHours = Math.floor(diffMs / 3600000);
     const isEn = lang === 'english';
 
-    if (diffMin < 1) return isEn ? 'Just now' : 'Épp most';
-    if (diffMin < 60) return isEn ? `${diffMin}m ago` : `${diffMin} perce`;
+    if (diffMin < 1) {
+      return labels?.justNow || (isEn ? 'Just now' : 'Épp most');
+    }
+    if (diffMin < 60) {
+      return labels?.minutesAgo
+        ? labels.minutesAgo.replace('{n}', diffMin)
+        : (isEn ? `${diffMin}m ago` : `${diffMin} perce`);
+    }
     if (diffHours < 24 && toLocalYmd(d) === toLocalYmd(now)) {
-      return isEn ? `${diffHours}h ago` : `${diffHours} órája`;
+      return labels?.hoursAgo
+        ? labels.hoursAgo.replace('{n}', diffHours)
+        : (isEn ? `${diffHours}h ago` : `${diffHours} órája`);
     }
     const yesterdayKey = toLocalYmd(addLocalDays(now, -1));
     if (toLocalYmd(d) === yesterdayKey) {
       const time = formatLocalTime(isoStr);
-      return isEn ? `Yesterday ${time}` : `Tegnap ${time}`;
+      const yLabel = labels?.yesterday || (isEn ? 'Yesterday' : 'Tegnap');
+      return `${yLabel} ${time}`;
     }
     const locale = isEn ? 'en-US' : 'hu-HU';
     return d.toLocaleDateString(locale, { month: 'short', day: 'numeric' }) + ' ' + formatLocalTime(isoStr);

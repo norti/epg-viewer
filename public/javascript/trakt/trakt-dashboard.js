@@ -6,7 +6,7 @@ import { isAndroid } from '../application/platform.js';
 import { t, getCurrentLang } from '../application/i18n.js';
 import { SearchUtils } from '../utils/search.js';
 import { TraktDates } from './trakt-dates.js';
-import { iconHtml } from '../application/ui.js';
+import { iconHtml, escapeHtml as esc } from '../application/ui.js';
 import {
   parseEPGDate,
   isFavoriteTitle,
@@ -275,16 +275,6 @@ import {
 
   function pad2(n) {
     return String(n ?? 0).padStart(2, '0');
-  }
-
-  function esc(str) {
-    if (str === null || str === undefined) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
   }
 
   function createThumbElement(posterPath, size = 'w342', fallbackIcon = 'device-tv', tmdbId = null, tmdbMediaType = 'tv') {
@@ -564,7 +554,12 @@ import {
 
     const lang = getCurrentLang();
     const relTime = TraktDates
-      ? TraktDates.formatRelativeTime(item.watchedAt, lang)
+      ? TraktDates.formatRelativeTime(item.watchedAt, lang, null, {
+          justNow: t('trakt_rel_just_now'),
+          minutesAgo: t('trakt_rel_minutes_ago'),
+          hoursAgo: t('trakt_rel_hours_ago'),
+          yesterday: t('day_yesterday'),
+        })
       : item.watchedAt;
     const fullDate = item.watchedAt
       ? new Date(item.watchedAt).toLocaleString(lang === 'english' ? 'en-US' : 'hu-HU')

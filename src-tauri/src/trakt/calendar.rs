@@ -292,6 +292,20 @@ pub async fn fetch_and_cache_global_calendar(
         load_global_calendar_filters(&conn)
     };
     let path = build_global_calendar_path(start_date, &filters);
+    let last_cached_path: Option<String> = state
+        .run_ro(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM trakt_sync_state WHERE key = 'global_calendar_last_path'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok())
+        })
+        .await
+        .ok()
+        .flatten();
+
     let resp = trakt_get_cached(state, app, &path, false, 10800, force_refresh)
         .await
         .map_err(|e| e.to_user_string())?;
@@ -301,17 +315,24 @@ pub async fn fetch_and_cache_global_calendar(
         prune_stale_calendar_keys(&conn, "/calendars/all/shows/", &path);
     }
 
-    let has_rows: bool = {
-        let conn = state.db.lock().await;
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM trakt_calendar_cache WHERE scope = 'all')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false)
-    };
+    let has_rows: bool = state
+        .run_ro(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM trakt_calendar_cache WHERE scope = 'all')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false))
+        })
+        .await
+        .unwrap_or(false);
 
-    if resp.from_cache && has_rows && !force_refresh {
+    if resp.from_cache
+        && has_rows
+        && !force_refresh
+        && last_cached_path.as_deref() == Some(path.as_str())
+    {
         return Ok(());
     }
 
@@ -373,6 +394,11 @@ pub async fn fetch_and_cache_global_calendar(
         }
     }
 
+    tx.execute(
+        "INSERT OR REPLACE INTO trakt_sync_state (key, value) VALUES ('global_calendar_last_path', ?1)",
+        params![path],
+    )
+    .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }

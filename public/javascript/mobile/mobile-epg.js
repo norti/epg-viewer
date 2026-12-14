@@ -10,6 +10,8 @@ import {
   escapeHtml,
   appendSafeImage,
   showConfirm,
+  showAlert,
+  formatBackendError,
 } from "../application/ui.js";
 import { downloadSource } from "../application/sources.js";
 import { ensureChannelLogoCached } from "../application/channels.js";
@@ -19,6 +21,8 @@ import {
   parseEPGDate,
   formatLocalDateStr,
   setupDateSelector,
+  computeProgrammeSpanMinutes,
+  invalidateEpgSourceCache,
 } from "../application/epg.js";
 import {
   isTraktMode,
@@ -622,9 +626,10 @@ export function openMobileChannelPicker() {
 
 function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true } = {}) {
   const minuteHeight = getMobileMinuteHeight();
-  const totalMinutes = 1440;
   const dayStart = new Date(dayStr + "T00:00:00");
-  const dayEnd = new Date(dayStart.getTime() + totalMinutes * 60 * 1000);
+  const dayEnd = new Date(dayStart);
+  dayEnd.setDate(dayEnd.getDate() + 1);
+  const totalMinutes = Math.max(60, Math.round((dayEnd.getTime() - dayStart.getTime()) / 60000));
   const now = new Date();
   const todayStr = formatLocalDateStr(now);
   const isToday = dayStr === todayStr;
@@ -640,8 +645,9 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
   const slotHeight = stepMin * minuteHeight;
   const gutterFrag = document.createDocumentFragment();
   for (let min = 0; min < totalMinutes; min += stepMin) {
-    const h = Math.floor(min / 60) % 24;
-    const m = min % 60;
+    const slotDate = new Date(dayStart.getTime() + min * 60000);
+    const h = slotDate.getHours();
+    const m = slotDate.getMinutes();
     const slot = document.createElement("div");
     slot.className = `mobile-time-slot${m === 0 ? " full-hour" : ""}`;
     slot.style.height = `${slotHeight}px`;
@@ -658,18 +664,12 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
   let actualEl = null;
 
   dayProgs.forEach((prog) => {
-    const startDiffMin =
-      prog.start <= dayStart
-        ? 0
-        : Math.max(0, prog.start.getHours() * 60 + prog.start.getMinutes());
-    const endDiffMin =
-      prog.stop >= dayEnd
-        ? totalMinutes
-        : Math.min(
-            totalMinutes,
-            prog.stop.getHours() * 60 + prog.stop.getMinutes(),
-          );
-    const durationMin = endDiffMin - startDiffMin;
+    const { startDiffMin, durationMin } = computeProgrammeSpanMinutes(
+      prog.start,
+      prog.stop,
+      dayStart,
+      totalMinutes,
+    );
     if (durationMin <= 0) return;
 
     const topPx = startDiffMin * minuteHeight;
@@ -716,7 +716,7 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
         <span class="mobile-prog-title">${escapeHtml(prog.title)}</span>
         <div class="mobile-prog-actions">
           ${badgesHtml}
-          <button type="button" class="mobile-prog-fav-btn ${isFav ? "active" : ""}" aria-label="Favorite">
+          <button type="button" class="mobile-prog-fav-btn ${isFav ? "active" : ""}" aria-label="${escapeHtml(t("favorites_btn"))}">
             ${iconHtml(isFav ? "star-filled" : "star", 15)}
           </button>
         </div>
@@ -731,10 +731,11 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
   progsCol.appendChild(cardsFrag);
 
   if (showNowLine && isToday) {
-    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const nowMin = Math.max(0, (now.getTime() - dayStart.getTime()) / 60000);
     const nowLine = document.createElement("div");
     nowLine.id = "mobileNowLine";
     nowLine.className = "mobile-now-line";
+    nowLine.dataset.dayStr = dayStr;
     nowLine.style.top = `${nowMin * minuteHeight}px`;
     progsCol.appendChild(nowLine);
   }
@@ -746,7 +747,8 @@ function buildDayTimelineElement(channel, dayStr, dayProgs, { showNowLine = true
 
 function getProgrammesForDay(progs, dayStr) {
   const dayStart = new Date(dayStr + "T00:00:00");
-  const dayEnd = new Date(dayStart.getTime() + 1440 * 60 * 1000);
+  const dayEnd = new Date(dayStart);
+  dayEnd.setDate(dayEnd.getDate() + 1);
   return progs.filter(
     (p) =>
       p.start &&
@@ -1121,7 +1123,9 @@ export function renderMobileNowLine() {
   const line = document.getElementById("mobileNowLine");
   if (!line) return;
   const now = new Date();
-  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const dayStr = line.dataset.dayStr || formatLocalDateStr(now);
+  const dayStart = new Date(`${dayStr}T00:00:00`);
+  const nowMin = Math.max(0, (now.getTime() - dayStart.getTime()) / 60000);
   line.style.top = `${nowMin * getMobileMinuteHeight()}px`;
 }
 
@@ -1140,7 +1144,8 @@ export function scrollMobileToNow() {
     }
 
     const now = new Date();
-    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const dayStart = new Date(`${formatLocalDateStr(now)}T00:00:00`);
+    const nowMin = Math.max(0, (now.getTime() - dayStart.getTime()) / 60000);
     const minuteHeight = getMobileMinuteHeight();
     stage.scrollTop = Math.max(
       0,
@@ -1285,44 +1290,49 @@ export async function editActiveChannel() {
     ? ch.id.split("::").slice(1).join("::")
     : ch.id;
 
-  if (result.action === "reset") {
-    await invoke("rename_channel", {
-      sourceId: targetSrc,
-      channelId: targetChId,
-      name: "",
-    });
-    ch.customName = null;
-    ch.name = ch.originalName || ch.name;
-  } else if (result.action === "save") {
-    await invoke("rename_channel", {
-      sourceId: targetSrc,
-      channelId: targetChId,
-      name: result.name,
-    });
-    const savedLogo =
-      (await invoke("set_channel_logo", {
+  try {
+    if (result.action === "reset") {
+      await invoke("rename_channel", {
         sourceId: targetSrc,
         channelId: targetChId,
-        logoUrl: result.logo,
-      })) ?? result.logo;
-    ch.customName = result.name || null;
-    ch.name = result.name || ch.originalName || ch.name;
-    ch.customIcon = savedLogo || null;
-    ch.cachedIcon = null;
-    ch.iconFailed = false;
-    if (savedLogo) {
-      invoke("cache_logo", { url: savedLogo })
-        .then((dataUri) => {
-          ch.cachedIcon = dataUri;
-          ch.iconFailed = false;
-          updateMobileChannelBar();
-        })
-        .catch(() => {
-          ch.iconFailed = true;
-        });
+        name: "",
+      });
+      ch.customName = null;
+      ch.name = ch.originalName || ch.name;
+    } else if (result.action === "save") {
+      await invoke("rename_channel", {
+        sourceId: targetSrc,
+        channelId: targetChId,
+        name: result.name,
+      });
+      const savedLogo =
+        (await invoke("set_channel_logo", {
+          sourceId: targetSrc,
+          channelId: targetChId,
+          logoUrl: result.logo,
+        })) ?? result.logo;
+      ch.customName = result.name || null;
+      ch.name = result.name || ch.originalName || ch.name;
+      ch.customIcon = savedLogo || null;
+      ch.cachedIcon = null;
+      ch.iconFailed = false;
+      if (savedLogo) {
+        invoke("cache_logo", { url: savedLogo })
+          .then((dataUri) => {
+            ch.cachedIcon = dataUri;
+            ch.iconFailed = false;
+            updateMobileChannelBar();
+          })
+          .catch(() => {
+            ch.iconFailed = true;
+          });
+      }
     }
+    invalidateEpgSourceCache(targetSrc);
+    updateMobileChannelBar();
+  } catch (err) {
+    await showAlert(t("alert_error_title"), formatBackendError(err));
   }
-  updateMobileChannelBar();
 }
 
 export function bindMobileEpgGestures() {
@@ -1369,6 +1379,16 @@ export function bindMobileEpgGestures() {
     );
 
     if (withVisualDrag && stageEl) {
+      let dragRafId = null;
+      let latestDx = 0;
+
+      const cancelPendingDragRaf = () => {
+        if (dragRafId !== null) {
+          cancelAnimationFrame(dragRafId);
+          dragRafId = null;
+        }
+      };
+
       el.addEventListener(
         "touchmove",
         (e) => {
@@ -1380,12 +1400,19 @@ export function bindMobileEpgGestures() {
             axisLock = Math.abs(dx) > Math.abs(dy) * 1.35 ? "x" : "y";
           }
           if (axisLock === "x") {
-            stageEl.classList.add("is-dragging-x");
-            stageEl.style.transition = "none";
-            const clamped = Math.max(-130, Math.min(130, dx * 0.45));
-            const fade = Math.max(0.62, 1 - Math.abs(dx) / 420);
-            stageEl.style.transform = `translate3d(${clamped}px, 0, 0)`;
-            stageEl.style.opacity = String(fade);
+            latestDx = dx;
+            if (dragRafId === null) {
+              dragRafId = requestAnimationFrame(() => {
+                dragRafId = null;
+                if (axisLock !== "x") return;
+                stageEl.classList.add("is-dragging-x");
+                stageEl.style.transition = "none";
+                const clamped = Math.max(-130, Math.min(130, latestDx * 0.45));
+                const fade = Math.max(0.62, 1 - Math.abs(latestDx) / 420);
+                stageEl.style.transform = `translate3d(${clamped}px, 0, 0)`;
+                stageEl.style.opacity = String(fade);
+              });
+            }
           }
         },
         { passive: true },
@@ -1394,10 +1421,19 @@ export function bindMobileEpgGestures() {
       el.addEventListener(
         "touchcancel",
         () => {
+          cancelPendingDragRaf();
           axisLock = null;
           resetStageDrag(true);
         },
         { passive: true },
+      );
+
+      el.addEventListener(
+        "touchend",
+        () => {
+          cancelPendingDragRaf();
+        },
+        { passive: true, capture: true },
       );
     }
 

@@ -253,33 +253,20 @@ export function loadSourcesDropdown() {
     state.currentSourceId = e.target.value;
     syncMobileSourceDropdown();
     updateAllFavBtnState();
-    await invoke("set_setting", {
-      key: "current_source_id",
-      value: state.currentSourceId,
-    });
+    try {
+      await invoke("set_setting", {
+        key: "current_source_id",
+        value: state.currentSourceId,
+      });
+    } catch (err) {
+      console.warn("[Sources] set_setting hiba:", err);
+    }
     fetchEPG();
   };
 
   const allFavBtn = document.getElementById("allFavChannelsBtn");
   if (allFavBtn) {
-    allFavBtn.onclick = async () => {
-      state.activeSingleChannelId = null;
-      if (state.currentSourceId === "__ALL_FAVORITES__") {
-        if (state.sources.length > 0) {
-          state.currentSourceId = state.sources[0].id;
-        }
-      } else {
-        state.currentSourceId = "__ALL_FAVORITES__";
-      }
-      sourceSelect.value = state.currentSourceId;
-      syncMobileSourceDropdown();
-      updateAllFavBtnState();
-      await invoke("set_setting", {
-        key: "current_source_id",
-        value: state.currentSourceId,
-      });
-      fetchEPG();
-    };
+    allFavBtn.onclick = () => toggleAllFavoritesView();
   }
 
   // A-Z sort button
@@ -395,6 +382,45 @@ export async function downloadSource(id, options = {}) {
   }
 }
 
+export async function toggleAllFavoritesView() {
+  const sourceSelect = document.getElementById("sourceSelect");
+  state.activeSingleChannelId = null;
+  if (state.currentSourceId === "__ALL_FAVORITES__") {
+    if (state.sources.length > 0) {
+      state.currentSourceId = state.sources[0].id;
+    }
+  } else {
+    state.currentSourceId = "__ALL_FAVORITES__";
+  }
+  if (sourceSelect) sourceSelect.value = state.currentSourceId;
+  syncMobileSourceDropdown();
+  updateAllFavBtnState();
+  try {
+    await invoke("set_setting", {
+      key: "current_source_id",
+      value: state.currentSourceId,
+    });
+  } catch (err) {
+    console.warn("[Sources] set_setting hiba:", err);
+  }
+  fetchEPG();
+}
+
+function setSourceRowBusyUi(sourceId, busy) {
+  const row = document.querySelector(`.source-item[data-source-id="${CSS.escape(sourceId)}"]`);
+  if (!row) return;
+  const updBtn = row.querySelector(".btn-source-update");
+  if (updBtn) {
+    updBtn.disabled = busy;
+    updBtn.textContent = busy ? t("status_updating") : t("btn_update");
+  }
+  row
+    .querySelectorAll(".btn-order-arrow, .btn-source-edit, .btn-source-delete")
+    .forEach((b) => {
+      b.disabled = busy;
+    });
+}
+
 export async function updateAllSources() {
   if (state.isUpdatingAllSources || state.deletingSources.size > 0) return;
   if (!state.sources || state.sources.length === 0) {
@@ -410,7 +436,6 @@ export async function updateAllSources() {
   const originalText = btn ? btn.textContent : t("btn_update_all");
 
   const sourcesToUpdate = [...state.sources];
-  loadSourcesDropdown();
 
   let updatedCount = 0;
   let hasErrors = false;
@@ -428,7 +453,7 @@ export async function updateAllSources() {
       }
 
       state.downloadingSources.add(s.id);
-      loadSourcesDropdown();
+      setSourceRowBusyUi(s.id, true);
 
       try {
         await invoke("update_source_epg", { sourceId: s.id, url: s.url });
@@ -439,10 +464,7 @@ export async function updateAllSources() {
         hasErrors = true;
       } finally {
         state.downloadingSources.delete(s.id);
-        try {
-          state.sources = await invoke("get_sources");
-        } catch (_) {}
-        loadSourcesDropdown();
+        setSourceRowBusyUi(s.id, false);
       }
     }
   } finally {
@@ -638,11 +660,17 @@ export function initSources() {
     const name = document.getElementById("sourceNameInput").value.trim();
     const url = document.getElementById("sourceUrlInput").value.trim();
     const countryCode = document.getElementById("sourceCountrySelect").value;
-    const timeOffset =
-      parseInt(document.getElementById("sourceOffsetInput").value, 10) || 0;
+    const rawOffset = parseInt(document.getElementById("sourceOffsetInput").value, 10);
+    const timeOffset = Number.isNaN(rawOffset)
+      ? 0
+      : Math.max(-24, Math.min(24, rawOffset));
 
-    if (!name || !url)
+    if (!name || !url) {
       return await showAlert(t("alert_warning_title"), t("alert_fill_fields"));
+    }
+    if (!/^https?:\/\/\S+$/i.test(url)) {
+      return await showAlert(t("alert_warning_title"), t("err_invalid_url"));
+    }
 
     const sourceObj = {
       id: editId ? editId : "src_" + Date.now(),
@@ -653,17 +681,21 @@ export function initSources() {
       timeOffset,
     };
 
-    await invoke("save_source", { source: sourceObj });
-    invalidateEpgSourceCache(sourceObj.id);
-    await refreshSourcesFromDb();
+    try {
+      await invoke("save_source", { source: sourceObj });
+      invalidateEpgSourceCache(sourceObj.id);
+      await refreshSourcesFromDb();
 
-    resetSourceForm();
+      resetSourceForm();
 
-    if (!state.currentSourceId || editId === state.currentSourceId) {
-      state.currentSourceId = sourceObj.id;
-      document.getElementById("sourceSelect").value = state.currentSourceId;
-      syncMobileSourceDropdown();
-      await fetchEPG({ forceReload: true });
+      if (!state.currentSourceId || editId === state.currentSourceId) {
+        state.currentSourceId = sourceObj.id;
+        document.getElementById("sourceSelect").value = state.currentSourceId;
+        syncMobileSourceDropdown();
+        await fetchEPG({ forceReload: true });
+      }
+    } catch (err) {
+      await showAlert(t("alert_error_title"), String(err));
     }
   };
 }

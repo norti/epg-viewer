@@ -1,5 +1,5 @@
 import { t } from "../application/i18n.js";
-import { iconHtml } from "../application/ui.js";
+import { iconHtml, escapeHtml } from "../application/ui.js";
 
 const MIN_ZOOM_SCALE = 1;
 const MAX_ZOOM_SCALE = 3.5;
@@ -196,7 +196,7 @@ function ensureLightboxDom() {
   overlay.innerHTML = `
     <div class="mobile-lightbox-header">
       <div class="mobile-lightbox-title" id="mobileLightboxTitle"></div>
-      <button type="button" class="mobile-lightbox-close" id="mobileLightboxClose" aria-label="${t("mobile_lightbox_close")}">
+      <button type="button" class="mobile-lightbox-close" id="mobileLightboxClose" aria-label="${escapeHtml(t("mobile_lightbox_close"))}" data-i18n-aria-label="mobile_lightbox_close">
         ${iconHtml("x", 20)}
       </button>
     </div>

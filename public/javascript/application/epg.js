@@ -154,9 +154,31 @@ function getLocalDayBoundsTs(dateStr) {
     dateStr: targetStr,
     dayStart,
     dayEnd,
+    totalMinutes: Math.max(60, Math.round((dayEnd.getTime() - dayStart.getTime()) / 60000)),
     dayStartTs: Math.floor(dayStart.getTime() / 1000),
     dayEndTs: Math.floor(dayEnd.getTime() / 1000),
     tzOffsetSecs: -dayStart.getTimezoneOffset() * 60,
+  };
+}
+
+export function computeProgrammeSpanMinutes(
+  progStart,
+  progStop,
+  dayStart,
+  totalMinutes = 1440,
+) {
+  const startDiffMin = Math.max(
+    0,
+    (progStart.getTime() - dayStart.getTime()) / 60000,
+  );
+  const endDiffMin = Math.min(
+    totalMinutes,
+    (progStop.getTime() - dayStart.getTime()) / 60000,
+  );
+  return {
+    startDiffMin,
+    endDiffMin,
+    durationMin: endDiffMin - startDiffMin,
   };
 }
 
@@ -661,7 +683,6 @@ function createProgrammeCardElement(prog, channel, opts) {
   }
   const {
     dayStart,
-    dayEnd,
     totalMinutes,
     isHorizontal,
     minuteScale,
@@ -669,18 +690,12 @@ function createProgrammeCardElement(prog, channel, opts) {
     isHighlight,
   } = opts;
 
-  const startDiffMin =
-    prog.start <= dayStart
-      ? 0
-      : Math.max(0, prog.start.getHours() * 60 + prog.start.getMinutes());
-  const endDiffMin =
-    prog.stop >= dayEnd
-      ? totalMinutes
-      : Math.min(
-          totalMinutes,
-          prog.stop.getHours() * 60 + prog.stop.getMinutes(),
-        );
-  const durationMin = endDiffMin - startDiffMin;
+  const { startDiffMin, durationMin } = computeProgrammeSpanMinutes(
+    prog.start,
+    prog.stop,
+    dayStart,
+    totalMinutes,
+  );
   if (durationMin <= 0) return null;
 
   const isFav = isProgrammeFavorite(prog.title, prog.favKey);
@@ -1488,11 +1503,23 @@ export function renderEPG(options = {}) {
   );
   document.documentElement.style.setProperty("--step-min", state.currentStepMin);
 
-  const totalMinutes = 1440;
+  const bounds = state.activeSingleChannelId
+    ? null
+    : getLocalDayBoundsTs(state.selectedDateStr);
+  const totalMinutes = bounds ? bounds.totalMinutes : 1440;
+  const slotDayStart = bounds ? bounds.dayStart : null;
   const timeFrag = document.createDocumentFragment();
   for (let min = 0; min < totalMinutes; min += state.currentStepMin) {
-    const h = Math.floor(min / 60) % 24;
-    const m = min % 60;
+    let h;
+    let m;
+    if (slotDayStart) {
+      const slotDate = new Date(slotDayStart.getTime() + min * 60000);
+      h = slotDate.getHours();
+      m = slotDate.getMinutes();
+    } else {
+      h = Math.floor(min / 60) % 24;
+      m = min % 60;
+    }
     const timeDiv = document.createElement("div");
     timeDiv.className = isHorizontal ? "timeline-slot" : "time-slot";
     if (m === 0) timeDiv.classList.add("full-hour");
@@ -1563,7 +1590,7 @@ export function renderEPG(options = {}) {
     if (activeBadge) activeBadge.classList.add("u-hidden");
   }
 
-  const bounds = getLocalDayBoundsTs(state.selectedDateStr);
+  const activeBounds = bounds || getLocalDayBoundsTs(state.selectedDateStr);
   const visibleChannels = getFilteredVisibleChannels(filterText);
 
   const rootStyle = getComputedStyle(document.documentElement);
@@ -1596,11 +1623,11 @@ export function renderEPG(options = {}) {
   virtualState.minuteScale = minuteScale;
   virtualState.unitSize = unitSize;
   virtualState.totalMinutes = totalMinutes;
-  virtualState.dayStart = bounds.dayStart;
-  virtualState.dayEnd = bounds.dayEnd;
-  virtualState.dayStartTs = bounds.dayStartTs;
-  virtualState.dayEndTs = bounds.dayEndTs;
-  virtualState.dateStr = bounds.dateStr;
+  virtualState.dayStart = activeBounds.dayStart;
+  virtualState.dayEnd = activeBounds.dayEnd;
+  virtualState.dayStartTs = activeBounds.dayStartTs;
+  virtualState.dayEndTs = activeBounds.dayEndTs;
+  virtualState.dateStr = activeBounds.dateStr;
 
   if (!virtualState.scrollListenerAttached && viewport) {
     virtualState.scrollListenerAttached = true;
@@ -2071,7 +2098,8 @@ export function renderNowLine() {
     const todayWrapper = document.querySelector(`[data-date-str="${todayStr}"]`);
     if (!todayWrapper) return;
 
-    const currentMin = now.getHours() * 60 + now.getMinutes();
+    const todayStart = new Date(`${todayStr}T00:00:00`);
+    const currentMin = Math.max(0, (now.getTime() - todayStart.getTime()) / 60000);
 
     if (state.currentLayout === "horizontal") {
       const progGrid = todayWrapper.querySelector(".channel-row-programmes");
@@ -2095,7 +2123,8 @@ export function renderNowLine() {
   }
 
   if (state.selectedDateStr === todayStr) {
-    const currentMin = now.getHours() * 60 + now.getMinutes();
+    const todayStart = virtualState.dayStart || new Date(`${todayStr}T00:00:00`);
+    const currentMin = Math.max(0, (now.getTime() - todayStart.getTime()) / 60000);
     const container = document.getElementById("channelsContainer");
     if (!container) return;
 
@@ -2143,7 +2172,8 @@ export function scrollToNow() {
 
   if (state.activeSingleChannelId) {
     const todayWrapper = document.querySelector(`[data-date-str="${todayStr}"]`);
-    const currentMin = now.getHours() * 60 + now.getMinutes();
+    const todayStart = new Date(`${todayStr}T00:00:00`);
+    const currentMin = Math.max(0, (now.getTime() - todayStart.getTime()) / 60000);
 
     if (state.currentLayout === "horizontal") {
       const minuteScale = getEffectiveMinuteScale();
@@ -2172,13 +2202,14 @@ export function scrollToNow() {
       earliestStartMin =
         effDate <= dayStart
           ? 0
-          : effDate.getHours() * 60 + effDate.getMinutes();
+          : (effDate.getTime() - dayStart.getTime()) / 60000;
     }
 
     const minuteScale = getEffectiveMinuteScale();
     if (earliestStartMin !== null && earliestStartMin > 0) {
       // If earliest programme on today starts close to or before now, align near now; otherwise earliest start
-      const nowMin = now.getHours() * 60 + now.getMinutes();
+      const dayStart = new Date(`${todayStr}T00:00:00`);
+      const nowMin = Math.max(0, (now.getTime() - dayStart.getTime()) / 60000);
       const targetMin = Math.max(earliestStartMin, nowMin - 90);
       viewport.scrollLeft = Math.max(0, targetMin * minuteScale);
     } else {
@@ -2304,6 +2335,48 @@ function setupViewportPan() {
   );
 }
 
+export async function setGridTimeStep(stepMin) {
+  const parsed = parseInt(stepMin, 10);
+  if (Number.isNaN(parsed)) return;
+  state.currentStepMin = parsed;
+  state.currentMinuteHeight = VIEW_HEIGHT_MAP[state.currentStepMin] || 2;
+  const viewSelect = document.getElementById("viewSelect");
+  if (viewSelect && String(viewSelect.value) !== String(parsed)) {
+    viewSelect.value = String(parsed);
+  }
+  try {
+    await invoke("set_setting", {
+      key: "view_step_min",
+      value: String(state.currentStepMin),
+    });
+    await invoke("set_setting", {
+      key: "view_minute_height",
+      value: String(state.currentMinuteHeight),
+    });
+  } catch (err) {
+    console.warn("[EPG] set_setting timeStep hiba:", err);
+  }
+  renderEPG({ preserveScroll: true });
+}
+
+export async function jumpToTodayNow() {
+  const todayStr = formatLocalDateStr(new Date());
+  if (!state.activeSingleChannelId) {
+    const dateSelect = document.getElementById("dateSelect");
+    const hasToday =
+      dateSelect &&
+      Array.from(dateSelect.options).some((o) => o.value === todayStr);
+    if (hasToday && state.selectedDateStr !== todayStr) {
+      state.selectedDateStr = todayStr;
+      dateSelect.value = state.selectedDateStr;
+      updateDateNavBtns();
+      await ensureDayActiveChannels(state.currentSourceId, todayStr);
+      renderEPG();
+    }
+  }
+  scrollToNow();
+}
+
 export function initEpg() {
   const mainSearchInput = document.getElementById("searchInput");
   const mainClearBtn = document.getElementById("clearSearchBtn");
@@ -2316,19 +2389,7 @@ export function initEpg() {
 
   const viewSelect = document.getElementById("viewSelect");
   if (viewSelect) {
-    viewSelect.onchange = async (e) => {
-      state.currentStepMin = parseInt(e.target.value, 10);
-      state.currentMinuteHeight = VIEW_HEIGHT_MAP[state.currentStepMin] || 2;
-      await invoke("set_setting", {
-        key: "view_step_min",
-        value: String(state.currentStepMin),
-      });
-      await invoke("set_setting", {
-        key: "view_minute_height",
-        value: String(state.currentMinuteHeight),
-      });
-      renderEPG({ preserveScroll: true });
-    };
+    viewSelect.onchange = (e) => setGridTimeStep(e.target.value);
   }
 
   const layoutToggleBtn = document.getElementById("layoutToggleBtn");
@@ -2369,23 +2430,7 @@ export function initEpg() {
     };
   }
 
-  document.getElementById("nowBtn").onclick = async () => {
-    const todayStr = formatLocalDateStr(new Date());
-    if (!state.activeSingleChannelId) {
-      const dateSelect = document.getElementById("dateSelect");
-      const hasToday =
-        dateSelect &&
-        Array.from(dateSelect.options).some((o) => o.value === todayStr);
-      if (hasToday && state.selectedDateStr !== todayStr) {
-        state.selectedDateStr = todayStr;
-        dateSelect.value = state.selectedDateStr;
-        updateDateNavBtns();
-        await ensureDayActiveChannels(state.currentSourceId, todayStr);
-        renderEPG();
-      }
-    }
-    scrollToNow();
-  };
+  document.getElementById("nowBtn").onclick = () => jumpToTodayNow();
 
   setInterval(() => {
     if (typeof document !== "undefined" && document.hidden) return;

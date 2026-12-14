@@ -24,42 +24,68 @@ export function fuzzySearchMatch(target, query, options) {
   return SearchUtils.fuzzyMatch(target, query, options);
 }
 
+let dialogQueue = Promise.resolve();
+
+function enqueueDialog(task) {
+  const next = dialogQueue.then(task, task);
+  dialogQueue = next.catch(() => {});
+  return next;
+}
+
 export function showDialog({ title, message, isConfirm = false }) {
-  return new Promise((resolve) => {
-    const titleEl = document.getElementById("customConfirmTitle");
-    const msgEl = document.getElementById("customConfirmMessage");
-    const overlay = document.getElementById("customConfirmOverlay");
-    const okBtn = document.getElementById("customConfirmOkBtn");
-    const cancelBtn = document.getElementById("customConfirmCancelBtn");
-    const closeBtn = document.getElementById("customConfirmClose");
+  return enqueueDialog(
+    () =>
+      new Promise((resolve) => {
+        const titleEl = document.getElementById("customConfirmTitle");
+        const msgEl = document.getElementById("customConfirmMessage");
+        const overlay = document.getElementById("customConfirmOverlay");
+        const okBtn = document.getElementById("customConfirmOkBtn");
+        const cancelBtn = document.getElementById("customConfirmCancelBtn");
+        const closeBtn = document.getElementById("customConfirmClose");
 
-    if (titleEl) titleEl.textContent = title;
-    if (msgEl) msgEl.textContent = message;
+        if (titleEl) titleEl.textContent = title;
+        if (msgEl) msgEl.textContent = message;
 
-    if (isConfirm) {
-      if (cancelBtn) {
-        cancelBtn.classList.remove("u-hidden");
-        cancelBtn.textContent = t("btn_cancel");
-      }
-    } else {
-      if (cancelBtn) cancelBtn.classList.add("u-hidden");
-    }
-    if (okBtn) okBtn.textContent = t("btn_ok");
+        if (isConfirm) {
+          if (cancelBtn) {
+            cancelBtn.classList.remove("u-hidden");
+            cancelBtn.textContent = t("btn_cancel");
+          }
+        } else {
+          if (cancelBtn) cancelBtn.classList.add("u-hidden");
+        }
+        if (okBtn) okBtn.textContent = t("btn_ok");
 
-    const cleanup = (result) => {
-      if (overlay) overlay.classList.remove("active");
-      if (okBtn) okBtn.onclick = null;
-      if (cancelBtn) cancelBtn.onclick = null;
-      if (closeBtn) closeBtn.onclick = null;
-      resolve(result);
-    };
+        const onKeyDown = (e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            cleanup(!isConfirm);
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            cleanup(true);
+          }
+        };
 
-    if (okBtn) okBtn.onclick = () => cleanup(true);
-    if (cancelBtn) cancelBtn.onclick = () => cleanup(false);
-    if (closeBtn) closeBtn.onclick = () => cleanup(false);
+        const cleanup = (result) => {
+          document.removeEventListener("keydown", onKeyDown, true);
+          if (overlay) overlay.classList.remove("active");
+          if (okBtn) okBtn.onclick = null;
+          if (cancelBtn) cancelBtn.onclick = null;
+          if (closeBtn) closeBtn.onclick = null;
+          resolve(result);
+        };
 
-    if (overlay) overlay.classList.add("active");
-  });
+        if (okBtn) okBtn.onclick = () => cleanup(true);
+        if (cancelBtn) cancelBtn.onclick = () => cleanup(false);
+        if (closeBtn) closeBtn.onclick = () => cleanup(!isConfirm);
+        document.addEventListener("keydown", onKeyDown, true);
+
+        if (overlay) overlay.classList.add("active");
+        setTimeout(() => {
+          okBtn?.focus?.();
+        }, 40);
+      }),
+  );
 }
 
 export function showConfirm(title, message) {
@@ -71,42 +97,45 @@ export function showAlert(title, message) {
 }
 
 export function showPrompt(title, message, defaultValue = "") {
-  return new Promise((resolve) => {
-    document.getElementById("customPromptTitle").textContent = title;
-    document.getElementById("customPromptMessage").textContent = message;
-    const overlay = document.getElementById("customPromptOverlay");
-    const input = document.getElementById("customPromptInput");
-    const okBtn = document.getElementById("customPromptOkBtn");
-    const cancelBtn = document.getElementById("customPromptCancelBtn");
-    const closeBtn = document.getElementById("customPromptClose");
+  return enqueueDialog(
+    () =>
+      new Promise((resolve) => {
+        document.getElementById("customPromptTitle").textContent = title;
+        document.getElementById("customPromptMessage").textContent = message;
+        const overlay = document.getElementById("customPromptOverlay");
+        const input = document.getElementById("customPromptInput");
+        const okBtn = document.getElementById("customPromptOkBtn");
+        const cancelBtn = document.getElementById("customPromptCancelBtn");
+        const closeBtn = document.getElementById("customPromptClose");
 
-    input.value = defaultValue;
-    okBtn.textContent = t("btn_ok");
-    cancelBtn.textContent = t("btn_cancel");
+        input.value = defaultValue;
+        okBtn.textContent = t("btn_ok");
+        cancelBtn.textContent = t("btn_cancel");
 
-    const cleanup = (val) => {
-      overlay.classList.remove("active");
-      okBtn.onclick = null;
-      cancelBtn.onclick = null;
-      closeBtn.onclick = null;
-      input.onkeydown = null;
-      resolve(val);
-    };
+        const cleanup = (val) => {
+          overlay.classList.remove("active");
+          okBtn.onclick = null;
+          cancelBtn.onclick = null;
+          closeBtn.onclick = null;
+          input.onkeydown = null;
+          resolve(val);
+        };
 
-    okBtn.onclick = () => cleanup(input.value.trim());
-    cancelBtn.onclick = () => cleanup(null);
-    closeBtn.onclick = () => cleanup(null);
-    input.onkeydown = (e) => {
-      if (e.key === "Enter") cleanup(input.value.trim());
-      if (e.key === "Escape") cleanup(null);
-    };
+        okBtn.onclick = () => cleanup(input.value.trim());
+        cancelBtn.onclick = () => cleanup(null);
+        closeBtn.onclick = () => cleanup(null);
+        input.onkeydown = (e) => {
+          if (e.key === "Enter") cleanup(input.value.trim());
+          if (e.key === "Escape") cleanup(null);
+        };
 
-    overlay.classList.add("active");
-    setTimeout(() => {
-      input.focus();
-      input.select();
-    }, 60);
-  });
+        overlay.classList.add("active");
+        setTimeout(() => {
+          input.focus();
+          input.select();
+        }, 60);
+      }),
+  );
 }
 
 export function showRestoreOptionsModal({
@@ -342,12 +371,15 @@ export async function openLogoSearchModal(channelName, countryCode = "HU") {
     selected: countryCode || "HU",
   });
 
+  let logoSearchSeq = 0;
+
   return new Promise((resolve) => {
     const doSearch = async () => {
       const q = input.value.trim();
       const c = countrySelect.value;
       if (!q) return;
 
+      const seq = ++logoSearchSeq;
       statusEl.classList.remove("u-hidden");
       statusEl.textContent = t("logo_search_searching");
       gridEl.innerHTML = "";
@@ -358,6 +390,7 @@ export async function openLogoSearchModal(channelName, countryCode = "HU") {
           query: q,
           countryCode: c,
         });
+        if (seq !== logoSearchSeq) return;
 
         statusEl.classList.add("u-hidden");
         execBtn.disabled = false;
@@ -371,6 +404,8 @@ export async function openLogoSearchModal(channelName, countryCode = "HU") {
         results.forEach((item) => {
           const card = document.createElement("div");
           card.className = "logo-card";
+          card.setAttribute("role", "button");
+          card.setAttribute("tabindex", "0");
 
           let badgeClass = "badge-tv-logo";
           if (item.sourceName.startsWith("iptv-org")) badgeClass = "badge-iptv-org";
@@ -389,17 +424,25 @@ export async function openLogoSearchModal(channelName, countryCode = "HU") {
           const imgWrap = card.querySelector(".logo-card-img-wrap");
           appendSafeImage(imgWrap, item.thumbUrl || item.url, {
             onErrorMode: "errSpan",
+            lazy: true,
           });
 
           card.onclick = () => {
             closeModal(item.url);
           };
+          card.onkeydown = (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              closeModal(item.url);
+            }
+          };
 
           gridEl.appendChild(card);
         });
       } catch (err) {
+        if (seq !== logoSearchSeq) return;
         statusEl.classList.remove("u-hidden");
-        statusEl.textContent = t("logo_search_error") + " " + err;
+        statusEl.textContent = t("logo_search_error") + " " + formatBackendError(err);
         execBtn.disabled = false;
       }
     };
@@ -775,12 +818,47 @@ export function isSafeImageSrc(url) {
   return !/^[a-z][a-z0-9+.-]*:/i.test(trimmed);
 }
 
+export function formatBackendError(err) {
+  const raw = String(err || "").trim();
+  if (!raw) return t("status_error");
+  if (raw.includes("ERR_TMDB_KEY_MISSING")) return t("tmdb_err_key_missing");
+  if (raw.includes("ERR_TMDB_INVALID_KEY")) return t("tmdb_err_invalid_key");
+  if (raw.includes("ERR_INVALID_URL")) return t("err_invalid_url");
+  if (raw.includes("ERR_SAF_FILE_TOO_LARGE")) return t("err_file_too_large");
+  return raw;
+}
+
+export async function runUiAction(fn, options = {}) {
+  try {
+    return await fn();
+  } catch (err) {
+    console.error("[UI Action error]:", err);
+    if (typeof options.onError === "function") {
+      try {
+        await options.onError(err);
+      } catch (_) {}
+    } else if (!options.silent) {
+      await showAlert(
+        t("alert_error_title"),
+        formatBackendError(err),
+      ).catch(() => {});
+    }
+    return null;
+  }
+}
+
 export function appendSafeImage(container, src, options = {}) {
   if (!container || !isSafeImageSrc(src)) return null;
+  const trimmed = src.trim();
   const img = document.createElement("img");
   if (options.className) img.className = options.className;
   img.alt = "";
-  img.src = src.trim();
+  img.decoding = "async";
+  if (options.lazy) img.loading = "lazy";
+  if (/^https?:\/\//i.test(trimmed)) {
+    img.referrerPolicy = "no-referrer";
+  }
+  img.src = trimmed;
   img.onerror = () => {
     img.onerror = null;
     if (options.onErrorMode === "errSpan") {

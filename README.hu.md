@@ -17,6 +17,16 @@ Ez **NEM** lejátszó/stream alkalmazás, csak egy funkciókban gazdag műsorúj
 - **[Legfrissebb APK letöltése (Android Universal)](https://epg.norti.workers.dev/download/latest/android)** _(Cloudflare R2)_
 - **[Változásnapló](CHANGELOG.md)** · **[Kiadások](https://github.com/norti/epg-viewer/releases)** · **[Adatvédelmi irányelvek (EN)](PRIVACY_POLICY.md)** · **[Felhasználási feltételek (EN)](TERMS_OF_SERVICE.md)**
 
+## Fejlesztés és tesztelés (Windows és Android)
+
+- **Előfeltételek:** Rust toolchain (`rustup`, Androidhoz `aarch64-linux-android` target), Tauri CLI (`cargo-tauri`), Node.js (`eslint` csomaggal), valamint Android SDK/NDK (APK buildhez NDK r28+ és JDK 17+).
+- **Teljes ellenőrző kapu futtatása (Windows + Android check + Node tesztek + ESLint):**
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
+  ```
+- **Csak Rust egységtesztek:** `cargo test --manifest-path src-tauri/Cargo.toml`
+- **Android debug APK build:** `cargo tauri android build --debug --apk --target aarch64`
+
 ![](screenshots/epg-viewer_01.png)
 ![](screenshots/epg-viewer_02.png)
 ![](screenshots/epg-viewer_03.png)

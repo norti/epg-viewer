@@ -37,7 +37,7 @@ function ensureSheetDom() {
       <div class="mobile-sheet-handle"></div>
       <div class="mobile-sheet-header">
         <span class="mobile-sheet-title" id="mobileChannelSheetTitle"></span>
-        <button type="button" class="mobile-sheet-close" id="mobileChannelSheetClose" aria-label="Close">
+        <button type="button" class="mobile-sheet-close" id="mobileChannelSheetClose" aria-label="${escapeHtml(t("mobile_lightbox_close"))}" data-i18n-aria-label="mobile_lightbox_close">
           ${iconHtml("x", 18)}
         </button>
       </div>
@@ -243,9 +243,10 @@ function updateSheetVirtualWindow() {
   }
 }
 
-function renderSheetList() {
+function renderSheetList({ scrollToActive = false } = {}) {
   const listEl = document.getElementById("mobileChannelSheetList");
   if (!listEl) return;
+  const prevScrollTop = scrollToActive ? 0 : listEl.scrollTop;
 
   const query = (sheetState.searchCtrl?.getValue() || "").trim();
   const visibleChannels = sheetState.channels.filter((c) => !c.isHidden);
@@ -301,9 +302,14 @@ function renderSheetList() {
 
   updateSheetVirtualWindow();
 
-  const activeIdx = filtered.findIndex((c) => c.id === sheetState.activeChannelId);
-  if (activeIdx !== -1) {
-    listEl.scrollTop = Math.max(0, activeIdx * sheetState.rowHeight - 160);
+  if (scrollToActive) {
+    const activeIdx = filtered.findIndex((c) => c.id === sheetState.activeChannelId);
+    if (activeIdx !== -1) {
+      listEl.scrollTop = Math.max(0, activeIdx * sheetState.rowHeight - 160);
+      updateSheetVirtualWindow();
+    }
+  } else if (prevScrollTop > 0) {
+    listEl.scrollTop = prevScrollTop;
     updateSheetVirtualWindow();
   }
 }
@@ -324,7 +330,7 @@ export async function openMobileChannelSheet({
 
   const overlay = document.getElementById("mobileChannelSheetOverlay");
   overlay.classList.add("active");
-  renderSheetList();
+  renderSheetList({ scrollToActive: true });
 
   requestAnimationFrame(() => {
     const activeRow = document.querySelector(
@@ -340,7 +346,7 @@ export async function openMobileChannelSheet({
       });
       if (seq === sheetState.openSeq && isMobileChannelSheetOpen() && Array.isArray(fresh)) {
         sheetState.channels = fresh;
-        renderSheetList();
+        renderSheetList({ scrollToActive: false });
       }
     } catch (_) {
       // Keep already rendered channels if refresh fails

@@ -3,15 +3,20 @@ import { t, addLanguageChangeListener } from "../application/i18n.js";
 import { isAndroid } from "../application/platform.js";
 import {
   iconHtml,
+  escapeHtml,
   attachLiveSearchInput,
   updateAllFavBtnState,
 } from "../application/ui.js";
+import { toggleAllFavoritesView } from "../application/sources.js";
 import {
   fetchEPG,
   navigateDate,
   renderEPG,
   scrollToNow,
+  jumpToTodayNow,
+  setGridTimeStep,
 } from "../application/epg.js";
+import { openFavoritesModal } from "../application/favorites.js";
 import {
   bindMobileEpgGestures,
   editActiveChannel,
@@ -38,10 +43,11 @@ import {
   exitTraktMode,
   switchTraktSubView,
   detachFromModal,
+  triggerManualTraktSync,
 } from "../trakt/trakt-ui.js";
 import { detachGoogleCalendarFromModal } from "../google/google-ui.js";
 import { hidePosterZoom, closeFixOverlay } from "../tmdb/tmdb.js";
-import { closeSettingsModal } from "../application/settings.js";
+import { openSettingsModal, closeSettingsModal } from "../application/settings.js";
 
 let shellMounted = false;
 let searchInputCtrl = null;
@@ -55,23 +61,23 @@ function buildMobileShellDom() {
   topBar.innerHTML = `
     <div class="mobile-top-row epg-only">
       <select id="mobileSourceSelect" class="mobile-source-select"></select>
-      <select id="mobileViewSelect" class="mobile-view-select" aria-label="Time step">
+      <select id="mobileViewSelect" class="mobile-view-select" aria-label="${escapeHtml(t("mobile_view_step_aria"))}" data-i18n-aria-label="mobile_view_step_aria">
         <option value="60">1ó</option>
         <option value="30">30p</option>
         <option value="20" selected>20p</option>
         <option value="10">10p</option>
         <option value="5">5p</option>
       </select>
-      <button type="button" class="btn mobile-icon-btn" id="mobileAllFavBtn" aria-label="Favorites">
+      <button type="button" class="btn mobile-icon-btn" id="mobileAllFavBtn" aria-label="${escapeHtml(t("favorites_heading"))}" data-i18n-aria-label="favorites_heading">
         <span id="mobileAllFavIcon">${iconHtml("star", 16)}</span>
       </button>
     </div>
 
     <div class="mobile-channel-bar epg-only u-hidden" id="mobileChannelBar">
-      <button type="button" class="btn mobile-icon-btn" id="mobilePrevChannelBtn" aria-label="Previous channel">
+      <button type="button" class="btn mobile-icon-btn" id="mobilePrevChannelBtn" aria-label="${escapeHtml(t("mobile_prev_channel"))}" data-i18n-aria-label="mobile_prev_channel" title="${escapeHtml(t("mobile_prev_channel"))}">
         ${iconHtml("chevron-left", 16)}
       </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileChannelFavBtn" aria-label="Favorite channel">
+      <button type="button" class="btn mobile-icon-btn" id="mobileChannelFavBtn" aria-label="${escapeHtml(t("toggle_channel_fav"))}" data-i18n-aria-label="toggle_channel_fav">
         ${iconHtml("star", 16)}
       </button>
       <button type="button" class="mobile-channel-picker-btn" id="mobileChannelPickerBtn">
@@ -82,13 +88,13 @@ function buildMobileShellDom() {
         </span>
         <span class="mobile-channel-bar-caret">${iconHtml("chevron-down", 15)}</span>
       </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileChannelMultiDayBtn" aria-label="Multi-day">
+      <button type="button" class="btn mobile-icon-btn" id="mobileChannelMultiDayBtn" aria-label="${escapeHtml(t("mobile_multiday_title"))}" data-i18n-aria-label="mobile_multiday_title">
         ${iconHtml("calendar-event", 16)}
       </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileChannelEditBtn" aria-label="Edit channel">
+      <button type="button" class="btn mobile-icon-btn" id="mobileChannelEditBtn" aria-label="${escapeHtml(t("channel_edit_title"))}" data-i18n-aria-label="channel_edit_title">
         ${iconHtml("pencil", 16)}
       </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileNextChannelBtn" aria-label="Next channel">
+      <button type="button" class="btn mobile-icon-btn" id="mobileNextChannelBtn" aria-label="${escapeHtml(t("mobile_next_channel"))}" data-i18n-aria-label="mobile_next_channel" title="${escapeHtml(t("mobile_next_channel"))}">
         ${iconHtml("chevron-right", 16)}
       </button>
     </div>
@@ -113,11 +119,11 @@ function buildMobileShellDom() {
   epgBottomBar.className = "mobile-epg-bottom-bar epg-only";
   epgBottomBar.innerHTML = `
     <div class="mobile-date-row" id="mobileDateRow">
-      <button type="button" class="btn mobile-icon-btn" id="mobilePrevDayBtn" aria-label="Previous day">
+      <button type="button" class="btn mobile-icon-btn" id="mobilePrevDayBtn" aria-label="${escapeHtml(t("mobile_prev_day_aria"))}" data-i18n-aria-label="mobile_prev_day_aria">
         ${iconHtml("chevron-left", 16)}
       </button>
       <select id="mobileDateSelect" class="mobile-date-select"></select>
-      <button type="button" class="btn mobile-icon-btn" id="mobileNextDayBtn" aria-label="Next day">
+      <button type="button" class="btn mobile-icon-btn" id="mobileNextDayBtn" aria-label="${escapeHtml(t("mobile_next_day_aria"))}" data-i18n-aria-label="mobile_next_day_aria">
         ${iconHtml("chevron-right", 16)}
       </button>
       <button type="button" class="btn mobile-now-btn" id="mobileNowBtn">MOST</button>
@@ -126,7 +132,7 @@ function buildMobileShellDom() {
     <div class="mobile-search-row u-hidden" id="mobileSearchRow">
       <div class="search-input-wrap">
         <input type="text" id="mobileSearchInput" autocomplete="off" />
-        <button type="button" class="search-input-clear-btn mobile-search-close-btn" id="mobileSearchClearBtn" aria-label="Close search">
+        <button type="button" class="search-input-clear-btn mobile-search-close-btn" id="mobileSearchClearBtn" aria-label="${escapeHtml(t("mobile_close_search_aria"))}" data-i18n-aria-label="mobile_close_search_aria">
           ${iconHtml("x", 15)}
         </button>
       </div>
@@ -368,22 +374,14 @@ export function initMobileShell() {
   // All-favorites shortcut
   const allFavBtn = document.getElementById("mobileAllFavBtn");
   if (allFavBtn) {
-    allFavBtn.onclick = () => {
-      document.getElementById("allFavChannelsBtn")?.click();
-    };
+    allFavBtn.onclick = () => toggleAllFavoritesView();
   }
 
   // Time step selector
   const mobileViewSel = document.getElementById("mobileViewSelect");
   if (mobileViewSel) {
     mobileViewSel.value = String(state.currentStepMin);
-    mobileViewSel.onchange = (e) => {
-      const desktopView = document.getElementById("viewSelect");
-      if (desktopView) {
-        desktopView.value = e.target.value;
-        desktopView.onchange?.({ target: desktopView });
-      }
-    };
+    mobileViewSel.onchange = (e) => setGridTimeStep(e.target.value);
   }
 
   // Search toggle + live search (clear/close button stays permanently visible)
@@ -421,7 +419,7 @@ export function initMobileShell() {
       if (hasMobileSearchActive()) {
         clearAndCloseMobileSearch();
       }
-      document.getElementById("nowBtn")?.click();
+      jumpToTodayNow();
     };
   }
 
@@ -481,7 +479,7 @@ export function initMobileShell() {
   };
   document.getElementById("mobileNavFavBtn").onclick = () => {
     closeTransientMobileOverlays({ keepFavorites: true });
-    document.getElementById("favListBtn")?.click();
+    openFavoritesModal();
     syncMobileNavState();
   };
   document.getElementById("mobileNavSearchBtn").onclick = () => {
@@ -518,7 +516,7 @@ export function initMobileShell() {
   };
   document.getElementById("mobileNavSettingsBtn").onclick = () => {
     closeTransientMobileOverlays({ keepSettings: true });
-    document.getElementById("settingsBtn")?.click();
+    openSettingsModal("sources");
     syncMobileNavState();
   };
 
@@ -534,11 +532,20 @@ export function initMobileShell() {
   document.getElementById("mobileTraktGlobCalBtn").onclick = () =>
     switchTraktSubView("calendar_global");
   document.getElementById("mobileTraktSyncBtn").onclick = () =>
-    document.getElementById("traktSyncBtn")?.click();
+    triggerManualTraktSync();
 
   // Observe body/modal class changes so bottom nav always stays in sync
   if (typeof MutationObserver === "function") {
-    const mo = new MutationObserver(() => syncMobileNavState());
+    let navSyncScheduled = false;
+    const scheduleNavSync = () => {
+      if (navSyncScheduled) return;
+      navSyncScheduled = true;
+      requestAnimationFrame(() => {
+        navSyncScheduled = false;
+        syncMobileNavState();
+      });
+    };
+    const mo = new MutationObserver(scheduleNavSync);
     mo.observe(document.body, { attributes: true, attributeFilter: ["class"] });
     ["favoritesModalOverlay", "settingsOverlay", "traktBtn"].forEach(
       (id) => {
