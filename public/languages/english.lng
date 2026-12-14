@@ -588,5 +588,10 @@
   "toggle_channel_fav": "Toggle favorite channel",
   "trakt_confirm_logout_pending": "You have {count} unsynced Trakt watched mark(s) queued offline. Signing out will permanently discard them. Are you sure you want to sign out?",
   "trakt_custom_keys_title": "Custom Trakt API keys",
-  "trakt_confirm_custom_keys_logout": "Changing custom Trakt API keys will sign out your current Trakt session so you can sign in with the new keys. Continue?"
+  "trakt_confirm_custom_keys_logout": "Changing custom Trakt API keys will sign out your current Trakt session so you can sign in with the new keys. Continue?",
+  "export_omit_source_urls": "Omit source URLs from export (for sharing)",
+  "tmdb_status_network_error": "Network error – cannot verify",
+  "source_toggle_url_title": "Show / hide source URL",
+  "google_drive_conflict_title": "Newer cloud backup found",
+  "google_drive_conflict_body": "A newer backup exists on Google Drive ({date}) saved from another device or session. Do you want to overwrite it with your current local settings?"
 }

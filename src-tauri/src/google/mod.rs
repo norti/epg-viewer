@@ -39,6 +39,8 @@ pub struct GoogleState {
     pub auth_cancel: Mutex<Option<watch::Sender<bool>>>,
     pub sync_lock: Mutex<()>,
     pub(crate) staged_download: Mutex<Option<StagedDriveDownload>>,
+    pub calendar_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub verified_calendars: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Option<String>)>>,
 }
 
 impl GoogleState {
@@ -59,6 +61,8 @@ impl GoogleState {
             auth_cancel: Mutex::new(None),
             sync_lock: Mutex::new(()),
             staged_download: Mutex::new(None),
+            calendar_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            verified_calendars: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 }

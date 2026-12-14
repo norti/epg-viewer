@@ -1144,65 +1144,70 @@ export async function loadChannelLogosTab() {
     );
     const includeWiki = includeWikiCheck ? includeWikiCheck.checked : true;
 
-    // 2. LÉPÉS: 1. KÖR - Keresés a gyorstárazott GitHub forrásokban (tv-logo és iptv-org)
-    for (let i = 0; i < missingChannels.length; i++) {
+    // 2. LÉPÉS: 1. KÖR - Keresés a gyorstárazott GitHub forrásokban (tv-logo és iptv-org) kötegelve
+    const BATCH_SIZE = 30;
+    for (let start = 0; start < missingChannels.length; start += BATCH_SIZE) {
       if (!isAutoMatchRunning) {
         wasStopped = true;
         break;
       }
 
-      const ch = missingChannels[i];
-      const percent = Math.round((i / missingChannels.length) * 100);
+      const slice = missingChannels.slice(start, start + BATCH_SIZE);
+      const percent = Math.round((start / missingChannels.length) * 100);
       progressFill.style.width = percent + "%";
-
-      const searchMsg = (
-        t("logos_round1_msg") ||
-        "1. Kör (GitHub): [{current}/{total}] {channel} keresése..."
-      )
-        .replace("{current}", i + 1)
-        .replace("{total}", missingChannels.length)
-        .replace("{channel}", ch.name);
-      statusText.textContent = searchMsg;
+      const lastCh = slice[slice.length - 1];
+      statusText.textContent = t("logos_round1_msg", {
+        current: start + slice.length,
+        total: missingChannels.length,
+        channel: lastCh ? lastCh.name : "",
+      });
 
       try {
-        const match = await invoke("find_channel_logo_github", {
-          sourceId: ch.sourceId,
-          channelId: ch.id,
-          channelName: ch.name,
-          customName: ch.customName || null,
-          countryCode: ch.countryCode,
+        const matches = await invoke("find_channel_logos_github_batch", {
+          items: slice.map((ch) => ({
+            sourceId: ch.sourceId,
+            channelId: ch.id,
+            channelName: ch.name,
+            customName: ch.customName || null,
+            countryCode: ch.countryCode,
+            excludedUrls: [],
+          })),
         });
 
-        if (match) {
-          matchedByKey.set(makeChannelKey(match.sourceId, match.channelId), match);
-
-          currentMissing = Math.max(0, currentMissing - 1);
-          if (match.cachedData) {
-            currentWithLogo++;
-            statsWith.textContent = currentWithLogo;
-          } else {
-            currentUncached++;
-            if (statsUncached) {
-              statsUncached.textContent = currentUncached;
+        let lastMatched = null;
+        for (let idx = 0; idx < slice.length; idx++) {
+          const ch = slice[idx];
+          const match = Array.isArray(matches) ? matches[idx] : null;
+          if (match) {
+            matchedByKey.set(makeChannelKey(match.sourceId, match.channelId), match);
+            currentMissing = Math.max(0, currentMissing - 1);
+            if (match.cachedData) {
+              currentWithLogo++;
+            } else {
+              currentUncached++;
             }
+            lastMatched = { ch, match };
+          } else {
+            round2Channels.push(ch);
           }
-          statsMissing.textContent = currentMissing;
+        }
+        statsWith.textContent = currentWithLogo;
+        if (statsUncached) {
+          statsUncached.textContent = currentUncached;
+        }
+        statsMissing.textContent = currentMissing;
 
-          const foundMsg = (
-            t("logos_found_channel") ||
-            "[{current}/{total}] {channel} → Találat ({source})"
-          )
-            .replace("{current}", i + 1)
-            .replace("{total}", missingChannels.length)
-            .replace("{channel}", ch.name)
-            .replace("{source}", match.sourceName);
-          statusText.textContent = foundMsg;
-        } else {
-          round2Channels.push(ch);
+        if (lastMatched) {
+          statusText.textContent = t("logos_found_channel", {
+            current: start + slice.length,
+            total: missingChannels.length,
+            channel: lastMatched.ch.name,
+            source: lastMatched.match.sourceName,
+          });
         }
       } catch (err) {
-        console.error("Hiba a csatorna keresésekor (GitHub):", ch.name, err);
-        round2Channels.push(ch);
+        console.error("Hiba a csatornák kötegelt keresésekor (GitHub):", err);
+        round2Channels.push(...slice);
       }
     }
 

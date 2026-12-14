@@ -12,6 +12,8 @@ import {
   readImportedText,
   summarizeSettingsBackup,
   summarizeChannelDataImport,
+  escapeCsvField,
+  unescapeCsvFormula,
 } from "./settings-io-helper.js";
 import {
   iconHtml,
@@ -233,6 +235,7 @@ function initSettingsExportHandlers() {
   });
 
   const exportSettingsBtn = document.getElementById("exportSettingsBtn");
+  const omitSourceUrlsCb = document.getElementById("exportOmitSourceUrlsCheckbox");
   const settingsFileName = () => `epg-viewer-settings-${new Date().toISOString().slice(0, 10)}.json`;
 
   exportSettingsBtn.onclick = async () => {
@@ -242,7 +245,8 @@ function initSettingsExportHandlers() {
         t("status_exporting"),
         "loading",
       );
-      const backup = await invoke("export_settings");
+      const omitSourceUrls = Boolean(omitSourceUrlsCb && omitSourceUrlsCb.checked);
+      const backup = await invoke("export_settings", { omitSourceUrls });
       const json = JSON.stringify(backup, null, 2);
       const res = await saveExportedText({
         isAndroidPlatform: isAndroid(),
@@ -287,7 +291,8 @@ function initSettingsExportHandlers() {
     shareSettingsBtn.onclick = async () => {
       try {
         setExportImportStatus("settingsDataStatus", t("status_exporting"), "loading");
-        const backup = await invoke("export_settings");
+        const omitSourceUrls = Boolean(omitSourceUrlsCb && omitSourceUrlsCb.checked);
+        const backup = await invoke("export_settings", { omitSourceUrls });
         await shareTextFile(settingsFileName(), "application/json", JSON.stringify(backup, null, 2));
         setExportImportStatus("settingsDataStatus", t("alert_export_success"), "success");
       } catch (err) {
@@ -427,21 +432,6 @@ function parseCsvRows(text) {
   return rows;
 }
 
-function escapeCsvField(val) {
-  if (val === null || val === undefined) return "";
-  const str = String(val);
-  if (
-    str.includes(",") ||
-    str.includes('"') ||
-    str.includes("\n") ||
-    str.includes("\r") ||
-    str.includes(";")
-  ) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
 async function buildChannelExportCsv() {
   const exportData = await invoke("export_channel_data");
   const channels = exportData.channels || [];
@@ -508,19 +498,20 @@ async function applyImportedChannelText(text, fileName = "") {
       ).trim();
       const posVal = (r["channel_position"] || r["position"] || "").trim();
 
-      const sourceId = r["source_id"] || r["sourceid"] || "";
-      const channelId = r["channel_id"] || r["channelid"] || "";
+      const sourceId = unescapeCsvFormula(r["source_id"] || r["sourceid"] || "");
+      const channelId = unescapeCsvFormula(r["channel_id"] || r["channelid"] || "");
 
-      const customIcon =
-        r["custom_icon_url"] || r["custom_icon"] || r["customicon"] || "";
-      const customName = r["custom_name"] || r["customname"] || "";
+      const customIcon = unescapeCsvFormula(
+        r["custom_icon_url"] || r["custom_icon"] || r["customicon"] || "",
+      );
+      const customName = unescapeCsvFormula(r["custom_name"] || r["customname"] || "");
 
       return {
         sourceId,
-        sourceName: r["source_name"] || r["sourcename"] || "",
-        sourceUrl: r["source_url"] || r["sourceurl"] || "",
+        sourceName: unescapeCsvFormula(r["source_name"] || r["sourcename"] || ""),
+        sourceUrl: unescapeCsvFormula(r["source_url"] || r["sourceurl"] || ""),
         channelId,
-        channelName: r["channel_name"] || r["channelname"] || "",
+        channelName: unescapeCsvFormula(r["channel_name"] || r["channelname"] || ""),
         isFavorite: favVal === "1" || favVal.toLowerCase() === "true" ? 1 : 0,
         isHidden: hidVal === "1" || hidVal.toLowerCase() === "true" ? 1 : 0,
         position:

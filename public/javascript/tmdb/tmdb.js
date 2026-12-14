@@ -57,9 +57,14 @@ let currentModalLargePosterSrc = "";
 let fixSearchDebounce = null;
 let fixSearchSeq = 0;
 let posterZoomDebounce = null;
+let tmdbKeyMaskedMode = false;
+let tmdbKeyRevealed = false;
 const largePosterCache = new Map();
 const MAX_LARGE_POSTER_CACHE = 40;
 const pendingLargePosterPromises = new Map();
+const tmdbSearchCache = new Map();
+const MAX_TMDB_SEARCH_CACHE = 64;
+const TMDB_SEARCH_TTL_MS = 5 * 60 * 1000;
 
 export function clearTmdbPosterMemoryCache() {
   largePosterCache.clear();
@@ -68,7 +73,7 @@ export function clearTmdbPosterMemoryCache() {
 
 function getLargePosterUrl(posterPath) {
   if (!posterPath) return "";
-  return `https://image.tmdb.org/t/p/original${posterPath}`;
+  return `https://image.tmdb.org/t/p/w780${posterPath}`;
 }
 
 async function loadCachedTmdbImage(url, isStillCurrent, applySrc) {
@@ -549,6 +554,8 @@ function langCodeToFlag(iso639) {
 }
 
 function langCodeToTmdbLang(iso639) {
+  const code = (iso639 || "").toLowerCase().split(/[-_]/)[0].trim();
+  if (!code) return "en-US";
   const map = {
     hu: "hu-HU",
     en: "en-US",
@@ -572,10 +579,23 @@ function langCodeToTmdbLang(iso639) {
     da: "da-DK",
     no: "no-NO",
     fi: "fi-FI",
+    uk: "uk-UA",
+    el: "el-GR",
+    he: "he-IL",
+    hi: "hi-IN",
+    hr: "hr-HR",
+    sr: "sr-RS",
+    bg: "bg-BG",
+    th: "th-TH",
+    vi: "vi-VN",
+    id: "id-ID",
+    et: "et-EE",
+    lt: "lt-LT",
+    lv: "lv-LV",
+    sl: "sl-SI",
+    fa: "fa-IR",
   };
-  return (
-    map[(iso639 || "").toLowerCase()] || `${iso639}-${iso639.toUpperCase()}`
-  );
+  return map[code] || code;
 }
 
 async function switchTmdbLang(tmdbData, targetLang, clickedBadgeEl) {
@@ -726,20 +746,42 @@ async function triggerFixSearch(query) {
   resultsEl.innerHTML = "";
 
   const lang = getCurrentModalLang();
+  const searchCacheKey = `${lang}|${q.toLowerCase()}`;
+  const cachedHit = tmdbSearchCache.get(searchCacheKey);
+  if (cachedHit && Date.now() - cachedHit.ts < TMDB_SEARCH_TTL_MS) {
+    tmdbSearchCache.delete(searchCacheKey);
+    tmdbSearchCache.set(searchCacheKey, cachedHit);
+    spinner.classList.add("u-hidden");
+    if (cachedHit.items.length === 0) {
+      statusEl.textContent = t("tmdb_fix_no_results");
+      statusEl.classList.remove("u-hidden");
+    } else {
+      statusEl.classList.add("u-hidden");
+      renderFixResults(cachedHit.items);
+    }
+    return;
+  }
 
   try {
     const results = await invoke("search_tmdb", { query: q, lang });
     if (seq !== fixSearchSeq) return;
     spinner.classList.add("u-hidden");
 
-    if (!results || results.length === 0) {
+    const items = Array.isArray(results) ? results : [];
+    if (tmdbSearchCache.size >= MAX_TMDB_SEARCH_CACHE) {
+      const oldestKey = tmdbSearchCache.keys().next().value;
+      if (oldestKey !== undefined) tmdbSearchCache.delete(oldestKey);
+    }
+    tmdbSearchCache.set(searchCacheKey, { ts: Date.now(), items });
+
+    if (items.length === 0) {
       statusEl.textContent = t("tmdb_fix_no_results");
       statusEl.classList.remove("u-hidden");
       return;
     }
 
     statusEl.classList.add("u-hidden");
-    renderFixResults(results);
+    renderFixResults(items);
   } catch (e) {
     if (seq !== fixSearchSeq) return;
     spinner.classList.add("u-hidden");
@@ -765,6 +807,8 @@ function renderFixResults(items) {
     if (item.posterPath) {
       const img = document.createElement("img");
       img.className = "fix-result-poster";
+      img.loading = "lazy";
+      img.decoding = "async";
       img.src = `https://image.tmdb.org/t/p/w92${item.posterPath}`;
       img.alt = item.title || "Poster";
       card.appendChild(img);
@@ -877,6 +921,7 @@ async function removeTmdbMatch() {
     });
   } catch (e) {
     console.error("Hiba a TMDB egyezés törlésekor:", e);
+    await showAlert(t("alert_error_title"), String(e));
   }
 }
 
@@ -897,19 +942,30 @@ export async function loadTmdbSettings() {
   const statusBadge = document.getElementById("tmdbKeyStatusBadge");
   const keyInput = document.getElementById("tmdbApiKeyInput");
   const toggleBtn = document.getElementById("toggleTmdbKeyBtn");
-  if (toggleBtn && keyInput) {
-    toggleBtn.innerHTML = iconHtml(keyInput.type === "password" ? "eye" : "eye-off", 16);
+  if (keyInput) {
+    keyInput.type = "password";
+  }
+  if (toggleBtn) {
+    toggleBtn.innerHTML = iconHtml("eye", 16);
   }
   try {
-    const key = await invoke("get_tmdb_api_key");
-    if (key && key.trim()) {
-      keyInput.value = key;
-      statusBadge.textContent = t("tmdb_status_configured");
-      setTmdbKeyStatusState(statusBadge, "configured");
+    const status = await invoke("get_tmdb_api_key_status");
+    if (status && status.configured) {
+      tmdbKeyMaskedMode = true;
+      tmdbKeyRevealed = false;
+      if (keyInput) keyInput.value = status.masked || "••••••••";
+      if (statusBadge) {
+        statusBadge.textContent = t("tmdb_status_configured");
+        setTmdbKeyStatusState(statusBadge, "configured");
+      }
     } else {
-      keyInput.value = "";
-      statusBadge.textContent = t("tmdb_status_not_configured");
-      setTmdbKeyStatusState(statusBadge, "unconfigured");
+      tmdbKeyMaskedMode = false;
+      tmdbKeyRevealed = false;
+      if (keyInput) keyInput.value = "";
+      if (statusBadge) {
+        statusBadge.textContent = t("tmdb_status_not_configured");
+        setTmdbKeyStatusState(statusBadge, "unconfigured");
+      }
     }
   } catch (e) {
     console.error("Hiba a TMDB kulcs lekérésekor:", e);
@@ -917,17 +973,26 @@ export async function loadTmdbSettings() {
 }
 
 async function saveTmdbKey() {
-  const key = document.getElementById("tmdbApiKeyInput").value.trim();
+  const keyInput = document.getElementById("tmdbApiKeyInput");
+  const key = keyInput ? keyInput.value.trim() : "";
   const statusBadge = document.getElementById("tmdbKeyStatusBadge");
+  if (tmdbKeyMaskedMode && key.startsWith("••••••••")) {
+    await showAlert(t("alert_success_title"), t("tmdb_saved_success"));
+    return;
+  }
   try {
     await invoke("set_tmdb_api_key", { apiKey: key });
+    tmdbSearchCache.clear();
     if (key) {
-      statusBadge.textContent = t("tmdb_status_configured");
-      setTmdbKeyStatusState(statusBadge, "configured");
+      await loadTmdbSettings();
       await showAlert(t("alert_success_title"), t("tmdb_saved_success"));
     } else {
-      statusBadge.textContent = t("tmdb_status_not_configured");
-      setTmdbKeyStatusState(statusBadge, "unconfigured");
+      tmdbKeyMaskedMode = false;
+      tmdbKeyRevealed = false;
+      if (statusBadge) {
+        statusBadge.textContent = t("tmdb_status_not_configured");
+        setTmdbKeyStatusState(statusBadge, "unconfigured");
+      }
     }
   } catch (e) {
     await showAlert(t("alert_error_title"), String(e));
@@ -935,32 +1000,42 @@ async function saveTmdbKey() {
 }
 
 async function clearTmdbKey() {
-  document.getElementById("tmdbApiKeyInput").value = "";
+  tmdbKeyMaskedMode = false;
+  tmdbKeyRevealed = false;
+  const keyInput = document.getElementById("tmdbApiKeyInput");
+  if (keyInput) keyInput.value = "";
   await saveTmdbKey();
 }
 
 async function testTmdbKey() {
-  const key = document.getElementById("tmdbApiKeyInput").value.trim();
+  const keyInput = document.getElementById("tmdbApiKeyInput");
+  const key = keyInput ? keyInput.value.trim() : "";
   const statusBadge = document.getElementById("tmdbKeyStatusBadge");
   if (!key) {
-    statusBadge.textContent = t("tmdb_status_not_configured");
-    setTmdbKeyStatusState(statusBadge, "unconfigured");
+    if (statusBadge) {
+      statusBadge.textContent = t("tmdb_status_not_configured");
+      setTmdbKeyStatusState(statusBadge, "unconfigured");
+    }
     return;
   }
-  statusBadge.textContent = "...";
+  if (statusBadge) statusBadge.textContent = "...";
   try {
     const isValid = await invoke("test_tmdb_api_key", { apiKey: key });
-    if (isValid) {
-      statusBadge.textContent = t("tmdb_status_valid");
-      setTmdbKeyStatusState(statusBadge, "valid");
-    } else {
-      statusBadge.textContent = t("tmdb_status_invalid");
-      setTmdbKeyStatusState(statusBadge, "invalid");
+    if (statusBadge) {
+      if (isValid) {
+        statusBadge.textContent = t("tmdb_status_valid");
+        setTmdbKeyStatusState(statusBadge, "valid");
+      } else {
+        statusBadge.textContent = t("tmdb_status_invalid");
+        setTmdbKeyStatusState(statusBadge, "invalid");
+      }
     }
   } catch (e) {
     console.error("Hiba a TMDB kulcs tesztelésekor:", e);
-    statusBadge.textContent = t("tmdb_status_invalid");
-    setTmdbKeyStatusState(statusBadge, "invalid");
+    if (statusBadge) {
+      statusBadge.textContent = t("tmdb_status_network_error");
+      setTmdbKeyStatusState(statusBadge, "invalid");
+    }
   }
 }
 
@@ -979,108 +1054,142 @@ async function clearTmdbCache() {
 }
 
 export function initTmdb() {
-  document.getElementById("tmdbLogoLink").onclick = () => {
-    invoke("open_url", { url: "https://www.themoviedb.org" });
-  };
+  const logoLink = document.getElementById("tmdbLogoLink");
+  if (logoLink) {
+    logoLink.onclick = () => {
+      invoke("open_url", { url: "https://www.themoviedb.org" });
+    };
+  }
 
   // Modal poster zoom: full-screen lightbox on Android, hover popup on desktop
   const modalPosterColEl = document.getElementById("modalPosterCol");
-  if (isAndroid()) {
-    if (!modalPosterColEl.querySelector(".mobile-poster-zoom-badge")) {
-      const zoomBadge = document.createElement("span");
-      zoomBadge.className = "mobile-poster-zoom-badge";
-      zoomBadge.setAttribute("aria-hidden", "true");
-      zoomBadge.innerHTML = iconHtml("search", 13);
-      modalPosterColEl.appendChild(zoomBadge);
-    }
-    modalPosterColEl.addEventListener("click", () => {
-      if (!currentModalPosterPath) return;
-      const modalPoster = document.getElementById("modalPoster");
-      const cachedLarge =
-        currentModalLargePosterSrc || largePosterCache.get(currentModalPosterPath) || "";
-      const previewSrc =
-        cachedLarge ||
-        (modalPoster && modalPoster.src ? modalPoster.src : "") ||
-        `https://image.tmdb.org/t/p/w500${currentModalPosterPath}`;
-      openMobilePosterLightbox({
-        previewSrc,
-        posterPath: currentModalPosterPath,
-        title: state.currentModalTitle,
-        resolveLargeSrc: resolveLargePosterOnDemand,
+  if (modalPosterColEl) {
+    if (isAndroid()) {
+      if (!modalPosterColEl.querySelector(".mobile-poster-zoom-badge")) {
+        const zoomBadge = document.createElement("span");
+        zoomBadge.className = "mobile-poster-zoom-badge";
+        zoomBadge.setAttribute("aria-hidden", "true");
+        zoomBadge.innerHTML = iconHtml("search", 13);
+        modalPosterColEl.appendChild(zoomBadge);
+      }
+      modalPosterColEl.addEventListener("click", () => {
+        if (!currentModalPosterPath) return;
+        const modalPoster = document.getElementById("modalPoster");
+        const cachedLarge =
+          currentModalLargePosterSrc || largePosterCache.get(currentModalPosterPath) || "";
+        const previewSrc =
+          cachedLarge ||
+          (modalPoster && modalPoster.src ? modalPoster.src : "") ||
+          `https://image.tmdb.org/t/p/w500${currentModalPosterPath}`;
+        openMobilePosterLightbox({
+          previewSrc,
+          posterPath: currentModalPosterPath,
+          title: state.currentModalTitle,
+          resolveLargeSrc: resolveLargePosterOnDemand,
+        });
       });
-    });
-  } else {
-    modalPosterColEl.addEventListener("mouseenter", (e) => {
-      if (posterZoomDebounce) clearTimeout(posterZoomDebounce);
-      posterZoomDebounce = setTimeout(() => {
-        showPosterZoom(e);
-      }, 120);
-    });
-    modalPosterColEl.addEventListener("mousemove", (e) => {
-      positionPosterZoom(e);
-    });
-    modalPosterColEl.addEventListener("mouseleave", () => {
-      hidePosterZoom();
-    });
+    } else {
+      modalPosterColEl.addEventListener("mouseenter", (e) => {
+        if (posterZoomDebounce) clearTimeout(posterZoomDebounce);
+        posterZoomDebounce = setTimeout(() => {
+          showPosterZoom(e);
+        }, 120);
+      });
+      modalPosterColEl.addEventListener("mousemove", (e) => {
+        positionPosterZoom(e);
+      });
+      modalPosterColEl.addEventListener("mouseleave", () => {
+        hidePosterZoom();
+      });
+    }
   }
 
-  document.getElementById("modalFixBtn").onclick = () => {
-    openFixOverlay();
-  };
+  const fixBtn = document.getElementById("modalFixBtn");
+  if (fixBtn) fixBtn.onclick = () => openFixOverlay();
 
-  document.getElementById("modalFixClose").onclick = () => {
-    closeFixOverlay();
-  };
+  const fixCloseBtn = document.getElementById("modalFixClose");
+  if (fixCloseBtn) fixCloseBtn.onclick = () => closeFixOverlay();
 
-  document.getElementById("modalFixSearchBtn").onclick = () => {
-    if (fixSearchDebounce) clearTimeout(fixSearchDebounce);
-    const input = document.getElementById("modalFixSearchInput");
-    triggerFixSearch(input.value.trim());
-  };
-
-  document.getElementById("modalFixSearchInput").oninput = (e) => {
-    const val = e.target.value;
-    document
-      .getElementById("modalFixClearBtn")
-      .classList.toggle("u-hidden", !val);
-    if (fixSearchDebounce) clearTimeout(fixSearchDebounce);
-    fixSearchDebounce = setTimeout(() => {
-      triggerFixSearch(val.trim());
-    }, 350);
-  };
-
-  document.getElementById("modalFixSearchInput").onkeydown = (e) => {
-    if (e.key === "Enter") {
+  const fixSearchBtn = document.getElementById("modalFixSearchBtn");
+  if (fixSearchBtn) {
+    fixSearchBtn.onclick = () => {
       if (fixSearchDebounce) clearTimeout(fixSearchDebounce);
-      triggerFixSearch(e.target.value.trim());
-    } else if (e.key === "Escape") {
-      closeFixOverlay();
-    }
-  };
+      const input = document.getElementById("modalFixSearchInput");
+      triggerFixSearch(input ? input.value.trim() : "");
+    };
+  }
 
-  document.getElementById("modalFixClearBtn").onclick = () => {
-    const input = document.getElementById("modalFixSearchInput");
-    input.value = "";
-    document.getElementById("modalFixClearBtn").classList.add("u-hidden");
-    input.focus();
-    triggerFixSearch("");
-  };
+  const fixSearchInput = document.getElementById("modalFixSearchInput");
+  if (fixSearchInput) {
+    fixSearchInput.oninput = (e) => {
+      const val = e.target.value;
+      const clr = document.getElementById("modalFixClearBtn");
+      if (clr) clr.classList.toggle("u-hidden", !val);
+      if (fixSearchDebounce) clearTimeout(fixSearchDebounce);
+      fixSearchDebounce = setTimeout(() => {
+        triggerFixSearch(val.trim());
+      }, 350);
+    };
+    fixSearchInput.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        if (fixSearchDebounce) clearTimeout(fixSearchDebounce);
+        triggerFixSearch(e.target.value.trim());
+      } else if (e.key === "Escape") {
+        closeFixOverlay();
+      }
+    };
+  }
 
-  document.getElementById("modalFixRemoveBtn").onclick = () => {
-    removeTmdbMatch();
-  };
+  const fixClearBtn = document.getElementById("modalFixClearBtn");
+  if (fixClearBtn) {
+    fixClearBtn.onclick = () => {
+      const input = document.getElementById("modalFixSearchInput");
+      if (input) {
+        input.value = "";
+        input.focus();
+      }
+      fixClearBtn.classList.add("u-hidden");
+      triggerFixSearch("");
+    };
+  }
 
-  document.getElementById("saveTmdbKeyBtn").onclick = saveTmdbKey;
-  document.getElementById("clearTmdbKeyBtn").onclick = clearTmdbKey;
-  document.getElementById("testTmdbKeyBtn").onclick = testTmdbKey;
-  document.getElementById("clearTmdbCacheBtn").onclick = clearTmdbCache;
-  document.getElementById("toggleTmdbKeyBtn").onclick = () => {
-    const input = document.getElementById("tmdbApiKeyInput");
-    const isHidden = input.type === "password";
-    input.type = isHidden ? "text" : "password";
-    const btn = document.getElementById("toggleTmdbKeyBtn");
-    if (btn) {
-      btn.innerHTML = iconHtml(isHidden ? "eye-off" : "eye", 16);
-    }
-  };
+  const fixRemoveBtn = document.getElementById("modalFixRemoveBtn");
+  if (fixRemoveBtn) fixRemoveBtn.onclick = () => removeTmdbMatch();
+
+  const saveKeyBtn = document.getElementById("saveTmdbKeyBtn");
+  if (saveKeyBtn) saveKeyBtn.onclick = saveTmdbKey;
+  const clearKeyBtn = document.getElementById("clearTmdbKeyBtn");
+  if (clearKeyBtn) clearKeyBtn.onclick = clearTmdbKey;
+  const testKeyBtn = document.getElementById("testTmdbKeyBtn");
+  if (testKeyBtn) testKeyBtn.onclick = testTmdbKey;
+  const clearCacheBtn = document.getElementById("clearTmdbCacheBtn");
+  if (clearCacheBtn) clearCacheBtn.onclick = clearTmdbCache;
+
+  const tmdbInput = document.getElementById("tmdbApiKeyInput");
+  if (tmdbInput) {
+    tmdbInput.oninput = () => {
+      tmdbKeyMaskedMode = false;
+    };
+  }
+
+  const toggleBtn = document.getElementById("toggleTmdbKeyBtn");
+  if (toggleBtn && tmdbInput) {
+    toggleBtn.onclick = async () => {
+      const isHidden = tmdbInput.type === "password";
+      if (isHidden && tmdbKeyMaskedMode && !tmdbKeyRevealed) {
+        try {
+          const realKey = await invoke("get_tmdb_api_key");
+          if (realKey && realKey.trim()) {
+            tmdbInput.value = realKey;
+            tmdbKeyMaskedMode = false;
+            tmdbKeyRevealed = true;
+          }
+        } catch (err) {
+          console.error("Hiba a TMDB kulcs megjelenítésekor:", err);
+        }
+      }
+      tmdbInput.type = isHidden ? "text" : "password";
+      toggleBtn.innerHTML = iconHtml(isHidden ? "eye-off" : "eye", 16);
+    };
+  }
 }

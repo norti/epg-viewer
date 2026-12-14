@@ -2968,6 +2968,51 @@ pub(crate) async fn cache_logo_inner(state: &AppState, url: String) -> Result<St
     cache_logo_with_type_inner(state, url, None, false).await
 }
 
+fn is_blocked_image_url_strict(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return true;
+    };
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+fn is_blocked_image_url(url: &str) -> bool {
+    #[cfg(test)]
+    {
+        if let Ok(parsed) = reqwest::Url::parse(url) {
+            if parsed.host_str() == Some("127.0.0.1") {
+                return false;
+            }
+        }
+    }
+    is_blocked_image_url_strict(url)
+}
+
+fn is_tmdb_image_host(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("image.tmdb.org")))
+        .unwrap_or(false)
+}
+
 async fn cache_logo_with_type_inner(
     state: &AppState,
     url: String,
@@ -3012,8 +3057,12 @@ async fn cache_logo_with_type_inner(
         }
     }
 
-    if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
+    let lower_scheme = clean_url.to_ascii_lowercase();
+    if !lower_scheme.starts_with("http://") && !lower_scheme.starts_with("https://") {
         return Err("Nem támogatott URL protokoll".to_string());
+    }
+    if is_blocked_image_url(&clean_url) {
+        return Err("Helyi vagy hálózati belső cím nem tölthető le".to_string());
     }
 
     // 2. Single-flight deduplikáció: párhuzamos azonos URL kérések egyetlen HTTP letöltésen osztoznak
@@ -3125,15 +3174,35 @@ async fn cache_logo_with_type_inner(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
 
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                let err_msg = e.to_string();
-                let conn = state.db.lock().await;
-                write_negative_logo_cache(&conn, &clean_url, None, &err_msg, FAILED_LOGO_TRANSIENT_TTL_SECS);
-                return Err(err_msg);
+        let mut resp = resp;
+        let pre_alloc = resp
+            .content_length()
+            .map(|l| (l as usize).min(MAX_CACHED_IMAGE_BYTES))
+            .unwrap_or(0);
+        let mut bytes: Vec<u8> = Vec::with_capacity(pre_alloc);
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_CACHED_IMAGE_BYTES {
+                        let err_msg = format!(
+                            "A kép túl nagy (> {} bájt)",
+                            MAX_CACHED_IMAGE_BYTES
+                        );
+                        let conn = state.db.lock().await;
+                        write_negative_logo_cache(&conn, &clean_url, Some(200), &err_msg, FAILED_LOGO_PERMANENT_TTL_SECS);
+                        return Err(err_msg);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let err_msg = e.without_url().to_string();
+                    let conn = state.db.lock().await;
+                    write_negative_logo_cache(&conn, &clean_url, None, &err_msg, FAILED_LOGO_TRANSIENT_TTL_SECS);
+                    return Err(err_msg);
+                }
             }
-        };
+        }
 
         let mime = match detect_and_validate_image_mime(content_type.as_deref(), &bytes) {
             Ok(m) => m,
@@ -3153,7 +3222,7 @@ async fn cache_logo_with_type_inner(
         let byte_size = bytes.len() as i64;
         let img_type = match resolved_override {
             Some(t) => t,
-            None if clean_url.contains("image.tmdb.org") => "poster",
+            None if is_tmdb_image_host(&clean_url) => "poster",
             None => "logo",
         };
 
@@ -3172,7 +3241,7 @@ async fn cache_logo_with_type_inner(
                 conn.execute(
                     "INSERT INTO images_db.images (sha256, mime_type, byte_size, data, created_at)
                      VALUES (?1, ?2, ?3, ?4, datetime('now'))",
-                    params![hash_hex, mime, byte_size, bytes.as_ref()],
+                    params![hash_hex, mime, byte_size, bytes.as_slice()],
                 ).map_err(|e| e.to_string())?;
                 conn.last_insert_rowid()
             }
@@ -4048,6 +4117,8 @@ struct TvLogoTreeItem {
 #[derive(Debug, Deserialize)]
 struct TvLogoGitTreeResponse {
     tree: Option<Vec<TvLogoTreeItem>>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 struct TvLogoEntry {
@@ -4260,9 +4331,19 @@ impl TvLogoIndex {
         excluded: &std::collections::HashSet<String>,
     ) -> Option<LogoSearchResult> {
         let slug_lower = slug.to_ascii_lowercase();
+        let slug_len = slug_lower.chars().count();
+        if slug_len == 0 {
+            return None;
+        }
         let mut best_global: Option<(f64, usize)> = None;
         for (idx, e) in self.entries.iter().enumerate() {
             if self.is_excluded(idx, excluded) {
+                continue;
+            }
+            let cand_len = e.base_name_lower.chars().count();
+            let max_len = slug_len.max(cand_len);
+            let min_len = slug_len.min(cand_len);
+            if max_len > 0 && min_len * 100 < max_len * 65 {
                 continue;
             }
             let score = strsim::jaro_winkler(&slug_lower, &e.base_name_lower);
@@ -4660,12 +4741,19 @@ impl IptvOrgLogoIndex {
             .chars()
             .filter(|c| c.is_alphanumeric())
             .collect();
-        if slug_alnum.is_empty() {
+        let slug_len = slug_alnum.chars().count();
+        if slug_len == 0 {
             return None;
         }
         let mut best: Option<(f64, usize)> = None;
         for (idx, e) in self.entries.iter().enumerate() {
             if self.is_excluded(idx, excluded) {
+                continue;
+            }
+            let cand_len = e.base_alnum.chars().count();
+            let max_len = slug_len.max(cand_len);
+            let min_len = slug_len.min(cand_len);
+            if max_len > 0 && min_len * 100 < max_len * 65 {
                 continue;
             }
             let score = strsim::jaro_winkler(&slug_alnum, &e.base_alnum);
@@ -4787,6 +4875,8 @@ type WikimediaCacheMap = HashMap<String, (std::time::Instant, Vec<LogoSearchResu
 
 static TV_LOGO_INDEX_CACHE: RwLock<Option<(std::time::Instant, TvLogoIndex)>> = RwLock::new(None);
 static IPTV_LOGOS_INDEX_CACHE: RwLock<Option<(std::time::Instant, IptvOrgLogoIndex)>> = RwLock::new(None);
+static TV_LOGO_FETCH_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+static IPTV_ORG_FETCH_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 static WIKIMEDIA_SEARCH_CACHE: LazyLock<RwLock<WikimediaCacheMap>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -4851,17 +4941,27 @@ fn slugify_channel_name(clean_name: &str) -> String {
     s = s.replace('+', " plus ");
     s = s.replace('&', " and ");
 
-    let mut normalized = String::new();
+    let mut normalized = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => normalized.push('a'),
-            'é' | 'è' | 'ë' | 'ê' => normalized.push('e'),
-            'í' | 'ì' | 'ï' | 'î' => normalized.push('i'),
-            'ó' | 'ö' | 'ő' | 'ò' | 'ô' | 'õ' | 'ø' => normalized.push('o'),
-            'ú' | 'ü' | 'ű' | 'ù' | 'û' => normalized.push('u'),
-            'ç' => normalized.push('c'),
-            'ñ' => normalized.push('n'),
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' | 'ą' => normalized.push('a'),
+            'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ę' => normalized.push('e'),
+            'í' | 'ì' | 'î' | 'ï' | 'į' | 'ı' => normalized.push('i'),
+            'ó' | 'ò' | 'ô' | 'ö' | 'ő' | 'õ' | 'ø' => normalized.push('o'),
+            'ú' | 'ù' | 'û' | 'ü' | 'ű' | 'ů' | 'ų' => normalized.push('u'),
+            'ç' | 'č' | 'ć' => normalized.push('c'),
+            'ñ' | 'ň' | 'ń' => normalized.push('n'),
+            'š' | 'ś' | 'ş' | 'ș' => normalized.push('s'),
+            'ž' | 'ź' | 'ż' => normalized.push('z'),
+            'ł' => normalized.push('l'),
+            'ř' | 'ŕ' => normalized.push('r'),
+            'đ' | 'ď' => normalized.push('d'),
+            'ţ' | 'ț' | 'ť' => normalized.push('t'),
+            'ý' | 'ÿ' => normalized.push('y'),
+            'ğ' => normalized.push('g'),
             'ß' => normalized.push_str("ss"),
+            'æ' => normalized.push_str("ae"),
+            'œ' => normalized.push_str("oe"),
             _ => normalized.push(c),
         }
     }
@@ -5055,7 +5155,9 @@ async fn fetch_tv_logo_full_tree(state: &AppState) -> Result<Vec<String>, String
                             .filter(|p| p.starts_with("countries/") && p.ends_with(".png"))
                             .collect();
 
-                        if let Ok(ser) = serde_json::to_string(&paths) {
+                        if tree_resp.truncated {
+                            eprintln!("[Logos] Figyelem: a tv-logos GitHub fa csonkolt (truncated=true, {} elem); 7 napos teljes cache kihagyva.", paths.len());
+                        } else if let Ok(ser) = serde_json::to_string(&paths) {
                             let conn = state.db.lock().await;
                             let _ = conn.execute(
                                 "INSERT INTO external_logo_cache (source_key, content, updated_at) VALUES (?1, ?2, datetime('now'))
@@ -5063,7 +5165,9 @@ async fn fetch_tv_logo_full_tree(state: &AppState) -> Result<Vec<String>, String
                                 params![cache_key, ser],
                             );
                         }
-                        return Ok(paths);
+                        if !paths.is_empty() {
+                            return Ok(paths);
+                        }
                     }
                 }
             }
@@ -5102,15 +5206,26 @@ fn match_tv_logo_from_tree(
 
 
 async fn fetch_iptv_org_logos(state: &AppState) -> Result<Vec<IptvOrgLogoItem>, String> {
-    let cache_key = "iptv_org_logos".to_string();
+    let cache_key = "iptv_org_logos";
+    let etag_key = "iptv_org_logos_etag";
 
-    let cached: Option<String> = {
+    let (cached, saved_etag): (Option<String>, Option<String>) = {
         let conn = state.db.lock().await;
-        conn.query_row(
-            "SELECT content FROM external_logo_cache WHERE source_key = ?1 AND updated_at > datetime('now', '-7 days')",
-            params![cache_key],
-            |row| row.get(0),
-        ).ok()
+        let fresh = conn
+            .query_row(
+                "SELECT content FROM external_logo_cache WHERE source_key = ?1 AND updated_at > datetime('now', '-7 days')",
+                params![cache_key],
+                |row| row.get(0),
+            )
+            .ok();
+        let etag = conn
+            .query_row(
+                "SELECT content FROM external_logo_cache WHERE source_key = ?1",
+                params![etag_key],
+                |row| row.get(0),
+            )
+            .ok();
+        (fresh, etag)
     };
 
     if let Some(json_str) = cached {
@@ -5121,9 +5236,44 @@ async fn fetch_iptv_org_logos(state: &AppState) -> Result<Vec<IptvOrgLogoItem>, 
         }
     }
 
-    let resp = state.http.get("https://iptv-org.github.io/api/logos.json").send().await;
+    let mut req = state.http.get("https://iptv-org.github.io/api/logos.json");
+    if let Some(ref etag) = saved_etag {
+        if !etag.trim().is_empty() {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag.trim());
+        }
+    }
+
+    let resp = req.send().await;
     match resp {
+        Ok(r) if r.status() == reqwest::StatusCode::NOT_MODIFIED => {
+            let cached_stale: Option<String> = {
+                let conn = state.db.lock().await;
+                let _ = conn.execute(
+                    "UPDATE external_logo_cache SET updated_at = datetime('now') WHERE source_key = ?1",
+                    params![cache_key],
+                );
+                conn.query_row(
+                    "SELECT content FROM external_logo_cache WHERE source_key = ?1",
+                    params![cache_key],
+                    |row| row.get(0),
+                )
+                .ok()
+            };
+            if let Some(json_str) = cached_stale {
+                if let Ok(logos) = serde_json::from_str::<Vec<IptvOrgLogoItem>>(&json_str) {
+                    if !logos.is_empty() {
+                        return Ok(logos);
+                    }
+                }
+            }
+        }
         Ok(r) if r.status().is_success() => {
+            let new_etag = r
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             if let Ok(text) = r.text().await {
                 if let Ok(logos) = serde_json::from_str::<Vec<IptvOrgLogoItem>>(&text) {
                     {
@@ -5133,6 +5283,13 @@ async fn fetch_iptv_org_logos(state: &AppState) -> Result<Vec<IptvOrgLogoItem>, 
                              ON CONFLICT(source_key) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
                             params![cache_key, text],
                         );
+                        if let Some(et) = new_etag {
+                            let _ = conn.execute(
+                                "INSERT INTO external_logo_cache (source_key, content, updated_at) VALUES (?1, ?2, datetime('now'))
+                                 ON CONFLICT(source_key) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
+                                params![etag_key, et],
+                            );
+                        }
                     }
                     return Ok(logos);
                 }
@@ -5388,7 +5545,15 @@ async fn ensure_tv_logo_tree_loaded(state: &AppState) -> Result<(), String> {
         let r = TV_LOGO_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
         r.as_ref().is_some_and(|(ts, _)| ts.elapsed() < LOGO_INDEX_MEM_TTL)
     };
-    if !already_fresh {
+    if already_fresh {
+        return Ok(());
+    }
+    let _guard = TV_LOGO_FETCH_LOCK.lock().await;
+    let fresh_now = {
+        let r = TV_LOGO_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        r.as_ref().is_some_and(|(ts, _)| ts.elapsed() < LOGO_INDEX_MEM_TTL)
+    };
+    if !fresh_now {
         if let Ok(paths) = fetch_tv_logo_full_tree(state).await {
             let index = TvLogoIndex::from_paths(paths);
             let mut w = TV_LOGO_INDEX_CACHE.write().unwrap_or_else(|e| e.into_inner());
@@ -5403,7 +5568,15 @@ async fn ensure_iptv_logos_loaded(state: &AppState) -> Result<(), String> {
         let r = IPTV_LOGOS_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
         r.as_ref().is_some_and(|(ts, _)| ts.elapsed() < LOGO_INDEX_MEM_TTL)
     };
-    if !already_fresh {
+    if already_fresh {
+        return Ok(());
+    }
+    let _guard = IPTV_ORG_FETCH_LOCK.lock().await;
+    let fresh_now = {
+        let r = IPTV_LOGOS_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        r.as_ref().is_some_and(|(ts, _)| ts.elapsed() < LOGO_INDEX_MEM_TTL)
+    };
+    if !fresh_now {
         if let Ok(logos) = fetch_iptv_org_logos(state).await {
             let index = IptvOrgLogoIndex::from_items(logos);
             let mut w = IPTV_LOGOS_INDEX_CACHE.write().unwrap_or_else(|e| e.into_inner());
@@ -5595,8 +5768,8 @@ async fn find_channel_logo_github_inner(
         ensure_iptv_logos_loaded(state),
     );
 
-    let mut candidate: Option<(String, String)> = None;
-    {
+    let cc_for_match = country_code.clone();
+    let candidate = tokio::task::spawn_blocking(move || {
         let tv_guard = TV_LOGO_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
         let iptv_guard = IPTV_LOGOS_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
         let tv_idx = tv_guard.as_ref().map(|(_, idx)| idx);
@@ -5604,13 +5777,15 @@ async fn find_channel_logo_github_inner(
 
         for (_, slug) in &name_candidates {
             if let Some(res) =
-                match_github_indexes_for_slug(tv_idx, iptv_idx, slug, &country_code, &excluded)
+                match_github_indexes_for_slug(tv_idx, iptv_idx, slug, &cc_for_match, &excluded)
             {
-                candidate = Some((res.url, res.source_name));
-                break;
+                return Some((res.url, res.source_name));
             }
         }
-    }
+        None
+    })
+    .await
+    .map_err(|e| format!("Háttérszál hiba: {e}"))?;
 
     if let Some((raw_url, src_name)) = candidate {
         let logo_url = normalize_logo_url(&raw_url);
@@ -5641,6 +5816,121 @@ async fn find_channel_logo_github_inner(
     }
 
     Ok(None)
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct BatchLogoMatchInput {
+    source_id: String,
+    channel_id: String,
+    channel_name: String,
+    custom_name: Option<String>,
+    country_code: String,
+    #[serde(default)]
+    excluded_urls: Vec<String>,
+}
+
+#[tauri::command]
+async fn find_channel_logos_github_batch(
+    state: tauri::State<'_, AppState>,
+    items: Vec<BatchLogoMatchInput>,
+) -> Result<Vec<Option<MatchedChannelItem>>, String> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _ = tokio::join!(
+        ensure_tv_logo_tree_loaded(state.inner()),
+        ensure_iptv_logos_loaded(state.inner()),
+    );
+
+    let matches: Vec<Option<(String, String)>> = tokio::task::spawn_blocking(move || {
+        let tv_guard = TV_LOGO_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        let iptv_guard = IPTV_LOGOS_INDEX_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        let tv_idx = tv_guard.as_ref().map(|(_, idx)| idx);
+        let iptv_idx = iptv_guard.as_ref().map(|(_, idx)| idx);
+
+        items
+            .into_iter()
+            .map(|item| {
+                let excluded: std::collections::HashSet<String> = item
+                    .excluded_urls
+                    .into_iter()
+                    .map(|u| normalize_logo_url(&u))
+                    .filter(|u| !u.is_empty())
+                    .collect();
+                let name_candidates =
+                    build_channel_name_candidates(&item.channel_name, item.custom_name.as_deref());
+                let mut found = None;
+                for (_, slug) in &name_candidates {
+                    if let Some(res) = match_github_indexes_for_slug(
+                        tv_idx,
+                        iptv_idx,
+                        slug,
+                        &item.country_code,
+                        &excluded,
+                    ) {
+                        found = Some((res.url, res.source_name));
+                        break;
+                    }
+                }
+                found.map(|(raw_url, src_name)| (item.source_id, item.channel_id, item.channel_name, raw_url, src_name))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| format!("Háttérszál hiba: {e}"))?
+    .into_iter()
+    .map(|opt| opt.map(|(sid, cid, cname, raw_url, src)| (format!("{sid}\0{cid}\0{cname}\0{raw_url}"), src)))
+    .collect();
+
+    // Parse back clean tuple & persist in a single transaction
+    let mut out: Vec<Option<MatchedChannelItem>> = Vec::with_capacity(matches.len());
+    let mut conn = state.db.lock().await;
+    let images_ok = is_images_db_attached(&conn);
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    {
+        let mut upd_stmt = tx
+            .prepare_cached(
+                "INSERT INTO channel_user_settings (source_id, channel_id, custom_icon) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(source_id, channel_id) DO UPDATE SET custom_icon = excluded.custom_icon",
+            )
+            .map_err(|e| e.to_string())?;
+
+        for entry in matches {
+            if let Some((packed, src_name)) = entry {
+                let mut parts = packed.splitn(4, '\0');
+                let source_id = parts.next().unwrap_or_default().to_string();
+                let channel_id = parts.next().unwrap_or_default().to_string();
+                let channel_name = parts.next().unwrap_or_default().to_string();
+                let raw_url = parts.next().unwrap_or_default();
+                let logo_url = normalize_logo_url(raw_url);
+                upd_stmt
+                    .execute(params![source_id, channel_id, logo_url])
+                    .map_err(|e| e.to_string())?;
+                let cached_data = if images_ok {
+                    let existing = read_cached_image_url(&tx, &logo_url);
+                    if existing.is_none() {
+                        clear_negative_logo_cache_entry(&tx, &logo_url);
+                    }
+                    existing
+                } else {
+                    None
+                };
+                out.push(Some(MatchedChannelItem {
+                    source_id,
+                    channel_id,
+                    channel_name,
+                    logo_url,
+                    cached_data,
+                    source_name: src_name,
+                }));
+            } else {
+                out.push(None);
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 async fn find_channel_logo_wikimedia_inner(
@@ -6919,9 +7209,16 @@ pub(crate) fn export_settings_from_conn(conn: &Connection) -> Result<BackupData,
 }
 
 #[tauri::command]
-async fn export_settings(state: tauri::State<'_, AppState>) -> Result<BackupData, String> {
+async fn export_settings(
+    state: tauri::State<'_, AppState>,
+    omit_source_urls: Option<bool>,
+) -> Result<BackupData, String> {
     let conn = state.db.lock().await;
-    export_settings_from_conn(&conn)
+    let mut backup = export_settings_from_conn(&conn)?;
+    if omit_source_urls.unwrap_or(false) {
+        backup.sources.clear();
+    }
+    Ok(backup)
 }
 
 #[cfg(test)]
@@ -7179,38 +7476,36 @@ async fn save_language_content(state: tauri::State<'_, AppState>, lang: String, 
     Ok(())
 }
 
-fn write_language_files_to_disk(files: &[(&str, &str)]) {
-    #[cfg(target_os = "android")]
-    {
-        let _ = files;
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
-        let mut candidate_dirs = vec![
-            PathBuf::from("public/languages"),
-            PathBuf::from("../public/languages"),
-        ];
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(parent) = exe_path.parent() {
-                candidate_dirs.push(parent.join("public/languages"));
-                candidate_dirs.push(parent.join("languages"));
-            }
+fn validate_language_json_schema(text: &str) -> Result<(), String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("Érvénytelen JSON: {e}"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("A nyelvi fájlnak JSON objektumnak kell lennie".to_string());
+    };
+    let known: serde_json::Value = serde_json::from_str(EMBEDDED_ENGLISH_LNG)
+        .map_err(|e| format!("Beágyazott szótár hiba: {e}"))?;
+    let Some(known_obj) = known.as_object() else {
+        return Err("Beágyazott szótár formátumhiba".to_string());
+    };
+    for (k, v) in obj {
+        if !known_obj.contains_key(k) {
+            return Err(format!("Ismeretlen szótárkulcs: {k}"));
         }
-
-        for dir in candidate_dirs {
-            if dir.exists() || dir.parent().is_some_and(|p| p.exists()) {
-                let _ = fs::create_dir_all(&dir);
-                for (lang, content) in files {
-                    let _ = fs::write(dir.join(format!("{}.lng", lang)), content);
-                }
-            }
+        let valid_val = match v {
+            serde_json::Value::String(_) => true,
+            serde_json::Value::Array(arr) => arr.iter().all(|el| el.is_string()),
+            _ => false,
+        };
+        if !valid_val {
+            return Err(format!("Érvénytelen értéktípus a(z) {k} kulcsnál"));
         }
     }
+    Ok(())
 }
 
 #[tauri::command]
 async fn download_languages_from_github(state: tauri::State<'_, AppState>) -> Result<HashMap<String, String>, String> {
+    const MAX_LANGUAGE_BYTES: usize = 512 * 1024;
     let langs = ["english", "hungarian"];
     let mut downloaded: Vec<(&str, String)> = Vec::with_capacity(langs.len());
 
@@ -7219,12 +7514,30 @@ async fn download_languages_from_github(state: tauri::State<'_, AppState>) -> Re
             "https://raw.githubusercontent.com/norti/epg-viewer/main/public/languages/{}.lng",
             lang
         );
-        let resp = state.http.get(&url).send().await.map_err(|e| format!("Letöltési hiba ({url}): {e}"))?;
+        let mut resp = state
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Letöltési hiba ({url}): {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("GitHub letöltés sikertelen ({url}): HTTP {}", resp.status()));
         }
-        let text = resp.text().await.map_err(|e| format!("Válasz olvasási hiba ({url}): {e}"))?;
-        let _: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Érvénytelen JSON ({lang}.lng): {e}"))?;
+        let mut raw_bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Válasz olvasási hiba ({url}): {}", e.without_url()))?
+        {
+            if raw_bytes.len().saturating_add(chunk.len()) > MAX_LANGUAGE_BYTES {
+                return Err(format!("A nyelvi fájl túl nagy ({lang}.lng, max 512 KB)"));
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(raw_bytes)
+            .map_err(|e| format!("Érvénytelen UTF-8 ({lang}.lng): {e}"))?;
+        validate_language_json_schema(&text)
+            .map_err(|e| format!("Nyelvi fájl sémaellenőrzés sikertelen ({lang}.lng): {e}"))?;
         downloaded.push((lang, text));
     }
 
@@ -7238,9 +7551,6 @@ async fn download_languages_from_github(state: tauri::State<'_, AppState>) -> Re
             ).map_err(|e| e.to_string())?;
         }
     }
-
-    let disk_pairs: Vec<(&str, &str)> = downloaded.iter().map(|(l, t)| (*l, t.as_str())).collect();
-    write_language_files_to_disk(&disk_pairs);
 
     let mut result = HashMap::new();
     for (lang, text) in downloaded {
@@ -7341,7 +7651,7 @@ struct TmdbTranslationData {
 }
 
 static RE_TITLE_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*[\(\[\{]\s*(?:19|20)\d{2}\s*[\)\]\}]").unwrap());
-static RE_TITLE_TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*[\(\[\{]\s*(?:12|16|18|BA|KN|HD|UHD|FHD|4K|3D|élő|live|ism\.?|premier|új|uj|feliratos|szinkronizált|magyarul beszélő[^)]*)\s*[\)\]\}]").unwrap());
+static RE_TITLE_TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*[\(\[\{]\s*(?:12|16|18|BA|KN|HD|UHD|FHD|4K|3D|élő|live|ism\.?|premier|új|uj|feliratos|szinkronizált|magyarul beszélő[^)\]\}]*)\s*[\)\]\}]").unwrap());
 static RE_TITLE_HU_SEASON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*[-–—:]?\s*(?:első|második|harmadik|negyedik|ötödik|hatodik|hetedik|nyolcadik|kilencedik|tizedik)\s+évad.*$").unwrap());
 static RE_TITLE_EP1: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s*[-–—:]\s*(?:s\d+(?:e\d+)?|\d+[\.:]?\s*(?:rész|évad|epizód)|season\s*\d+|episode\s*\d+|ep\.\s*\d+).*$").unwrap());
 static RE_TITLE_EP2: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+(?:s\d+e\d+|\d+[\.:]?\s*(?:rész|évad|epizód)|season\s*\d+|episode\s*\d+|ep\.\s*\d+).*$").unwrap());
@@ -7758,6 +8068,13 @@ const TMDB_MAX_RETRY_AFTER_SECS: u64 = 10;
 /// Automatic "no match" rows are searched again after this many days. Manual rows never expire.
 const TMDB_NEGATIVE_TTL_DAYS: i64 = 7;
 
+static RE_API_KEY_PARAM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)([?&]api_key=)[^&\s]+").unwrap());
+
+fn redact_tmdb_error(raw: &str) -> String {
+    RE_API_KEY_PARAM.replace_all(raw, "${1}***").into_owned()
+}
+
 /// Sends a TMDB GET (rebuilt via `make_req` for every attempt) and returns the body of a 2xx answer.
 ///  * 401 -> `Unauthorized`, 404 -> `NotFound` (no retry)
 ///  * 429 -> waits `Retry-After` (capped), at most `TMDB_MAX_RATE_LIMIT_RETRIES` retries, then `RateLimited`
@@ -7790,7 +8107,7 @@ where
                         return resp
                             .text()
                             .await
-                            .map_err(|e| TmdbError::Transient(e.to_string()));
+                            .map_err(|e| TmdbError::Transient(redact_tmdb_error(&e.without_url().to_string())));
                     }
                     match status.as_u16() {
                         401 => return Err(TmdbError::Unauthorized),
@@ -7820,7 +8137,7 @@ where
                 }
                 Err(e) => {
                     if attempt >= TMDB_MAX_SERVER_RETRIES {
-                        return Err(TmdbError::Transient(e.to_string()));
+                        return Err(TmdbError::Transient(redact_tmdb_error(&e.without_url().to_string())));
                     }
                     tokio::time::sleep(state.tmdb.retry_delay).await;
                 }
@@ -7977,6 +8294,39 @@ pub(crate) async fn get_tmdb_api_key_from_state(state: &AppState) -> Option<Stri
     loaded
 }
 
+#[derive(Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct TmdbApiKeyStatus {
+    configured: bool,
+    masked: String,
+}
+
+fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        "••••••••".to_string()
+    } else {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("••••••••{}", tail)
+    }
+}
+
+#[tauri::command]
+async fn get_tmdb_api_key_status(state: tauri::State<'_, AppState>) -> Result<TmdbApiKeyStatus, String> {
+    let key_opt = get_tmdb_api_key_from_state(state.inner()).await;
+    match key_opt {
+        Some(k) if !k.trim().is_empty() => Ok(TmdbApiKeyStatus {
+            configured: true,
+            masked: mask_api_key(&k),
+        }),
+        _ => Ok(TmdbApiKeyStatus {
+            configured: false,
+            masked: String::new(),
+        }),
+    }
+}
+
 #[tauri::command]
 async fn get_tmdb_api_key(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
     Ok(get_tmdb_api_key_from_state(state.inner()).await)
@@ -8008,19 +8358,35 @@ async fn clear_tmdb_cache(state: tauri::State<'_, AppState>) -> Result<(), Strin
 
 #[tauri::command]
 async fn test_tmdb_api_key(state: tauri::State<'_, AppState>, api_key: String) -> Result<bool, String> {
-    let key = api_key.trim();
-    if key.is_empty() {
+    let input_key = api_key.trim();
+    let resolved_key: String = if input_key.is_empty() {
         return Ok(false);
-    }
+    } else if input_key.starts_with("••••••••") {
+        match get_tmdb_api_key_from_state(state.inner()).await {
+            Some(k) if !k.trim().is_empty() => k,
+            _ => return Ok(false),
+        }
+    } else {
+        input_key.to_string()
+    };
     let req = apply_tmdb_auth(
         state.http.get(format!("{}/authentication", state.tmdb.base))
             .header("Accept", "application/json"),
-        key,
+        &resolved_key,
     );
 
     match req.send().await {
-        Ok(resp) => Ok(resp.status().is_success()),
-        Err(e) => Err(format!("Hálózati hiba: {}", e)),
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                Ok(true)
+            } else if matches!(status.as_u16(), 401 | 403) {
+                Ok(false)
+            } else {
+                Err(format!("TMDB szerverhiba (HTTP {})", status.as_u16()))
+            }
+        }
+        Err(e) => Err(format!("Hálózati hiba: {}", redact_tmdb_error(&e.without_url().to_string()))),
     }
 }
 
@@ -8029,20 +8395,32 @@ async fn get_tmdb_details(state: tauri::State<'_, AppState>, title: String, lang
     get_tmdb_details_inner(state.inner(), title, lang).await
 }
 
+pub(crate) fn tmdb_cache_query_key(raw_title: &str) -> (String, Option<u32>, String) {
+    let year_hint = extract_year_hint(raw_title);
+    let clean = clean_title(raw_title);
+    let cache_key = if clean.is_empty() {
+        raw_title.trim().to_string()
+    } else if let Some(y) = year_hint {
+        format!("{clean} ({y})")
+    } else {
+        clean.clone()
+    };
+    (clean, year_hint, cache_key)
+}
+
 pub(crate) async fn get_tmdb_details_inner(
     state: &AppState,
     title: String,
     lang: Option<String>,
 ) -> Result<Option<TmdbDetails>, String> {
-    // Extract year hint from raw title BEFORE cleaning strips it (used for scoring later)
-    let year_hint = extract_year_hint(&title);
-    let clean = clean_title(&title);
+    // Extract year hint from raw title BEFORE cleaning strips it (used for scoring & cache key)
+    let (clean, year_hint, cache_key) = tmdb_cache_query_key(&title);
     if clean.is_empty() {
         return Ok(None);
     }
 
     let target_lang = lang.unwrap_or_else(|| "hu-HU".to_string());
-    let flight_key = format!("search:{}:{}", target_lang, clean);
+    let flight_key = format!("search:{}:{}", target_lang, cache_key);
 
     trakt::client::single_flight(&state.tmdb.cache_inflight, &flight_key, |_waited| async move {
         // 1. Check local cache
@@ -8052,7 +8430,7 @@ pub(crate) async fn get_tmdb_details_inner(
             "SELECT tmdb_id, media_type, title, hu_title, en_title, original_title, original_language, poster_path, backdrop_path, overview, vote_average, release_date,
                     (media_type = 'none' AND is_manual = 0 AND updated_at < datetime('now', 'localtime', ?3)) AS stale_negative
              FROM tmdb_cache WHERE query_title = ?1 AND lang = ?2",
-            params![clean, target_lang, format!("-{} days", TMDB_NEGATIVE_TTL_DAYS)],
+            params![cache_key, target_lang, format!("-{} days", TMDB_NEGATIVE_TTL_DAYS)],
             |row| {
                 let tmdb_id: Option<i64> = row.get(0)?;
                 let media_type: Option<String> = row.get(1)?;
@@ -8116,7 +8494,7 @@ pub(crate) async fn get_tmdb_details_inner(
                             OR (tmdb_id IS NOT NULL AND media_type IN ('movie', 'tv')))
                      ORDER BY is_manual DESC, updated_at DESC
                      LIMIT 1",
-                    params![clean, target_lang],
+                    params![cache_key, target_lang],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .ok();
@@ -8131,7 +8509,7 @@ pub(crate) async fn get_tmdb_details_inner(
         };
 
         if let Some((tid, mt, is_manual)) = positive_sibling {
-            match get_tmdb_by_id_inner(state, tid, &mt, &target_lang, Some(&clean), false, is_manual).await {
+            match get_tmdb_by_id_inner(state, tid, &mt, &target_lang, Some(&cache_key), false, is_manual).await {
                 Ok(details) => return Ok(Some(details)),
                 Err(_) if get_tmdb_api_key_from_state(state).await.is_none() => return Ok(None),
                 Err(err) => return Err(err),
@@ -8176,8 +8554,15 @@ pub(crate) async fn get_tmdb_details_inner(
             None => {
                 let conn = state.db.lock().await;
                 conn.execute(
-                    "INSERT OR REPLACE INTO tmdb_cache (query_title, lang, media_type, is_manual, updated_at) VALUES (?1, ?2, 'none', 0, datetime('now', 'localtime'))",
-                    params![clean, target_lang],
+                    "INSERT INTO tmdb_cache (query_title, lang, media_type, is_manual, updated_at)
+                     VALUES (?1, ?2, 'none', 0, datetime('now', 'localtime'))
+                     ON CONFLICT(query_title, lang) DO UPDATE SET
+                        tmdb_id = NULL,
+                        media_type = 'none',
+                        is_manual = 0,
+                        updated_at = excluded.updated_at
+                     WHERE tmdb_cache.is_manual = 0",
+                    params![cache_key, target_lang],
                 ).ok();
                 return Ok(None);
             }
@@ -8186,7 +8571,7 @@ pub(crate) async fn get_tmdb_details_inner(
         let details = fetch_tmdb_item_details(
             state,
             item,
-            &clean,
+            &cache_key,
             &clean,
             &target_lang,
             &api_key,
@@ -8358,11 +8743,29 @@ fn write_tmdb_row(
     is_manual: bool,
 ) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT OR REPLACE INTO tmdb_cache (
+        "INSERT INTO tmdb_cache (
             query_title, lang, tmdb_id, media_type, title, hu_title, en_title, original_title,
             original_language, poster_path, backdrop_path, overview, vote_average, release_date, is_manual,
             hu_overview, en_overview, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, datetime('now', 'localtime'))",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, datetime('now', 'localtime'))
+        ON CONFLICT(query_title, lang) DO UPDATE SET
+            tmdb_id = excluded.tmdb_id,
+            media_type = excluded.media_type,
+            title = excluded.title,
+            hu_title = excluded.hu_title,
+            en_title = excluded.en_title,
+            original_title = excluded.original_title,
+            original_language = excluded.original_language,
+            poster_path = excluded.poster_path,
+            backdrop_path = excluded.backdrop_path,
+            overview = excluded.overview,
+            vote_average = excluded.vote_average,
+            release_date = excluded.release_date,
+            is_manual = excluded.is_manual,
+            hu_overview = excluded.hu_overview,
+            en_overview = excluded.en_overview,
+            updated_at = excluded.updated_at
+        WHERE tmdb_cache.is_manual = 0 OR excluded.is_manual = 1",
         params![
             cache_key,
             lang,
@@ -8578,7 +8981,7 @@ async fn get_tmdb_by_id_inner(
                     .header("Accept", "application/json")
                     .query(&[
                         ("language", lang),
-                        ("append_to_response", "translations,external_ids,images"),
+                        ("append_to_response", "translations,images"),
                         ("include_image_language", include_image_lang.as_str()),
                     ]),
                 &api_key,
@@ -8622,10 +9025,7 @@ async fn get_tmdb_details_for_lang(state: tauri::State<'_, AppState>,
     lang: String,
     query_title: String,
 ) -> Result<TmdbDetails, String> {
-    let cache_key = {
-        let clean = clean_title(&query_title);
-        if clean.is_empty() { query_title.trim().to_string() } else { clean }
-    };
+    let (_, _, cache_key) = tmdb_cache_query_key(&query_title);
     let key_opt = if cache_key.is_empty() { None } else { Some(cache_key.as_str()) };
 
     get_tmdb_by_id(state.inner(), tmdb_id, &media_type, &lang, key_opt, false).await
@@ -8716,8 +9116,7 @@ async fn set_tmdb_match(state: tauri::State<'_, AppState>,
     media_type: String,
     lang: Option<String>,
 ) -> Result<TmdbDetails, String> {
-    let clean = clean_title(&query_title);
-    let cache_key = if clean.is_empty() { query_title.trim().to_string() } else { clean };
+    let (_, _, cache_key) = tmdb_cache_query_key(&query_title);
     if cache_key.is_empty() {
         return Err("A megadott cím érvénytelen / Invalid title".to_string());
     }
@@ -8753,8 +9152,7 @@ async fn set_tmdb_match(state: tauri::State<'_, AppState>,
 
 #[tauri::command]
 async fn clear_tmdb_match(state: tauri::State<'_, AppState>, app: tauri::AppHandle, query_title: String, lang: Option<String>) -> Result<(), String> {
-    let clean = clean_title(&query_title);
-    let cache_key = if clean.is_empty() { query_title.trim().to_string() } else { clean };
+    let (_, _, cache_key) = tmdb_cache_query_key(&query_title);
     if cache_key.is_empty() {
         return Ok(());
     }
@@ -10207,13 +10605,19 @@ pub fn run() {
 
                 match found {
                     Some((mime, bytes)) => {
-                        let resp = tauri::http::Response::builder()
+                        let mut builder = tauri::http::Response::builder()
                             .status(200)
-                            .header("Content-Type", mime)
+                            .header("Content-Type", mime.as_str())
+                            .header("X-Content-Type-Options", "nosniff")
                             .header("Cache-Control", "public, max-age=31536000, immutable")
-                            .header("Access-Control-Allow-Origin", "*")
-                            .body(bytes)
-                            .unwrap();
+                            .header("Access-Control-Allow-Origin", "*");
+                        if mime.eq_ignore_ascii_case("image/svg+xml") {
+                            builder = builder.header(
+                                "Content-Security-Policy",
+                                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                            );
+                        }
+                        let resp = builder.body(bytes).unwrap();
                         responder.respond(resp);
                     }
                     None => responder.respond(not_found()),
@@ -10227,6 +10631,9 @@ pub fn run() {
             trakt::secret::init_android_secret_store(std::sync::Arc::new(AndroidKeystoreStore {
                 app: app.handle().clone(),
             }));
+
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            updater::cleanup_android_update_cache(app.handle());
 
             let data_dir = resolve_app_data_dir(app).map_err(std::io::Error::other)?;
             let db_conn = open_and_init_db(&data_dir).map_err(std::io::Error::other)?;
@@ -10428,6 +10835,7 @@ pub fn run() {
             get_missing_logo_channels,
             preload_logo_sources,
             find_channel_logo_github,
+            find_channel_logos_github_batch,
             find_channel_logo_wikimedia,
             search_channel_logos,
             clean_and_slugify_channel,
@@ -10442,6 +10850,7 @@ pub fn run() {
             download_languages_from_github,
             get_tmdb_details,
             get_tmdb_details_for_lang,
+            get_tmdb_api_key_status,
             get_tmdb_api_key,
             set_tmdb_api_key,
             clear_tmdb_cache,
@@ -10490,6 +10899,7 @@ pub fn run() {
             google::commands::google_save_to_drive,
             google::commands::google_load_from_drive,
             google::commands::google_apply_drive_data,
+            google::commands::google_discard_staged_drive_data,
             google::commands::google_set_auto_sync,
             google::commands::google_add_calendar_event,
             google::commands::google_remove_calendar_event,
@@ -13635,6 +14045,88 @@ mod tests {
         assert!(validate_http_url("  http://example.com/epg.xml ").is_ok());
         assert!(validate_http_url("javascript:alert(1)").is_err());
         assert!(validate_http_url("file:///C:/secret").is_err());
+    }
+
+    #[test]
+    fn test_phase2_ssrf_and_language_schema_and_titles_and_logos() {
+        // SEC-02: strict SSRF checks (block loopback / link-local / localhost, allow LAN IPTV/Tvheadend)
+        assert!(is_blocked_image_url_strict("http://127.0.0.1:8080/logo.png"));
+        assert!(is_blocked_image_url_strict("http://169.254.169.254/latest/meta-data"));
+        assert!(is_blocked_image_url_strict("http://[::1]/logo.png"));
+        assert!(is_blocked_image_url_strict("http://localhost/logo.png"));
+        assert!(!is_blocked_image_url_strict("http://192.168.1.50:9981/imagecache/1"));
+        assert!(!is_blocked_image_url_strict("https://image.tmdb.org/t/p/w500/abc.jpg"));
+
+        // SEC-04: language JSON schema validator
+        assert!(validate_language_json_schema(r#"{"app_title":"EPG Viewer"}"#).is_ok());
+        assert!(validate_language_json_schema(r#"{"nested":{"bad":1}}"#).is_err());
+        assert!(validate_language_json_schema(r#"[1,2,3]"#).is_err());
+
+        // DATA-07: Dune 1984 vs Dune 2021 distinct keys
+        let (clean_84, yr_84, key_84) = tmdb_cache_query_key("Dűne (1984)");
+        let (clean_21, yr_21, key_21) = tmdb_cache_query_key("Dűne (2021)");
+        assert_eq!(clean_84, clean_21);
+        assert_eq!(yr_84, Some(1984));
+        assert_eq!(yr_21, Some(2021));
+        assert_ne!(key_84, key_21);
+        assert_eq!(key_84, "Dűne (1984)");
+
+        // DATA-09: [magyarul beszélő] tag stripping
+        assert_eq!(clean_title("Mátrix [magyarul beszélő 5.1]"), "Mátrix");
+
+        // INT-07: European channel name diacritic folding
+        assert_eq!(slugify_channel_name("ČT1"), "ct1");
+        assert_eq!(slugify_channel_name("Łódź TV"), "lodz-tv");
+        assert_eq!(slugify_channel_name("Šport 1"), "sport-1");
+        assert_eq!(slugify_channel_name("România ășț"), "romania-ast");
+    }
+
+    #[test]
+    fn test_phase2_tmdb_auto_write_preserves_manual_override() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn, None).unwrap();
+
+        let manual = TmdbDetails {
+            tmdb_id: 42,
+            media_type: Some("movie".to_string()),
+            title: "Manual Title".to_string(),
+            hu_title: None,
+            en_title: None,
+            original_title: None,
+            original_language: None,
+            poster_path: Some("/manual.jpg".to_string()),
+            backdrop_path: None,
+            overview: None,
+            vote_average: None,
+            release_date: Some("2021-01-01".to_string()),
+        };
+        write_tmdb_row(&conn, "dune", "hu-HU", &manual, &None, &None, true).unwrap();
+
+        let auto = TmdbDetails {
+            tmdb_id: 999,
+            media_type: Some("movie".to_string()),
+            title: "Auto Overwrite Attempt".to_string(),
+            hu_title: None,
+            en_title: None,
+            original_title: None,
+            original_language: None,
+            poster_path: Some("/auto.jpg".to_string()),
+            backdrop_path: None,
+            overview: None,
+            vote_average: None,
+            release_date: Some("1984-01-01".to_string()),
+        };
+        write_tmdb_row(&conn, "dune", "hu-HU", &auto, &None, &None, false).unwrap();
+
+        let (stored_id, stored_manual): (i64, i64) = conn
+            .query_row(
+                "SELECT tmdb_id, is_manual FROM tmdb_cache WHERE query_title = 'dune' AND lang = 'hu-HU'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_id, 42);
+        assert_eq!(stored_manual, 1);
     }
 }
 

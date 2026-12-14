@@ -122,8 +122,10 @@ pub async fn google_get_auth_status(
 #[tauri::command]
 pub async fn google_save_to_drive(
     state: tauri::State<'_, AppState>,
+    force_overwrite: Option<bool>,
 ) -> Result<DriveSaveResult, String> {
-    let meta = google::drive::save_to_drive(&state).await?;
+    let meta = google::drive::save_to_drive_with_options(&state, force_overwrite.unwrap_or(false))
+        .await?;
     Ok(DriveSaveResult {
         file_id: meta.id,
         modified_time: meta.modified_time,
@@ -158,6 +160,14 @@ pub async fn google_apply_drive_data(
     options: Option<RestoreOptions>,
 ) -> Result<(), String> {
     google::drive::apply_staged_drive_data(&state, options.unwrap_or_default()).await
+}
+
+#[tauri::command]
+pub async fn google_discard_staged_drive_data(
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    google::drive::discard_staged_drive_data(&state).await;
+    Ok(())
 }
 
 #[tauri::command]

@@ -1,5 +1,5 @@
 use crate::trakt::{iso_utc_to_epoch, now_epoch_secs};
-use crate::{clean_title, extract_year_hint, normalise_for_match, AppState};
+use crate::{clean_title, normalise_for_match, AppState};
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -195,9 +195,31 @@ pub fn load_tracked_items(conn: &Connection, now_secs: i64) -> rusqlite::Result<
     Ok(items)
 }
 
+#[derive(Debug, Clone)]
+pub struct TrackedTitleMeta {
+    pub title: String,
+    pub title_hu: Option<String>,
+    pub aliases: Vec<String>,
+    pub tmdb_id: Option<i64>,
+    pub year: Option<i64>,
+    pub on_watchlist: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct TitleIndex {
     index: HashMap<String, Vec<WatchlistRef>>,
+    meta: HashMap<(String, i64), TrackedTitleMeta>,
+    pub content_fingerprint: u64,
+    initialized: bool,
+}
+
+fn fnv1a_update_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= b as u64;
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x100000001b3);
 }
 
 impl TitleIndex {
@@ -207,6 +229,7 @@ impl TitleIndex {
 
     pub fn build_from_db_at(conn: &Connection, now_secs: i64) -> rusqlite::Result<Self> {
         let mut index: HashMap<String, Vec<WatchlistRef>> = HashMap::new();
+        let mut meta: HashMap<(String, i64), TrackedTitleMeta> = HashMap::new();
         let tracked = load_tracked_items(conn, now_secs)?;
 
         let mut tmdb_stmt = conn.prepare(
@@ -219,10 +242,22 @@ impl TitleIndex {
             let wl_ref = WatchlistRef {
                 trakt_id: item.trakt_id,
                 tmdb_id: item.tmdb_id,
-                media_type: item.media_type,
+                media_type: item.media_type.clone(),
                 year: item.year,
                 on_watchlist: item.on_watchlist,
             };
+
+            meta.insert(
+                (item.media_type, item.trakt_id),
+                TrackedTitleMeta {
+                    title: item.title.clone(),
+                    title_hu: item.title_hu.clone(),
+                    aliases: item.aliases.clone(),
+                    tmdb_id: item.tmdb_id,
+                    year: item.year,
+                    on_watchlist: item.on_watchlist,
+                },
+            );
 
             let mut variants: Vec<String> = Vec::new();
             if !item.title.is_empty() {
@@ -285,11 +320,67 @@ impl TitleIndex {
             }
         }
 
-        Ok(Self { index })
+        // Compute deterministic 64-bit content fingerprint over sorted keys + tracked metadata
+        let mut content_fingerprint: u64 = 0xcbf29ce484222325;
+        let mut sorted_keys: Vec<&String> = index.keys().collect();
+        sorted_keys.sort();
+        for k in sorted_keys {
+            fnv1a_update_bytes(&mut content_fingerprint, k.as_bytes());
+            if let Some(refs) = index.get(k) {
+                type FingerprintRef<'a> = (&'a str, i64, Option<i64>, Option<i64>, bool);
+                let mut sorted_refs: Vec<FingerprintRef<'_>> = refs
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.media_type.as_str(),
+                            r.trakt_id,
+                            r.tmdb_id,
+                            r.year,
+                            r.on_watchlist,
+                        )
+                    })
+                    .collect();
+                sorted_refs.sort_unstable();
+                for (mt, tid, tmdb, yr, owl) in sorted_refs {
+                    fnv1a_update_bytes(&mut content_fingerprint, mt.as_bytes());
+                    fnv1a_update_bytes(&mut content_fingerprint, &tid.to_le_bytes());
+                    fnv1a_update_bytes(
+                        &mut content_fingerprint,
+                        &tmdb.unwrap_or(-1).to_le_bytes(),
+                    );
+                    fnv1a_update_bytes(&mut content_fingerprint, &yr.unwrap_or(-1).to_le_bytes());
+                    fnv1a_update_bytes(&mut content_fingerprint, &[owl as u8]);
+                }
+            }
+        }
+        let mut meta_keys: Vec<&(String, i64)> = meta.keys().collect();
+        meta_keys.sort();
+        for mk in meta_keys {
+            fnv1a_update_bytes(&mut content_fingerprint, mk.0.as_bytes());
+            fnv1a_update_bytes(&mut content_fingerprint, &mk.1.to_le_bytes());
+            if let Some(m) = meta.get(mk) {
+                fnv1a_update_bytes(&mut content_fingerprint, m.title.as_bytes());
+                fnv1a_update_bytes(
+                    &mut content_fingerprint,
+                    m.title_hu.as_deref().unwrap_or("").as_bytes(),
+                );
+            }
+        }
+
+        Ok(Self {
+            index,
+            meta,
+            content_fingerprint,
+            initialized: true,
+        })
     }
 
     pub fn lookup(&self, norm_title: &str) -> Option<&Vec<WatchlistRef>> {
         self.index.get(norm_title)
+    }
+
+    pub fn meta_for(&self, media_type: &str, trakt_id: i64) -> Option<&TrackedTitleMeta> {
+        self.meta.get(&(media_type.to_string(), trakt_id))
     }
 
     pub fn norm_keys(&self) -> Vec<String> {
@@ -301,14 +392,21 @@ impl TitleIndex {
     }
 }
 
-pub async fn rebuild_title_index(state: &AppState) -> u64 {
+pub async fn rebuild_title_index_checked(state: &AppState) -> (u64, bool) {
     let new_index = {
         let conn = state.db.lock().await;
         TitleIndex::build_from_db(&conn).unwrap_or_default()
     };
-    {
+    let changed = {
         let mut idx_guard = state.trakt.title_index.write().await;
+        let unchanged =
+            idx_guard.initialized && idx_guard.content_fingerprint == new_index.content_fingerprint;
         *idx_guard = new_index;
+        !unchanged
+    };
+    if !changed {
+        let cur_ver = state.trakt.watchlist_version.load(Ordering::SeqCst);
+        return (cur_ver, false);
     }
     let new_ver = state.trakt.watchlist_version.fetch_add(1, Ordering::SeqCst) + 1;
     {
@@ -324,7 +422,11 @@ pub async fn rebuild_title_index(state: &AppState) -> u64 {
         mc.0 = new_ver;
         mc.1.clear();
     }
-    new_ver
+    (new_ver, true)
+}
+
+pub async fn rebuild_title_index(state: &AppState) -> u64 {
+    rebuild_title_index_checked(state).await.0
 }
 
 pub async fn invalidate_match_cache(state: &AppState) {
@@ -342,8 +444,7 @@ pub fn find_matching_watchlist_ref(
     if index.is_empty() {
         return None;
     }
-    let year_hint = extract_year_hint(raw_title);
-    let clean = clean_title(raw_title);
+    let (clean, year_hint, cache_key) = crate::tmdb_cache_query_key(raw_title);
     let norm = normalise_for_match(&clean);
     if norm.is_empty() {
         return None;
@@ -355,11 +456,14 @@ pub fn find_matching_watchlist_ref(
     let tmdb_row: Option<(Option<i64>, Option<String>)> = conn
         .query_row(
             "SELECT tmdb_id, media_type FROM tmdb_cache
-             WHERE query_title = ?1
+             WHERE query_title IN (?1, ?2)
                AND NOT (media_type = 'none' AND is_manual = 0 AND updated_at < datetime('now', 'localtime', '-7 days'))
-             ORDER BY is_manual DESC, CASE WHEN lang = 'hu-HU' THEN 0 ELSE 1 END, updated_at DESC
+             ORDER BY CASE WHEN query_title = ?1 THEN 0 ELSE 1 END,
+                      is_manual DESC,
+                      CASE WHEN lang = 'hu-HU' THEN 0 ELSE 1 END,
+                      updated_at DESC
              LIMIT 1",
-            params![clean],
+            params![cache_key, clean],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok();

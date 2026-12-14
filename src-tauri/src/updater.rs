@@ -206,12 +206,28 @@ pub fn is_safe_apk_filename(name: &str) -> bool {
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn is_allowed_android_apk_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("epg.norti.workers.dev")
+        || host.eq_ignore_ascii_case("github.com")
+        || host.eq_ignore_ascii_case("objects.githubusercontent.com")
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 pub fn resolve_android_apk_url(asset: &ChangelogAndroidAsset) -> Result<String, String> {
     if let Some(ref custom_url) = asset.download_url {
         let trimmed = custom_url.trim();
         if !trimmed.is_empty() {
-            if !trimmed.starts_with("https://") {
-                return Err("Csak HTTPS APK letöltési URL engedélyezett.".to_string());
+            if !is_allowed_android_apk_url(trimmed) {
+                return Err("Csak engedélyezett HTTPS APK letöltési URL engedélyezett.".to_string());
             }
             return Ok(trimmed.to_string());
         }
@@ -866,12 +882,39 @@ pub async fn check_for_updates(
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn cleanup_android_update_cache(app: &AppHandle) {
+    if let Ok(cache_root) = app.path().app_cache_dir() {
+        let updates_dir = cache_root.join("updates");
+        if updates_dir.is_dir() {
+            clean_stale_apk_files(&updates_dir, "");
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+struct PendingAndroidUpdateGuard<'a> {
+    slot: &'a Mutex<Option<PendingAndroidUpdate>>,
+    value: Option<PendingAndroidUpdate>,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+impl Drop for PendingAndroidUpdateGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(val) = self.value.take() {
+            if let Ok(mut lock) = self.slot.try_lock() {
+                *lock = Some(val);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[tauri::command]
 pub async fn install_available_update(
     state: tauri::State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    use std::io::Write;
+    use tokio::io::AsyncWriteExt;
 
     let mut pending = {
         let mut lock = state.updater.pending_android_update.lock().await;
@@ -894,24 +937,35 @@ pub async fn install_available_update(
         });
     }
 
-    let mut pending = pending.ok_or_else(|| "Nincs elérhető Android frissítés.".to_string())?;
+    let pending_val = pending.ok_or_else(|| "Nincs elérhető Android frissítés.".to_string())?;
+    if !is_allowed_android_apk_url(&pending_val.download_url) {
+        return Err("Csak engedélyezett HTTPS APK letöltési URL engedélyezett.".to_string());
+    }
+    let mut guard = PendingAndroidUpdateGuard {
+        slot: &state.updater.pending_android_update,
+        value: Some(pending_val),
+    };
 
-    let already_verified = pending
-        .downloaded_apk_path
-        .as_ref()
-        .filter(|p| p.is_file())
-        .and_then(|p| {
-            compute_file_sha256_hex(p)
-                .ok()
-                .filter(|digest| verify_sha256_digest(&pending.sha256, digest).is_ok())
-                .map(|_| p.clone())
-        });
+    let already_verified = {
+        let p_ref = guard.value.as_ref().unwrap();
+        p_ref
+            .downloaded_apk_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .and_then(|p| {
+                compute_file_sha256_hex(p)
+                    .ok()
+                    .filter(|digest| verify_sha256_digest(&p_ref.sha256, digest).is_ok())
+                    .map(|_| p.clone())
+            })
+    };
 
     let final_apk_path = if let Some(cached_path) = already_verified {
+        let size_hint = guard.value.as_ref().unwrap().size_bytes;
         let total = std::fs::metadata(&cached_path)
             .map(|m| m.len())
             .ok()
-            .or((pending.size_bytes > 0).then_some(pending.size_bytes));
+            .or((size_hint > 0).then_some(size_hint));
         let _ = app.emit(
             "update-download-progress",
             UpdateDownloadProgress {
@@ -927,67 +981,73 @@ pub async fn install_available_update(
             .app_cache_dir()
             .map_err(|e| format!("Gyorsítótár mappa elérési hiba: {}", e))?;
         let updates_dir = cache_root.join("updates");
-        std::fs::create_dir_all(&updates_dir)
+        tokio::fs::create_dir_all(&updates_dir)
+            .await
             .map_err(|e| format!("Nem sikerült létrehozni a frissítési mappát: {}", e))?;
 
-        clean_stale_apk_files(&updates_dir, &pending.apk_file);
-
-        let final_path = updates_dir.join(&pending.apk_file);
-        let part_path = updates_dir.join(format!("{}.part", pending.apk_file));
-        let _ = std::fs::remove_file(&part_path);
-
-        let mut resp = match state
-            .http
-            .get(&pending.download_url)
-            .timeout(Duration::from_secs(300))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                *state.updater.pending_android_update.lock().await = Some(pending);
-                return Err(format!("APK letöltési hiba: {}", e));
-            }
+        let (apk_file, download_url, size_bytes, expected_sha256) = {
+            let p_ref = guard.value.as_ref().unwrap();
+            (
+                p_ref.apk_file.clone(),
+                p_ref.download_url.clone(),
+                p_ref.size_bytes,
+                p_ref.sha256.clone(),
+            )
         };
 
+        clean_stale_apk_files(&updates_dir, &apk_file);
+
+        let final_path = updates_dir.join(&apk_file);
+        let part_path = updates_dir.join(format!("{}.part", apk_file));
+        let _ = tokio::fs::remove_file(&part_path).await;
+
+        let mut resp = state
+            .http
+            .get(&download_url)
+            .send()
+            .await
+            .map_err(|e| format!("APK letöltési hiba: {}", e))?;
+
         if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            *state.updater.pending_android_update.lock().await = Some(pending);
-            return Err(format!("Az APK letöltése HTTP {} hibát adott.", status));
+            return Err(format!(
+                "Az APK letöltése HTTP {} hibát adott.",
+                resp.status().as_u16()
+            ));
         }
 
         let content_len = resp
             .content_length()
-            .or((pending.size_bytes > 0).then_some(pending.size_bytes));
+            .or((size_bytes > 0).then_some(size_bytes));
 
-        let mut file = match std::fs::File::create(&part_path) {
-            Ok(f) => f,
-            Err(e) => {
-                *state.updater.pending_android_update.lock().await = Some(pending);
-                return Err(format!("Nem sikerült létrehozni az APK fájlt: {}", e));
-            }
-        };
+        let file = tokio::fs::File::create(&part_path)
+            .await
+            .map_err(|e| format!("Nem sikerült létrehozni az APK fájlt: {}", e))?;
+        let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
 
         let mut hasher = Sha256::new();
         let mut downloaded: u64 = 0;
         let mut last_emitted: u64 = 0;
 
         loop {
-            let chunk = match resp.chunk().await {
+            let chunk_res = tokio::time::timeout(Duration::from_secs(45), resp.chunk())
+                .await
+                .map_err(|_| {
+                    let _ = std::fs::remove_file(&part_path);
+                    "APK letöltési időtúllépés (45s válasz nélkül)".to_string()
+                })?;
+            let chunk = match chunk_res {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
                 Err(e) => {
-                    drop(file);
-                    let _ = std::fs::remove_file(&part_path);
-                    *state.updater.pending_android_update.lock().await = Some(pending);
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(format!("APK adatfolyam olvasási hiba: {}", e));
                 }
             };
 
-            if let Err(e) = file.write_all(&chunk) {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                *state.updater.pending_android_update.lock().await = Some(pending);
+            if let Err(e) = writer.write_all(&chunk).await {
+                drop(writer);
+                let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(format!("APK írási hiba: {}", e));
             }
             hasher.update(&chunk);
@@ -1005,43 +1065,39 @@ pub async fn install_available_update(
             }
         }
 
-        if let Err(e) = file.flush() {
-            drop(file);
-            let _ = std::fs::remove_file(&part_path);
-            *state.updater.pending_android_update.lock().await = Some(pending);
+        if let Err(e) = writer.flush().await {
+            drop(writer);
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(format!("APK fájl lezárási hiba: {}", e));
         }
-        drop(file);
+        drop(writer);
 
         let actual_sha256 = format!("{:x}", hasher.finalize());
-        if let Err(err) = verify_sha256_digest(&pending.sha256, &actual_sha256) {
-            let _ = std::fs::remove_file(&part_path);
-            *state.updater.pending_android_update.lock().await = Some(pending);
+        if let Err(err) = verify_sha256_digest(&expected_sha256, &actual_sha256) {
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(err);
         }
 
-        if let Err(e) = std::fs::rename(&part_path, &final_path) {
-            let _ = std::fs::remove_file(&part_path);
-            *state.updater.pending_android_update.lock().await = Some(pending);
+        if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(format!("Nem sikerült véglegesíteni az APK fájlt: {}", e));
         }
 
         let _ = app.emit("update-download-finished", ());
-        pending.downloaded_apk_path = Some(final_path.clone());
+        if let Some(ref mut p_mut) = guard.value {
+            p_mut.downloaded_apk_path = Some(final_path.clone());
+        }
         final_path
     };
 
-    let can_install = match app.epg_android_bridge().can_request_package_installs() {
-        Ok(res) => res.can_install,
-        Err(e) => {
-            *state.updater.pending_android_update.lock().await = Some(pending);
-            return Err(format!("Telepítési jogosultság ellenőrzési hiba: {}", e));
-        }
-    };
+    let can_install = app
+        .epg_android_bridge()
+        .can_request_package_installs()
+        .map_err(|e| format!("Telepítési jogosultság ellenőrzési hiba: {}", e))?
+        .can_install;
 
     if !can_install {
         let _ = app.epg_android_bridge().open_unknown_sources_settings();
-        *state.updater.pending_android_update.lock().await = Some(pending);
         return Err(ANDROID_PERMISSION_REQUIRED_CODE.to_string());
     }
 
@@ -1049,8 +1105,9 @@ pub async fn install_available_update(
         file_path: final_apk_path.to_string_lossy().into_owned(),
     });
 
-    *state.updater.pending_android_update.lock().await = Some(pending);
-
+    if install_res.is_ok() {
+        // Keep pending_android_update stored in state in case user returns to retry; guard restores it automatically on drop!
+    }
     install_res.map(|_| ())
 }
 
@@ -1320,13 +1377,21 @@ mod tests {
         );
 
         let custom = ChangelogAndroidAsset {
-            download_url: Some("https://cdn.example.com/app.apk".to_string()),
+            download_url: Some(
+                "https://github.com/norti/epg-viewer/releases/download/v1.3.0/app.apk".to_string(),
+            ),
             ..asset.clone()
         };
         assert_eq!(
             resolve_android_apk_url(&custom).unwrap(),
-            "https://cdn.example.com/app.apk"
+            "https://github.com/norti/epg-viewer/releases/download/v1.3.0/app.apk"
         );
+
+        let untrusted = ChangelogAndroidAsset {
+            download_url: Some("https://cdn.example.com/app.apk".to_string()),
+            ..asset.clone()
+        };
+        assert!(resolve_android_apk_url(&untrusted).is_err());
 
         let insecure = ChangelogAndroidAsset {
             download_url: Some("http://cdn.example.com/app.apk".to_string()),
@@ -1348,5 +1413,24 @@ mod tests {
         )
         .is_err());
         assert!(verify_sha256_digest("short", &digest).is_err());
+    }
+
+    #[test]
+    fn test_is_allowed_android_apk_url_whitelist() {
+        assert!(is_allowed_android_apk_url(
+            "https://epg.norti.workers.dev/releases/epg-viewer.apk"
+        ));
+        assert!(is_allowed_android_apk_url(
+            "https://github.com/norti/epg-viewer/releases/download/v1.3.5/app.apk"
+        ));
+        assert!(is_allowed_android_apk_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/app.apk"
+        ));
+        assert!(!is_allowed_android_apk_url(
+            "http://epg.norti.workers.dev/releases/epg-viewer.apk"
+        ));
+        assert!(!is_allowed_android_apk_url(
+            "https://github.com.evil.example/app.apk"
+        ));
     }
 }

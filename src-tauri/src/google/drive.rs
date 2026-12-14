@@ -124,20 +124,60 @@ pub async fn fetch_remote_file_meta(state: &AppState) -> Result<Option<DriveFile
     Err("GOOGLE_SESSION_EXPIRED".to_string())
 }
 
+pub(crate) fn check_drive_write_conflict(
+    local_last_modified: Option<&str>,
+    remote_meta: Option<&DriveFileMeta>,
+    force_overwrite: bool,
+) -> Result<(), String> {
+    if force_overwrite {
+        return Ok(());
+    }
+    if let Some(remote) = remote_meta {
+        if let Some(remote_mt) = remote.modified_time.as_deref() {
+            if local_last_modified != Some(remote_mt) {
+                return Err(format!("GOOGLE_DRIVE_CONFLICT:{remote_mt}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn save_to_drive(state: &AppState) -> Result<DriveFileMeta, String> {
+    save_to_drive_with_options(state, false).await
+}
+
+pub async fn save_to_drive_with_options(
+    state: &AppState,
+    force_overwrite: bool,
+) -> Result<DriveFileMeta, String> {
     let _sync_guard = state.google.sync_lock.lock().await;
     let mut token = ensure_valid_google_token(state).await?;
-    let payload = build_sync_payload(state).await?;
-    let json_bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
 
-    let cached_id = {
-        let conn = state.db.lock().await;
-        get_sync_state(&conn, "drive_file_id")
+    let existing_id = if !force_overwrite {
+        let remote = fetch_remote_file_meta(state).await?;
+        let local_last_modified = {
+            let conn = state.db.lock().await;
+            get_sync_state(&conn, "last_remote_modified_at")
+        };
+        check_drive_write_conflict(
+            local_last_modified.as_deref(),
+            remote.as_ref(),
+            force_overwrite,
+        )?;
+        remote.map(|m| m.id)
+    } else {
+        let cached_id = {
+            let conn = state.db.lock().await;
+            get_sync_state(&conn, "drive_file_id")
+        };
+        match cached_id {
+            Some(id) => Some(id),
+            None => fetch_remote_file_meta(state).await?.map(|m| m.id),
+        }
     };
-    let existing_id = match cached_id {
-        Some(id) => Some(id),
-        None => fetch_remote_file_meta(state).await?.map(|m| m.id),
-    };
+
+    let payload = build_sync_payload(state).await?;
+    let json_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
 
     let meta = match existing_id {
         Some(id) => {
@@ -341,4 +381,9 @@ pub async fn apply_staged_drive_data(
         set_sync_state(&conn, "last_remote_modified_at", mt);
     }
     Ok(())
+}
+
+pub async fn discard_staged_drive_data(state: &AppState) {
+    let mut guard = state.google.staged_download.lock().await;
+    *guard = None;
 }

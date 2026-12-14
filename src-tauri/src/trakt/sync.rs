@@ -1,7 +1,7 @@
 use crate::trakt::auth::{ensure_valid_token, fetch_and_save_profile};
 use crate::trakt::calendar::fetch_and_cache_my_calendar;
 use crate::trakt::client::{trakt_get_cached, trakt_get_revalidated, trakt_post, TraktApiError};
-use crate::trakt::matcher::rebuild_title_index;
+use crate::trakt::matcher::rebuild_title_index_checked;
 use crate::trakt::{is_trakt_enabled, iso_utc_to_epoch, now_epoch_secs, now_iso_utc};
 use crate::{get_tmdb_api_key_from_state, get_tmdb_by_id, AppState};
 use rusqlite::{params, Connection};
@@ -1049,9 +1049,11 @@ pub async fn run_sync(
     }
 
     if calendar_updated || hist_changed || !cw_synced || progress_total > 0 {
-        let new_ver = rebuild_title_index(state).await;
-        if let Some(handle) = app {
-            let _ = handle.emit("trakt-watchlist-changed", new_ver);
+        let (new_ver, changed) = rebuild_title_index_checked(state).await;
+        if changed {
+            if let Some(handle) = app {
+                let _ = handle.emit("trakt-watchlist-changed", new_ver);
+            }
         }
     }
 
@@ -1335,9 +1337,11 @@ pub async fn sync_watchlist(
         }
     }
 
-    let new_ver = rebuild_title_index(state).await;
-    if let Some(handle) = app {
-        let _ = handle.emit("trakt-watchlist-changed", new_ver);
+    let (new_ver, changed) = rebuild_title_index_checked(state).await;
+    if changed {
+        if let Some(handle) = app {
+            let _ = handle.emit("trakt-watchlist-changed", new_ver);
+        }
     }
 
     Ok(())
@@ -1351,6 +1355,58 @@ pub async fn sync_history(state: &AppState) -> Result<(), String> {
     let entries: Vec<TraktHistoryEntry> = serde_json::from_str(&resp.body)
         .map_err(|e| format!("History JSON hiba: {}", e))?;
 
+    struct PreparedHistoryItem {
+        history_id: i64,
+        trakt_id: i64,
+        media_type: &'static str,
+        show_trakt_id: Option<i64>,
+        show_tmdb_id: Option<i64>,
+        show_title: Option<String>,
+        episode_title: Option<String>,
+        season: Option<i64>,
+        episode: Option<i64>,
+        watched_at: String,
+    }
+
+    let prepared: Vec<PreparedHistoryItem> = entries
+        .into_iter()
+        .filter_map(|entry| match entry.item_type.as_str() {
+            "episode" => {
+                let (Some(ep), Some(show)) = (entry.episode, entry.show) else {
+                    return None;
+                };
+                Some(PreparedHistoryItem {
+                    history_id: entry.id,
+                    trakt_id: ep.ids.trakt,
+                    media_type: "episode",
+                    show_trakt_id: Some(show.ids.trakt),
+                    show_tmdb_id: show.ids.tmdb,
+                    show_title: Some(show.title),
+                    episode_title: ep.title,
+                    season: Some(ep.season),
+                    episode: Some(ep.number),
+                    watched_at: entry.watched_at,
+                })
+            }
+            "movie" => {
+                let movie = entry.movie?;
+                Some(PreparedHistoryItem {
+                    history_id: entry.id,
+                    trakt_id: movie.ids.trakt,
+                    media_type: "movie",
+                    show_trakt_id: None,
+                    show_tmdb_id: movie.ids.tmdb,
+                    show_title: Some(movie.title),
+                    episode_title: None,
+                    season: None,
+                    episode: None,
+                    watched_at: entry.watched_at,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+
     {
         let mut conn = state.db.lock().await;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -1358,8 +1414,24 @@ pub async fn sync_history(state: &AppState) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
 
         {
+            let mut show_poster_stmt = tx
+                .prepare_cached(
+                    "SELECT poster_path FROM trakt_watchlist_cache WHERE media_type = 'show' AND trakt_id = ?1
+                     UNION ALL
+                     SELECT poster_path FROM tmdb_cache WHERE tmdb_id = ?2 AND media_type = 'tv' AND poster_path IS NOT NULL
+                     LIMIT 1",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut movie_poster_stmt = tx
+                .prepare_cached(
+                    "SELECT poster_path FROM trakt_watchlist_cache WHERE media_type = 'movie' AND trakt_id = ?1
+                     UNION ALL
+                     SELECT poster_path FROM tmdb_cache WHERE tmdb_id = ?2 AND media_type = 'movie' AND poster_path IS NOT NULL
+                     LIMIT 1",
+                )
+                .map_err(|e| e.to_string())?;
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "INSERT OR REPLACE INTO trakt_history_cache (
                         history_id, trakt_id, media_type, show_trakt_id, show_tmdb_id,
                         show_title, episode_title, season, episode, watched_at, poster_path
@@ -1367,70 +1439,32 @@ pub async fn sync_history(state: &AppState) -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?;
 
-            for entry in entries {
-                match entry.item_type.as_str() {
-                    "episode" => {
-                        let (Some(ep), Some(show)) = (entry.episode.as_ref(), entry.show.as_ref()) else {
-                            continue;
-                        };
-                        let poster: Option<String> = show.ids.tmdb.and_then(|tid| {
-                            tx.query_row(
-                                "SELECT poster_path FROM trakt_watchlist_cache WHERE media_type = 'show' AND trakt_id = ?1
-                                 UNION ALL
-                                 SELECT poster_path FROM tmdb_cache WHERE tmdb_id = ?2 AND media_type = 'tv' AND poster_path IS NOT NULL
-                                 LIMIT 1",
-                                params![show.ids.trakt, tid],
-                                |r| r.get(0),
-                            )
-                            .ok()
-                            .flatten()
-                        });
-                        let _ = stmt.execute(params![
-                            entry.id,
-                            ep.ids.trakt,
-                            "episode",
-                            show.ids.trakt,
-                            show.ids.tmdb,
-                            show.title,
-                            ep.title,
-                            ep.season,
-                            ep.number,
-                            entry.watched_at,
-                            poster,
-                        ]);
-                    }
-                    "movie" => {
-                        let Some(movie) = entry.movie.as_ref() else {
-                            continue;
-                        };
-                        let poster: Option<String> = movie.ids.tmdb.and_then(|tid| {
-                            tx.query_row(
-                                "SELECT poster_path FROM trakt_watchlist_cache WHERE media_type = 'movie' AND trakt_id = ?1
-                                 UNION ALL
-                                 SELECT poster_path FROM tmdb_cache WHERE tmdb_id = ?2 AND media_type = 'movie' AND poster_path IS NOT NULL
-                                 LIMIT 1",
-                                params![movie.ids.trakt, tid],
-                                |r| r.get(0),
-                            )
-                            .ok()
-                            .flatten()
-                        });
-                        let _ = stmt.execute(params![
-                            entry.id,
-                            movie.ids.trakt,
-                            "movie",
-                            Option::<i64>::None,
-                            movie.ids.tmdb,
-                            movie.title,
-                            Option::<String>::None,
-                            Option::<i64>::None,
-                            Option::<i64>::None,
-                            entry.watched_at,
-                            poster,
-                        ]);
-                    }
-                    _ => {}
-                }
+            for item in prepared {
+                let poster: Option<String> = match (item.media_type, item.show_tmdb_id) {
+                    ("episode", Some(tid)) => show_poster_stmt
+                        .query_row(params![item.show_trakt_id.unwrap_or(0), tid], |r| r.get(0))
+                        .ok()
+                        .flatten(),
+                    ("movie", Some(tid)) => movie_poster_stmt
+                        .query_row(params![item.trakt_id, tid], |r| r.get(0))
+                        .ok()
+                        .flatten(),
+                    _ => None,
+                };
+                stmt.execute(params![
+                    item.history_id,
+                    item.trakt_id,
+                    item.media_type,
+                    item.show_trakt_id,
+                    item.show_tmdb_id,
+                    item.show_title,
+                    item.episode_title,
+                    item.season,
+                    item.episode,
+                    item.watched_at,
+                    poster,
+                ])
+                .map_err(|e| e.to_string())?;
             }
         }
 
@@ -1500,6 +1534,59 @@ pub async fn sync_watched_shows(
         .map_err(|e| format!("Watched shows JSON hiba: {}", e))?;
 
     let now = now_iso_utc();
+
+    // Flatten and fingerprint episodes in memory BEFORE acquiring `state.db.lock().await`
+    struct PreparedWatchedShow {
+        show_id: i64,
+        tmdb_id: Option<i64>,
+        imdb_id: Option<String>,
+        slug: Option<String>,
+        title: Option<String>,
+        year: Option<i64>,
+        fingerprint: String,
+    }
+    let mut flat_episodes: Vec<(i64, i64, i64, String)> = Vec::new();
+    let mut watched_shows: Vec<PreparedWatchedShow> = Vec::new();
+    let mut watched_show_ids: HashSet<i64> = HashSet::new();
+
+    for entry in entries {
+        let show_id = entry.show.ids.trakt;
+        let mut active_count = 0usize;
+        let mut max_watched: Option<String> = None;
+        for season in entry.seasons {
+            for ep in season.episodes {
+                let after_reset = match (&entry.reset_at, &ep.last_watched_at) {
+                    (Some(r), Some(w)) => w.as_str() >= r.as_str(),
+                    _ => true,
+                };
+                if !after_reset {
+                    continue;
+                }
+                active_count += 1;
+                if let Some(ref w) = ep.last_watched_at {
+                    if max_watched.as_deref().is_none_or(|m| w.as_str() > m) {
+                        max_watched = Some(w.clone());
+                    }
+                }
+                let watched_at = ep.last_watched_at.unwrap_or_else(|| now.clone());
+                flat_episodes.push((show_id, season.number, ep.number, watched_at));
+            }
+        }
+        if active_count > 0 {
+            watched_show_ids.insert(show_id);
+            let fp = watched_fingerprint(active_count, max_watched.as_deref());
+            watched_shows.push(PreparedWatchedShow {
+                show_id,
+                tmdb_id: entry.show.ids.tmdb,
+                imdb_id: entry.show.ids.imdb,
+                slug: entry.show.ids.slug,
+                title: entry.show.title,
+                year: entry.show.year,
+                fingerprint: fp,
+            });
+        }
+    }
+
     let mut conn = state.db.lock().await;
 
     // Preserve any locally queued offline history_add episode IDs
@@ -1572,7 +1659,7 @@ pub async fn sync_watched_shows(
 
     {
         let mut ep_stmt = tx
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO trakt_episodes (show_trakt_id, season, episode, episode_trakt_id, title, watched_at, updated_at)
                  VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5)
                  ON CONFLICT(show_trakt_id, season, episode) DO UPDATE SET
@@ -1582,7 +1669,7 @@ pub async fn sync_watched_shows(
             .map_err(|e| e.to_string())?;
 
         let mut show_stmt = tx
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO trakt_cache (
                     media_type, trakt_id, tmdb_id, imdb_id, slug, title, year, not_found, updated_at
                 ) VALUES ('show', ?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
@@ -1596,73 +1683,41 @@ pub async fn sync_watched_shows(
             )
             .map_err(|e| e.to_string())?;
 
-        let mut watched_show_ids: HashSet<i64> = HashSet::new();
-        let mut fingerprints: Vec<(i64, String)> = Vec::new();
+        let mut fp_stmt = tx
+            .prepare_cached(
+                "INSERT INTO trakt_show_fp (show_trakt_id, seen_fp, synced_fp, updated_at)
+                 VALUES (?1, ?2, NULL, ?3)
+                 ON CONFLICT(show_trakt_id) DO UPDATE SET
+                    seen_fp = excluded.seen_fp,
+                    updated_at = excluded.updated_at",
+            )
+            .map_err(|e| e.to_string())?;
 
-        for entry in &entries {
-            let show_id = entry.show.ids.trakt;
-            let mut has_active_ep = false;
-            let mut active_count = 0usize;
-            let mut max_watched: Option<&str> = None;
-            for season in &entry.seasons {
-                for ep in &season.episodes {
-                    let after_reset = match (&entry.reset_at, &ep.last_watched_at) {
-                        (Some(r), Some(w)) => w.as_str() >= r.as_str(),
-                        _ => true,
-                    };
-                    if !after_reset {
-                        continue;
-                    }
-                    has_active_ep = true;
-                    active_count += 1;
-                    if let Some(w) = ep.last_watched_at.as_deref() {
-                        if max_watched.is_none_or(|m| w > m) {
-                            max_watched = Some(w);
-                        }
-                    }
-                    let watched_at = ep.last_watched_at.as_deref().unwrap_or(&now);
-                    let _ = ep_stmt.execute(params![
-                        show_id,
-                        season.number,
-                        ep.number,
-                        watched_at,
-                        now,
-                    ]);
-                }
-            }
-            if has_active_ep {
-                watched_show_ids.insert(show_id);
-                fingerprints.push((show_id, watched_fingerprint(active_count, max_watched)));
-                if let Some(ref title) = entry.show.title {
-                    let _ = show_stmt.execute(params![
-                        show_id,
-                        entry.show.ids.tmdb,
-                        entry.show.ids.imdb,
-                        entry.show.ids.slug,
-                        title,
-                        entry.show.year,
-                        now,
-                    ]);
-                }
-            }
-        }
-
-        // Fingerprints decide later which shows need a progress request. `synced_fp` is left untouched:
-        // only a successful progress download may mark a show as up to date.
-        {
-            let mut fp_stmt = tx
-                .prepare(
-                    "INSERT INTO trakt_show_fp (show_trakt_id, seen_fp, synced_fp, updated_at)
-                     VALUES (?1, ?2, NULL, ?3)
-                     ON CONFLICT(show_trakt_id) DO UPDATE SET
-                        seen_fp = excluded.seen_fp,
-                        updated_at = excluded.updated_at",
-                )
+        for (show_id, season_num, ep_num, watched_at) in &flat_episodes {
+            ep_stmt
+                .execute(params![show_id, season_num, ep_num, watched_at, now])
                 .map_err(|e| e.to_string())?;
-            for (sid, fp) in &fingerprints {
-                let _ = fp_stmt.execute(params![sid, fp, now]);
-            }
         }
+
+        for show in &watched_shows {
+            if let Some(ref title) = show.title {
+                show_stmt
+                    .execute(params![
+                        show.show_id,
+                        show.tmdb_id,
+                        show.imdb_id,
+                        show.slug,
+                        title,
+                        show.year,
+                        now,
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+            fp_stmt
+                .execute(params![show.show_id, show.fingerprint, now])
+                .map_err(|e| e.to_string())?;
+        }
+
         let stale_fp_ids: Vec<i64> = {
             let mut s = tx
                 .prepare("SELECT show_trakt_id FROM trakt_show_fp")
@@ -1670,9 +1725,12 @@ pub async fn sync_watched_shows(
             let mapped = s.query_map([], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
             mapped.flatten().collect()
         };
+        let mut del_fp_stmt = tx
+            .prepare_cached("DELETE FROM trakt_show_fp WHERE show_trakt_id = ?1")
+            .map_err(|e| e.to_string())?;
         for sid in stale_fp_ids {
             if !watched_show_ids.contains(&sid) {
-                let _ = tx.execute("DELETE FROM trakt_show_fp WHERE show_trakt_id = ?1", params![sid]);
+                del_fp_stmt.execute(params![sid]).map_err(|e| e.to_string())?;
             }
         }
 
@@ -1684,14 +1742,18 @@ pub async fn sync_watched_shows(
             let mapped = p_stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
             mapped.flatten().collect()
         };
+        let mut clear_prog_stmt = tx
+            .prepare_cached(
+                "UPDATE trakt_show_progress
+                 SET completed = 0, next_episode_trakt_id = NULL, next_season = NULL, next_episode = NULL, next_episode_title = NULL, next_episode_first_aired = NULL, updated_at = ?1
+                 WHERE show_trakt_id = ?2",
+            )
+            .map_err(|e| e.to_string())?;
         for pid in existing_prog_ids {
             if !watched_show_ids.contains(&pid) {
-                let _ = tx.execute(
-                    "UPDATE trakt_show_progress
-                     SET completed = 0, next_episode_trakt_id = NULL, next_season = NULL, next_episode = NULL, next_episode_title = NULL, next_episode_first_aired = NULL, updated_at = ?1
-                     WHERE show_trakt_id = ?2",
-                    params![now, pid],
-                );
+                clear_prog_stmt
+                    .execute(params![now, pid])
+                    .map_err(|e| e.to_string())?;
             }
         }
     }

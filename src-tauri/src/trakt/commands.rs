@@ -8,9 +8,7 @@ use crate::trakt::calendar::{
     CalendarEpisodeItem, GlobalCalendarFilters,
 };
 use crate::trakt::client::{trakt_get_cached, trakt_post};
-use crate::trakt::matcher::{
-    find_matching_watchlist_ref, load_tracked_items, rebuild_title_index, TitleIndex,
-};
+use crate::trakt::matcher::{find_matching_watchlist_ref, rebuild_title_index, TitleIndex};
 use crate::trakt::secret::default_secret_store;
 use crate::trakt::sync::{
     enrich_missing_history_posters, get_sync_runtime_state, get_sync_state_val, is_sync_overdue,
@@ -1453,15 +1451,6 @@ pub async fn trakt_find_epg_airings(
     query_epg_airings(&conn, titles, now_epoch_secs())
 }
 
-struct WatchlistMeta {
-    title: String,
-    title_hu: Option<String>,
-    aliases: Vec<String>,
-    tmdb_id: Option<i64>,
-    year: Option<i64>,
-    on_watchlist: bool,
-}
-
 pub fn query_watchlist_epg_airings(
     conn: &rusqlite::Connection,
     index: &TitleIndex,
@@ -1477,27 +1466,13 @@ pub fn query_watchlist_epg_airings(
         return Ok(Vec::new());
     }
 
-    let mut wl_meta: HashMap<(String, i64), WatchlistMeta> = HashMap::new();
-    for item in load_tracked_items(conn, now_ts).map_err(|e| e.to_string())? {
-        wl_meta.insert(
-            (item.media_type, item.trakt_id),
-            WatchlistMeta {
-                title: item.title,
-                title_hu: item.title_hu,
-                aliases: item.aliases,
-                tmdb_id: item.tmdb_id,
-                year: item.year,
-                on_watchlist: item.on_watchlist,
-            },
-        );
-    }
-
     let time_clause = if include_past {
         ""
     } else {
         "AND (COALESCE(p.stop_ts, p.start_ts, 0) + COALESCE(s.time_offset, 0) * 3600) >= ?"
     };
 
+    let mut ref_cache: HashMap<String, Option<crate::trakt::matcher::WatchlistRef>> = HashMap::new();
     let mut results: Vec<WatchlistEpgAiring> = Vec::new();
 
     for chunk in norm_keys.chunks(400) {
@@ -1587,11 +1562,15 @@ pub fn query_watchlist_epg_airings(
                 desc,
             ) = row;
 
-            let Some(wl_ref) = find_matching_watchlist_ref(conn, index, &title) else {
+            let wl_ref = ref_cache
+                .entry(title.clone())
+                .or_insert_with(|| find_matching_watchlist_ref(conn, index, &title))
+                .clone();
+            let Some(wl_ref) = wl_ref else {
                 continue;
             };
 
-            let meta = wl_meta.get(&(wl_ref.media_type.clone(), wl_ref.trakt_id));
+            let meta = index.meta_for(&wl_ref.media_type, wl_ref.trakt_id);
             results.push(WatchlistEpgAiring {
                 channel_id,
                 channel_name,
@@ -1627,6 +1606,10 @@ pub fn query_watchlist_epg_airings(
             .then_with(|| a.source_name.cmp(&b.source_name))
             .then_with(|| a.channel_name.cmp(&b.channel_name))
     });
+
+    if include_past && results.len() > 2500 {
+        results.truncate(2500);
+    }
 
     Ok(results)
 }

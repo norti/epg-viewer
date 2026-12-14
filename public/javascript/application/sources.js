@@ -11,6 +11,7 @@ import {
   escapeHtml,
 } from "./ui.js";
 import { fetchEPG, renderEPG, invalidateEpgSourceCache } from "./epg.js";
+import { maskSourceUrl } from "./settings-io-helper.js";
 import {
   loadChannelOrderSourcesDropdown,
   renderChannelOrderList,
@@ -132,7 +133,10 @@ export function loadSourcesDropdown() {
                             </div>
                         </div>
                     </div>
-                    <div class="source-url" title="${escapeHtml(s.url)}">${escapeHtml(s.url)}</div>
+                    <div class="source-url-row">
+                        <div class="source-url" title="${escapeHtml(maskSourceUrl(s.url))}">${escapeHtml(maskSourceUrl(s.url))}</div>
+                        <button type="button" class="btn-icon-only btn-toggle-source-url" title="${escapeHtml(t("source_toggle_url_title"))}" aria-label="${escapeHtml(t("source_toggle_url_title"))}">${iconHtml("eye", 14)}</button>
+                    </div>
                     <div class="source-update-info">${isDeleting ? lastDateHtml : `${escapeHtml(t("last_updated"))} ${lastDateHtml}`}</div>
                     <div class="source-stats-row">
                         <span class="source-stat-badge source-stat-all">${escapeHtml(t("source_stat_all"))}: ${allCount}</span>
@@ -149,6 +153,19 @@ export function loadSourcesDropdown() {
 
     const deleteBtn = item.querySelector(".btn-source-delete");
     if (deleteBtn) deleteBtn.onclick = () => deleteSource(s.id);
+
+    const toggleUrlBtn = item.querySelector(".btn-toggle-source-url");
+    const urlTextEl = item.querySelector(".source-url");
+    if (toggleUrlBtn && urlTextEl) {
+      let urlVisible = false;
+      toggleUrlBtn.onclick = () => {
+        urlVisible = !urlVisible;
+        const shown = urlVisible ? s.url : maskSourceUrl(s.url);
+        urlTextEl.textContent = shown;
+        urlTextEl.title = shown;
+        toggleUrlBtn.innerHTML = iconHtml(urlVisible ? "eye-off" : "eye", 14);
+      };
+    }
 
     // ▲ Up arrow
     item.querySelector(".btn-up").onclick = async () => {

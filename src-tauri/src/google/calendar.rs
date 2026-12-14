@@ -218,11 +218,58 @@ pub async fn get_target_calendar_id(state: &AppState) -> String {
     .unwrap_or_else(|| "primary".to_string())
 }
 
+pub fn deterministic_calendar_event_id(epg_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let hash = Sha256::digest(epg_key.as_bytes());
+    let mut id = String::with_capacity(36);
+    id.push_str("epgv");
+    for b in &hash[..16] {
+        let _ = write!(id, "{b:02x}");
+    }
+    id
+}
+
+struct InflightCalendarGuard<'a> {
+    set: &'a std::sync::Mutex<HashSet<String>>,
+    key: String,
+}
+
+impl<'a> InflightCalendarGuard<'a> {
+    fn acquire(set: &'a std::sync::Mutex<HashSet<String>>, key: String) -> Result<Self, String> {
+        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(key.clone()) {
+            return Err("GOOGLE_CALENDAR_IN_FLIGHT".to_string());
+        }
+        Ok(Self { set, key })
+    }
+}
+
+impl Drop for InflightCalendarGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
 pub async fn verify_calendar_exists(
     state: &AppState,
     token: &str,
     calendar_id: &str,
 ) -> Result<(String, Option<String>), String> {
+    {
+        let cache = state
+            .google
+            .verified_calendars
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_at, cached_name)) = cache.get(calendar_id) {
+            if cached_at.elapsed() < std::time::Duration::from_secs(300) {
+                return Ok((calendar_id.to_string(), cached_name.clone()));
+            }
+        }
+    }
+
     let url = build_calendar_list_entry_url(calendar_id)?;
     let resp = state
         .google
@@ -245,6 +292,17 @@ pub async fn verify_calendar_exists(
     }
 
     let name = body["summary"].as_str().map(str::to_string);
+    {
+        let mut cache = state
+            .google
+            .verified_calendars
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            calendar_id.to_string(),
+            (std::time::Instant::now(), name.clone()),
+        );
+    }
     Ok((calendar_id.to_string(), name))
 }
 
@@ -475,6 +533,15 @@ pub async fn add_calendar_event(
     req: CalendarEventRequest,
 ) -> Result<CalendarEventResult, String> {
     let clean_epg_key = req.epg_key.trim().to_string();
+    let _inflight_guard = if !clean_epg_key.is_empty() {
+        Some(InflightCalendarGuard::acquire(
+            &state.google.calendar_inflight,
+            clean_epg_key.clone(),
+        )?)
+    } else {
+        None
+    };
+
     if !clean_epg_key.is_empty() {
         let conn = state.db.lock().await;
         if let Some(existing) = get_tracked_event_in_conn(&conn, &clean_epg_key) {
@@ -523,7 +590,13 @@ pub async fn add_calendar_event(
     let app_version = env!("CARGO_PKG_VERSION");
     let source_title = format!("{APP_DISPLAY_NAME} v{app_version}");
 
-    let event_body = serde_json::json!({
+    let det_event_id = if !clean_epg_key.is_empty() {
+        Some(deterministic_calendar_event_id(&clean_epg_key))
+    } else {
+        None
+    };
+
+    let mut event_body = serde_json::json!({
         "summary": req.summary,
         "description": description,
         "start": {
@@ -557,6 +630,9 @@ pub async fn add_calendar_event(
             ]
         }
     });
+    if let Some(ref eid) = det_event_id {
+        event_body["id"] = serde_json::Value::String(eid.clone());
+    }
 
     let url = build_calendar_events_url(&verified_calendar_id)?;
 
@@ -576,13 +652,39 @@ pub async fn add_calendar_event(
             token = force_refresh_google_token(state, token.as_str()).await?;
             continue;
         }
+        let resp = if status == 409 {
+            if let Some(ref eid) = det_event_id {
+                let put_url = build_calendar_event_url(&verified_calendar_id, eid)?;
+                event_body["status"] = serde_json::Value::String("confirmed".to_string());
+                let put_resp = state
+                    .google
+                    .client
+                    .put(put_url)
+                    .bearer_auth(token.as_str())
+                    .json(&event_body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?;
+                let put_status = put_resp.status().as_u16();
+                if put_status == 401 && attempt == 0 {
+                    token = force_refresh_google_token(state, token.as_str()).await?;
+                    continue;
+                }
+                put_resp
+            } else {
+                resp
+            }
+        } else {
+            resp
+        };
+        let final_status = resp.status().as_u16();
         if !resp.status().is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(match status {
+            return Err(match final_status {
                 401 => "GOOGLE_SESSION_EXPIRED".to_string(),
                 403 => "GOOGLE_CALENDAR_NO_PERMISSION".to_string(),
                 404 => "GOOGLE_CALENDAR_NOT_FOUND".to_string(),
-                _ => format!("Naptár esemény létrehozás sikertelen ({status}): {body}"),
+                _ => format!("Naptár esemény létrehozás sikertelen ({final_status}): {body}"),
             });
         }
 
@@ -609,7 +711,7 @@ pub async fn add_calendar_event(
                 created_at: now_iso_utc(),
             };
             let conn = state.db.lock().await;
-            let _ = upsert_tracked_event_in_conn(&conn, &tracked);
+            upsert_tracked_event_in_conn(&conn, &tracked)?;
         }
 
         return Ok(CalendarEventResult {
@@ -695,184 +797,135 @@ async fn sync_single_calendar(
     state: &AppState,
     token: &mut zeroize::Zeroizing<String>,
     calendar_id: &str,
-    force_full: bool,
+    _force_full: bool,
 ) -> Result<(usize, usize), String> {
     let key = sync_token_key(calendar_id);
-    let mut stored_sync_token: Option<String> = if force_full {
-        None
-    } else {
-        let conn = state.db.lock().await;
-        conn.query_row(
-            "SELECT value FROM google_sync_state WHERE key = ?1",
-            params![key],
-            |r| r.get(0),
-        )
-        .ok()
-        .filter(|s: &String| !s.trim().is_empty())
-    };
-
     let base_url = build_calendar_events_url(calendar_id)?;
     let mut added_or_updated = 0usize;
     let mut removed = 0usize;
+    let mut page_token: Option<String> = None;
+    let mut live_event_ids: HashSet<String> = HashSet::new();
 
-    // Up to 2 passes: if incremental syncToken is rejected (410/400), retry once as full sync.
-    for pass in 0..2 {
-        let is_incremental = stored_sync_token.is_some();
-        let mut page_token: Option<String> = None;
-        let mut new_sync_token: Option<String> = None;
-        let mut live_event_ids: HashSet<String> = HashSet::new();
-        let mut need_full_retry = false;
+    // D-01 Option A: privateExtendedProperty=epgViewer=1 full list (no syncToken) wrapped in DB transactions.
+    loop {
+        let mut query_params: Vec<(&str, String)> = vec![
+            ("privateExtendedProperty", "epgViewer=1".to_string()),
+            ("showDeleted", "false".to_string()),
+            ("maxResults", "250".to_string()),
+            (
+                "fields",
+                "nextPageToken,items(id,status,summary,htmlLink,start,end,extendedProperties)"
+                    .to_string(),
+            ),
+        ];
+        if let Some(ref pt) = page_token {
+            query_params.push(("pageToken", pt.clone()));
+        }
 
-        loop {
-            let mut query_params: Vec<(&str, String)> = vec![
-                ("privateExtendedProperty", "epgViewer=1".to_string()),
-                ("maxResults", "250".to_string()),
-                (
-                    "fields",
-                    "nextPageToken,nextSyncToken,items(id,status,summary,htmlLink,start,end,extendedProperties)"
-                        .to_string(),
-                ),
-            ];
-            if let Some(ref st) = stored_sync_token {
-                query_params.push(("syncToken", st.clone()));
-            } else {
-                query_params.push(("showDeleted", "false".to_string()));
-            }
-            if let Some(ref pt) = page_token {
-                query_params.push(("pageToken", pt.clone()));
-            }
+        let mut resp_opt = None;
+        for attempt in 0..2 {
+            let resp = state
+                .google
+                .client
+                .get(base_url.clone())
+                .bearer_auth(token.as_str())
+                .query(&query_params)
+                .send()
+                .await
+                .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?;
 
-            let mut resp_opt = None;
-            for attempt in 0..2 {
-                let resp = state
-                    .google
-                    .client
-                    .get(base_url.clone())
-                    .bearer_auth(token.as_str())
-                    .query(&query_params)
-                    .send()
-                    .await
-                    .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?;
-
-                let status = resp.status().as_u16();
-                if status == 401 && attempt == 0 {
-                    *token = force_refresh_google_token(state, token.as_str()).await?;
-                    continue;
-                }
-                resp_opt = Some(resp);
-                break;
-            }
-
-            let resp = resp_opt.ok_or_else(|| "GOOGLE_SESSION_EXPIRED".to_string())?;
             let status = resp.status().as_u16();
-            if (status == 410 || status == 400) && is_incremental && pass == 0 {
-                // Expired or invalid syncToken -> drop token and redo clean full sync
-                let conn = state.db.lock().await;
-                let _ = conn.execute("DELETE FROM google_sync_state WHERE key = ?1", params![key]);
-                stored_sync_token = None;
-                need_full_retry = true;
-                break;
+            if status == 401 && attempt == 0 {
+                *token = force_refresh_google_token(state, token.as_str()).await?;
+                continue;
             }
-            if status == 404 {
-                // Calendar deleted on Google -> remove local events for this calendar
-                let conn = state.db.lock().await;
-                let deleted = conn
-                    .execute(
-                        "DELETE FROM google_calendar_events WHERE calendar_id = ?1",
-                        params![calendar_id],
-                    )
-                    .unwrap_or(0);
-                let _ = conn.execute("DELETE FROM google_sync_state WHERE key = ?1", params![key]);
-                return Ok((0, deleted));
-            }
-            if !resp.status().is_success() {
-                return Err(match status {
-                    401 => "GOOGLE_SESSION_EXPIRED".to_string(),
-                    403 => "GOOGLE_CALENDAR_NO_PERMISSION".to_string(),
-                    _ => format!("Naptár szinkronizálás sikertelen ({status})"),
-                });
-            }
+            resp_opt = Some(resp);
+            break;
+        }
 
-            let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-            let items = body["items"].as_array().cloned().unwrap_or_default();
+        let resp = resp_opt.ok_or_else(|| "GOOGLE_SESSION_EXPIRED".to_string())?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            // Calendar deleted on Google -> remove local events for this calendar
+            let conn = state.db.lock().await;
+            let deleted = conn
+                .execute(
+                    "DELETE FROM google_calendar_events WHERE calendar_id = ?1",
+                    params![calendar_id],
+                )
+                .unwrap_or(0);
+            let _ = conn.execute("DELETE FROM google_sync_state WHERE key = ?1", params![key]);
+            return Ok((0, deleted));
+        }
+        if !resp.status().is_success() {
+            return Err(match status {
+                401 => "GOOGLE_SESSION_EXPIRED".to_string(),
+                403 => "GOOGLE_CALENDAR_NO_PERMISSION".to_string(),
+                _ => format!("Naptár szinkronizálás sikertelen ({status})"),
+            });
+        }
 
-            {
-                let conn = state.db.lock().await;
-                for item in &items {
-                    match parse_synced_event_item(calendar_id, None, item) {
-                        ParsedSyncedEvent::Upsert(ev) => {
-                            live_event_ids.insert(ev.event_id.clone());
-                            if upsert_tracked_event_in_conn(&conn, &ev).is_ok() {
-                                added_or_updated += 1;
-                            }
-                        }
-                        ParsedSyncedEvent::Cancelled { event_id } => {
-                            let del = conn
-                                .execute(
-                                    "DELETE FROM google_calendar_events WHERE calendar_id = ?1 AND event_id = ?2",
-                                    params![calendar_id, event_id],
-                                )
-                                .unwrap_or(0);
-                            removed += del;
-                        }
-                        ParsedSyncedEvent::Ignored => {}
+        let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        if let Some(items) = body["items"].as_array() {
+            let mut conn = state.db.lock().await;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for item in items {
+                match parse_synced_event_item(calendar_id, None, item) {
+                    ParsedSyncedEvent::Upsert(ev) => {
+                        live_event_ids.insert(ev.event_id.clone());
+                        upsert_tracked_event_in_conn(&tx, &ev)?;
+                        added_or_updated += 1;
                     }
+                    ParsedSyncedEvent::Cancelled { event_id } => {
+                        let del = tx
+                            .execute(
+                                "DELETE FROM google_calendar_events WHERE calendar_id = ?1 AND event_id = ?2",
+                                params![calendar_id, event_id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        removed += del;
+                    }
+                    ParsedSyncedEvent::Ignored => {}
                 }
             }
-
-            if let Some(nst) = body["nextSyncToken"].as_str().filter(|s| !s.is_empty()) {
-                new_sync_token = Some(nst.to_string());
-            }
-            if let Some(npt) = body["nextPageToken"].as_str().filter(|s| !s.is_empty()) {
-                page_token = Some(npt.to_string());
-            } else {
-                break;
-            }
+            tx.commit().map_err(|e| e.to_string())?;
         }
 
-        if need_full_retry {
-            continue;
+        if let Some(npt) = body["nextPageToken"].as_str().filter(|s| !s.is_empty()) {
+            page_token = Some(npt.to_string());
+        } else {
+            break;
         }
+    }
 
-        // On full sync, reconcile local rows for this calendar that no longer exist on Google
-        if !is_incremental {
-            let conn = state.db.lock().await;
-            let local_ids: Vec<(String, String)> = {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT epg_key, event_id FROM google_calendar_events WHERE calendar_id = ?1",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let mapped = stmt
-                    .query_map(params![calendar_id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .map_err(|e| e.to_string())?;
-                mapped.flatten().collect()
-            };
-            for (epg_key, event_id) in local_ids {
-                if !live_event_ids.contains(&event_id) {
-                    let del = conn
-                        .execute(
-                            "DELETE FROM google_calendar_events WHERE epg_key = ?1",
-                            params![epg_key],
-                        )
-                        .unwrap_or(0);
-                    removed += del;
-                }
+    // Reconcile local rows for this calendar that no longer exist on Google
+    {
+        let mut conn = state.db.lock().await;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let local_ids: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT epg_key, event_id FROM google_calendar_events WHERE calendar_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map(params![calendar_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped.flatten().collect()
+        };
+        let mut del_stmt = tx
+            .prepare_cached("DELETE FROM google_calendar_events WHERE epg_key = ?1")
+            .map_err(|e| e.to_string())?;
+        for (epg_key, event_id) in local_ids {
+            if !live_event_ids.contains(&event_id) {
+                let del = del_stmt.execute(params![epg_key]).map_err(|e| e.to_string())?;
+                removed += del;
             }
         }
-
-        if let Some(nst) = new_sync_token {
-            let conn = state.db.lock().await;
-            let _ = conn.execute(
-                "INSERT INTO google_sync_state (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, nst],
-            );
-        }
-
-        return Ok((added_or_updated, removed));
+        drop(del_stmt);
+        tx.commit().map_err(|e| e.to_string())?;
     }
 
     Ok((added_or_updated, removed))

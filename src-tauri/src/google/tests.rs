@@ -6,11 +6,13 @@ use crate::google::auth::{
 use crate::google::calendar::{
     build_calendar_description, build_calendar_event_url, build_calendar_events_url,
     build_calendar_list_entry_url, count_tracked_events_in_conn,
-    get_all_tracked_event_keys_in_conn, get_tracked_event_in_conn, parse_synced_event_item,
-    select_cleanup_candidates_in_conn, upsert_tracked_event_in_conn, ParsedSyncedEvent,
-    TrackedCalendarEvent,
+    deterministic_calendar_event_id, get_all_tracked_event_keys_in_conn, get_tracked_event_in_conn,
+    parse_synced_event_item, select_cleanup_candidates_in_conn, upsert_tracked_event_in_conn,
+    ParsedSyncedEvent, TrackedCalendarEvent,
 };
-use crate::google::drive::{build_sync_payload_from_conn, SyncPayload};
+use crate::google::drive::{
+    build_sync_payload_from_conn, check_drive_write_conflict, DriveFileMeta, SyncPayload,
+};
 use crate::google::prune_http_cache;
 use crate::migrations::run_migrations;
 use crate::trakt::secret::default_secret_store;
@@ -316,4 +318,38 @@ fn test_android_oauth_scheme_and_callback_parsing() {
         "st99",
     )
     .is_err());
+}
+
+#[test]
+fn test_phase2_google_deterministic_id_and_drive_conflict() {
+    // INT-01: Google Calendar base32hex ID constraints ([a-v0-9]{5,1024})
+    let id1 = deterministic_calendar_event_id("porthu|398|1765000000");
+    let id2 = deterministic_calendar_event_id("porthu|398|1765000000");
+    let id3 = deterministic_calendar_event_id("porthu|398|1765003600");
+    assert_eq!(id1, id2);
+    assert_ne!(id1, id3);
+    assert!(id1.len() >= 5 && id1.len() <= 1024);
+    assert!(id1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'v')));
+
+    // DATA-14: Drive write conflict check
+    let remote = DriveFileMeta {
+        id: "file_1".to_string(),
+        modified_time: Some("2026-12-14T10:00:00Z".to_string()),
+    };
+    assert!(check_drive_write_conflict(Some("2026-12-14T10:00:00Z"), Some(&remote), false).is_ok());
+    assert!(check_drive_write_conflict(None, Some(&remote), false)
+        .unwrap_err()
+        .contains("GOOGLE_DRIVE_CONFLICT:2026-12-14T10:00:00Z"));
+    assert!(check_drive_write_conflict(Some("2026-12-13T10:00:00Z"), Some(&remote), false).is_err());
+    assert!(check_drive_write_conflict(Some("2026-12-13T10:00:00Z"), Some(&remote), true).is_ok());
+
+    // INT-10: cancelled event & extended properties parsing
+    let cancelled = serde_json::json!({
+        "id": "epgv123",
+        "status": "cancelled"
+    });
+    assert!(matches!(
+        parse_synced_event_item("primary", None, &cancelled),
+        ParsedSyncedEvent::Cancelled { event_id } if event_id == "epgv123"
+    ));
 }

@@ -4,6 +4,9 @@ import {
   readImportedText,
   summarizeSettingsBackup,
   summarizeChannelDataImport,
+  escapeCsvField,
+  unescapeCsvFormula,
+  maskSourceUrl,
 } from "../application/settings-io-helper.js";
 
 async function runTests() {
@@ -121,6 +124,28 @@ async function runTests() {
     assert.strictEqual(csvSummary.channelDataCount, 2);
     assert.strictEqual(csvSummary.logoUrlsCount, 1);
     assert.strictEqual(csvSummary.favoriteChannelsCount, 1);
+  }
+
+  // 5. CSV formula injection escape + round-trip unescape (+4 channel name preserved!)
+  {
+    assert.strictEqual(escapeCsvField("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+    assert.strictEqual(escapeCsvField("+4"), "'+4");
+    assert.strictEqual(escapeCsvField("-1"), "'-1");
+    assert.strictEqual(escapeCsvField("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+    assert.strictEqual(escapeCsvField("M1 HD"), "M1 HD");
+
+    // Round-trip restores +4 and formula-prefixed names cleanly
+    assert.strictEqual(unescapeCsvFormula("'+4"), "+4");
+    assert.strictEqual(unescapeCsvFormula("'-1"), "-1");
+    assert.strictEqual(unescapeCsvFormula("'=CMD"), "=CMD");
+    assert.strictEqual(unescapeCsvFormula("'@SUM"), "@SUM");
+    assert.strictEqual(unescapeCsvFormula("'normal"), "'normal");
+
+    // Source URL masking hides credentials & query tokens
+    const masked = maskSourceUrl("https://user:secret@iptv.example.com/xmltv/epg.xml?token=xyz123");
+    assert.ok(!masked.includes("secret"));
+    assert.ok(!masked.includes("xyz123"));
+    assert.ok(masked.includes("iptv.example.com"));
   }
 
   console.log("All settings-io-helper tests passed!");

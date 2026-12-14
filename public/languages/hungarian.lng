@@ -588,5 +588,10 @@
   "toggle_channel_fav": "Kedvenc csatorna váltása",
   "trakt_confirm_logout_pending": "{count} db még szinkronizálatlan Trakt megnézés-jelölés várakozik a sorban. Kijelentkezéssel ezek véglegesen törlődnek. Biztosan kijelentkezel?",
   "trakt_custom_keys_title": "Egyéni Trakt API-kulcsok",
-  "trakt_confirm_custom_keys_logout": "Az egyéni Trakt API-kulcsok módosítása kijelentkezteti a jelenlegi Trakt munkamenetet, hogy az új kulcsokkal léphess be. Folytatod?"
+  "trakt_confirm_custom_keys_logout": "Az egyéni Trakt API-kulcsok módosítása kijelentkezteti a jelenlegi Trakt munkamenetet, hogy az új kulcsokkal léphess be. Folytatod?",
+  "export_omit_source_urls": "Forrás-URL-ek kihagyása az exportból (megosztáshoz)",
+  "tmdb_status_network_error": "Hálózati hiba – nem ellenőrizhető",
+  "source_toggle_url_title": "Forrás-URL megjelenítése / elrejtése",
+  "google_drive_conflict_title": "Újabb felhős mentés található",
+  "google_drive_conflict_body": "A Google Drive-on már létezik egy újabb mentés ({date}), amely másik eszközről vagy munkamenetből származik. Biztosan felülírod a jelenlegi helyi beállításokkal?"
 }

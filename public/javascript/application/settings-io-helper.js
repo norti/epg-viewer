@@ -139,3 +139,52 @@ export function summarizeChannelDataImport(channels) {
     presetsCount: 0,
   };
 }
+
+export function escapeCsvField(val) {
+  if (val === null || val === undefined) return "";
+  let str = String(val);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (
+    str.includes(",") ||
+    str.includes('"') ||
+    str.includes("\n") ||
+    str.includes("\r") ||
+    str.includes(";")
+  ) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function unescapeCsvFormula(val) {
+  if (val === null || val === undefined) return "";
+  const str = String(val);
+  if (/^'[=+\-@\t\r]/.test(str)) {
+    return str.slice(1);
+  }
+  return str;
+}
+
+export function maskSourceUrl(rawUrl) {
+  const str = String(rawUrl || "").trim();
+  if (!str) return "";
+  try {
+    const parsed = new URL(str);
+    const hasUser = Boolean(parsed.username || parsed.password);
+    const authPart = hasUser ? "•••:•••@" : "";
+    const pathParts = parsed.pathname.split("/").filter(Boolean);
+    const maskedPath =
+      pathParts.length > 1
+        ? `/${pathParts[0]}/•••`
+        : parsed.pathname && parsed.pathname !== "/"
+          ? parsed.pathname
+          : "";
+    const maskedQuery = parsed.search ? "?•••" : "";
+    return `${parsed.protocol}//${authPart}${parsed.host}${maskedPath}${maskedQuery}`;
+  } catch (_) {
+    if (str.length <= 16) return "••••••••";
+    return `${str.slice(0, 12)}•••${str.slice(-4)}`;
+  }
+}

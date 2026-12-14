@@ -508,7 +508,7 @@ async function logout() {
   }
 }
 
-async function saveToDrive() {
+async function saveToDrive({ forceOverwrite = false } = {}) {
   const btn = document.getElementById("googleSaveBtn");
   if (btn) btn.disabled = true;
   setExportImportStatus("googleDriveStatus", t("google_saving"), "loading");
@@ -517,12 +517,42 @@ async function saveToDrive() {
   }
 
   try {
-    await invoke("google_save_to_drive");
+    await invoke("google_save_to_drive", { forceOverwrite });
     newerRemoteAvailable = false;
     syncState = await invoke("google_get_sync_state");
     renderDriveSection();
     setExportImportStatus("googleDriveStatus", t("google_save_success"), "success");
   } catch (e) {
+    const errStr = String(e || "");
+    if (!forceOverwrite && errStr.includes("GOOGLE_DRIVE_CONFLICT:")) {
+      const remoteMt = errStr.split("GOOGLE_DRIVE_CONFLICT:")[1]?.trim() || "";
+      const formattedDate = remoteMt ? formatLocaleDate(remoteMt) : "—";
+      const confirmed = await showConfirm(
+        t("google_drive_conflict_title"),
+        t("google_drive_conflict_body", { date: formattedDate }),
+      );
+      if (!confirmed) {
+        const statusEl = document.getElementById("googleDriveStatus");
+        if (statusEl) statusEl.classList.add("u-hidden");
+        return;
+      }
+      try {
+        await invoke("google_save_to_drive", { forceOverwrite: true });
+        newerRemoteAvailable = false;
+        syncState = await invoke("google_get_sync_state");
+        renderDriveSection();
+        setExportImportStatus("googleDriveStatus", t("google_save_success"), "success");
+        return;
+      } catch (e2) {
+        const msg2 = formatGoogleError(e2);
+        setExportImportStatus("googleDriveStatus", msg2, "error");
+        await showAlert(
+          t("alert_error_title"),
+          t("google_save_error", { error: msg2 }),
+        );
+        return;
+      }
+    }
     const msg = formatGoogleError(e);
     setExportImportStatus("googleDriveStatus", msg, "error");
     await showAlert(
@@ -563,6 +593,7 @@ async function loadFromDrive() {
       },
     });
     if (!options) {
+      invoke("google_discard_staged_drive_data").catch(() => {});
       const statusEl = document.getElementById("googleDriveStatus");
       if (statusEl) statusEl.classList.add("u-hidden");
       return;
@@ -1077,13 +1108,13 @@ export function attachGoogleCalendarToModal({ title, desc, airing, tmdbData }) {
       if (btnText) btnText.textContent = t("google_calendar_removing");
       try {
         await invoke("google_remove_calendar_event", { epgKey });
-        if (seq !== modalCalendarSeq) return;
-        trackedEvent = null;
         if (epgKey) calendarEventKeySet.delete(epgKey);
         trackedEventsCount = calendarEventKeySet.size;
         renderTrackedEventsCount();
-        applyButtonMode();
         renderEPG();
+        if (seq !== modalCalendarSeq) return;
+        trackedEvent = null;
+        applyButtonMode();
       } catch (e) {
         if (seq !== modalCalendarSeq) return;
         const msg = formatGoogleError(e);
@@ -1139,6 +1170,11 @@ export function attachGoogleCalendarToModal({ title, desc, airing, tmdbData }) {
         },
       });
 
+      if (epgKey) calendarEventKeySet.add(epgKey);
+      trackedEventsCount = calendarEventKeySet.size;
+      renderTrackedEventsCount();
+      renderEPG();
+
       if (seq !== modalCalendarSeq) return;
 
       trackedEvent = {
@@ -1148,11 +1184,7 @@ export function attachGoogleCalendarToModal({ title, desc, airing, tmdbData }) {
         calendarId: result.calendarId,
         calendarName: result.calendarName,
       };
-      if (epgKey) calendarEventKeySet.add(epgKey);
-      trackedEventsCount = calendarEventKeySet.size;
-      renderTrackedEventsCount();
       applyButtonMode();
-      renderEPG();
     } catch (e) {
       if (seq !== modalCalendarSeq) return;
       const msg = formatGoogleError(e);

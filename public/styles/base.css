@@ -1914,12 +1914,35 @@ input[type="text"] {
   gap: 6px;
   flex-shrink: 0;
 }
+.source-url-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .source-url {
+  flex: 1;
+  min-width: 0;
   font-size: 12px;
   color: var(--text-close);
   word-break: break-all;
   white-space: normal;
   line-height: 1.4;
+}
+.btn-toggle-source-url {
+  background: transparent;
+  border: 1px solid var(--border-subtle-alpha);
+  color: var(--text-muted);
+  border-radius: 5px;
+  padding: 3px 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.btn-toggle-source-url:hover {
+  color: var(--text-primary);
+  border-color: var(--border-card);
 }
 .source-update-info {
   font-size: 12px;
@@ -3065,6 +3088,20 @@ input[type="text"].channel-edit-input:focus {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+.export-omit-urls-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.export-omit-urls-toggle input[type="checkbox"] {
+  accent-color: var(--accent-blue);
+  cursor: pointer;
 }
 
 .cache-clear-actions .cache-clear-all-btn {

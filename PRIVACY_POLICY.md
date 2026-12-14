@@ -30,7 +30,7 @@ Signing in with a Google account is **completely optional**. If you choose to co
 | Google OAuth Scope | Purpose |
 |---|---|
 | `openid`, `userinfo.profile`, `userinfo.email` | Displays your Google account name, email address, and profile avatar inside Settings → Google Account so you can see which account is connected. |
-| `https://www.googleapis.com/auth/drive.appdata` | Saves and restores a single application backup file (`epg_viewer_sync.json`) containing your non-sensitive EPG Viewer settings, sources, channel settings, sort presets, and favorites in Google Drive's hidden, app-specific **`appDataFolder`**. **EPG Viewer cannot view, list, read, or modify any other files in your Google Drive.** |
+| `https://www.googleapis.com/auth/drive.appdata` | Saves and restores a single application backup file (`epg_viewer_sync.json`) containing your user-configured EPG source URLs, UI settings, channel settings, sort presets, and favorites in Google Drive's hidden, app-specific **`appDataFolder`** (manual JSON exports also provide an option to omit source URLs for sharing). **EPG Viewer cannot view, list, read, or modify any other files in your Google Drive.** |
 | `https://www.googleapis.com/auth/calendar.calendarlist.readonly` | Lists your writable Google Calendars (`owner` / `writer`) so you can select which calendar should receive TV programme reminders. |
 | `https://www.googleapis.com/auth/calendar.events` | Creates, tracks/synchronizes, and deletes TV programme reminder events in your selected Google Calendar at your request. EPG Viewer tags every event it creates with a private application marker (`extendedProperties.private.epgViewer = "1"`) and filters synchronization and bulk cleanup strictly to events created by EPG Viewer; your other calendar events are never modified or deleted. |
 
@@ -38,9 +38,10 @@ Signing in with a Google account is **completely optional**. If you choose to co
 
 ### 2.3. Optional Third-Party Services
 If you choose to configure or use them, EPG Viewer communicates directly from your device with:
-- **TMDB (The Movie Database):** Queries movie/TV metadata and posters using your own TMDB API key.
-- **Trakt.tv:** Synchronizes your Watchlist, watch history, and TV calendar via Trakt OAuth 2.0 if you choose to sign in.
+- **TMDB (The Movie Database):** Queries movie/TV metadata and posters by sending programme titles using your own TMDB API key.
+- **Trakt.tv:** Synchronizes your Watchlist, watch history, and TV calendar via Trakt OAuth 2.0 and queries programme titles for matching if you choose to sign in.
 - **Public logo repositories (tv-logo/tv-logos, iptv-org/database, Wikimedia Commons):** Retrieves TV channel logos on your request.
+- **Language dictionary recovery (`raw.githubusercontent.com`):** In emergency recovery mode when bundled local language files cannot be read, EPG Viewer may download official `.lng` dictionaries from the public GitHub repository.
 - **Application update service (`epg.norti.workers.dev`):** Checks a static release manifest (`latest.json` / `changelog.json`) for new application versions and downloads signed installers or SHA-256 verified Android APK packages on your request. No user identifiers or personal data are sent.
 - **Local Android file access (SAF / Share Sheet):** When exporting or importing settings or CSV channel lists on Android, EPG Viewer uses Android's Storage Access Framework (`ACTION_CREATE_DOCUMENT` / `ACTION_OPEN_DOCUMENT`) and standard system Share Sheet (`ACTION_SEND`) solely for the files you choose to export or share.
 
@@ -61,7 +62,7 @@ Specifically:
 
 ## 4. Data Storage and Security
 
-- **Local-only token storage:** On Windows, Google OAuth `access_token` and `refresh_token` values are encrypted on disk using Windows Data Protection API (**DPAPI**, `CryptProtectData`) tied to your Windows user account. On Android, sensitive secrets are encrypted using hardware-backed **Android Keystore** (`AES/GCM/NoPadding` with a non-backed-up `epg_viewer_master_key_v1`). Secrets are stored in dedicated local SQLite tables (`google_auth`, `trakt_auth`, `settings`) and zeroed from memory when dropped. Android system cloud backup is disabled (`android:allowBackup="false"`).
+- **Local-only token storage:** On Windows, Google OAuth `access_token` and `refresh_token` values are encrypted on disk using Windows Data Protection API (**DPAPI**, `CryptProtectData`) tied to your Windows user account. On Android, sensitive secrets are encrypted using **Android Keystore** (hardware-backed TEE/StrongBox where supported by the device, `AES/GCM/NoPadding` with a non-backed-up `epg_viewer_master_key_v1`). Secrets are stored in dedicated local SQLite tables (`google_auth`, `trakt_auth`, `settings`) and zeroed from memory when dropped. Android system cloud backup is disabled (`android:allowBackup="false"`).
 - **PKCE & Native OAuth:** Desktop sign-in uses RFC 8252 OAuth 2.0 for Native Apps with S256 PKCE, a cryptographic CSRF `state` nonce, and an ephemeral `127.0.0.1` loopback listener. Android sign-in uses Chrome Custom Tabs with S256 PKCE, a CSRF `state` nonce, and a verified reversed-client-ID redirect URI callback.
 - **Android APK update verification:** When downloading an Android APK update from `epg.norti.workers.dev`, EPG Viewer verifies the SHA-256 digest against the release manifest before passing the package via `FileProvider` to Android's system Package Installer (only with explicit user confirmation and `REQUEST_INSTALL_PACKAGES` permission).
 - **Transport security:** All communication with Google APIs and third-party services uses HTTPS (TLS).

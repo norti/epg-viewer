@@ -1370,14 +1370,23 @@ import {
       onFocusSync: () => invoke('trakt_on_window_focus'),
     });
 
+    let lastFocusTriggerAt = 0;
+    const FOCUS_RESUME_DEBOUNCE_MS = 10_000;
+
     window.addEventListener('focus', () => {
       if (authStatus.enabled && authStatus.loggedIn) {
+        const now = Date.now();
+        if (now - lastFocusTriggerAt < FOCUS_RESUME_DEBOUNCE_MS) return;
+        lastFocusTriggerAt = now;
         invoke('trakt_on_window_focus').catch(() => {});
       }
     });
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
+        const now = Date.now();
+        if (now - lastFocusTriggerAt < FOCUS_RESUME_DEBOUNCE_MS) return;
+        lastFocusTriggerAt = now;
         handleResume().catch(() => {});
       }
     });
