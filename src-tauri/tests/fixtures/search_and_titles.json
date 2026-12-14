@@ -1,0 +1,32 @@
+{
+  "searchCases": [
+    { "text": "Szuperzsaru", "query": "Szuperzsaru", "expected": true },
+    { "text": "Szuperzsaru 2.", "query": "szuperzsaru", "expected": true },
+    { "text": "Szuper zsaru", "query": "Szuperzsaru", "expected": true },
+    { "text": "Szuperzsaru", "query": "Szuper zsaru", "expected": true },
+    { "text": "Szuperzsaru", "query": "Szuprezsaru", "expected": true },
+    { "text": "Szuperzsaru", "query": "Szuperzsar", "expected": true },
+    { "text": "A mi kis falunk", "query": "Szuperzsaru", "expected": false },
+    { "text": "A belleville-i zsaru", "query": "Szuperzsaru", "expected": false },
+    { "text": "Pay-Per-View", "query": "Szuperzsaru", "expected": false },
+    { "text": "Híradó", "query": "hirado", "expected": true },
+    { "text": "ATV Híradó Extra", "query": "hirado", "expected": true },
+    { "text": "Dűne", "query": "dune", "expected": true },
+    { "text": "Weiß", "query": "weiss", "expected": true },
+    { "text": "Łódź", "query": "lodz", "expected": true },
+    { "text": "Đakovo", "query": "dakovo", "expected": true },
+    { "text": "Duna TV", "query": "Dűne", "expected": false },
+    { "text": "A természet dühe", "query": "Dűne", "expected": false },
+    { "text": "Dune: Part Two", "query": "Dűne", "expected": true },
+    { "text": "Fargo", "query": "Fagro", "expected": false },
+    { "text": "Fargo", "query": "Fagro", "minFuzzyLength": 5, "expected": true },
+    { "text": "Mátrix", "query": "Matirx", "expected": true },
+    { "text": "Keresztapa", "query": "Keresztpaa", "expected": true },
+    { "text": "Szuperzsaru", "query": "Szuprezsaru", "fuzzy": false, "expected": false },
+    { "text": "Spider-Man: No Way Home", "query": "Spiderman", "expected": true },
+    { "text": "X-Men: Az elsők", "query": "xmen", "expected": true },
+    { "text": "A Mancs őrjárat V./2.", "query": "TV2", "expected": false },
+    { "text": "Híradó", "query": "---", "expected": false },
+    { "text": "Mozi+", "query": "+", "expected": true }
+  ]
+}

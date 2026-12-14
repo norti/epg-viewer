@@ -584,5 +584,6 @@
   "restore_cat_fav_programmes_desc": "Saved favorite programme titles",
   "restore_cat_app_settings_title": "App settings",
   "restore_cat_app_settings_desc": "Language, time scale, layout, and other preferences",
-  "restore_count_badge": "{count}"
+  "restore_count_badge": "{count}",
+  "toggle_channel_fav": "Toggle favorite channel"
 }

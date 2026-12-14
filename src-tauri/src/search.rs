@@ -391,4 +391,41 @@ mod tests {
         assert_eq!(damerau_levenshtein("szuprezsaru", "szuperzsaru", 2), 1);
         assert_eq!(damerau_levenshtein("abcdef", "a", 2), 3);
     }
+
+    #[test]
+    fn test_shared_search_vectors() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SearchCase {
+            text: String,
+            query: String,
+            expected: bool,
+            fuzzy: Option<bool>,
+            min_fuzzy_length: Option<usize>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fixture {
+            search_cases: Vec<SearchCase>,
+        }
+
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../tests/fixtures/search_and_titles.json"))
+                .expect("valid search_and_titles.json");
+        for case in fixture.search_cases {
+            let mut opts = SearchOptions::default();
+            if let Some(fuzzy) = case.fuzzy {
+                opts.fuzzy = fuzzy;
+            }
+            if let Some(min_len) = case.min_fuzzy_length {
+                opts.min_fuzzy_length = min_len;
+            }
+            let actual = PreparedQuery::new(&case.query, opts).matches(&case.text);
+            assert_eq!(
+                actual, case.expected,
+                "Mismatch for text={:?}, query={:?}",
+                case.text, case.query
+            );
+        }
+    }
 }

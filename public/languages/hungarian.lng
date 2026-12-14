@@ -584,5 +584,6 @@
   "restore_cat_fav_programmes_desc": "Mentett kedvenc műsorcímek listája",
   "restore_cat_app_settings_title": "Alkalmazás beállításai",
   "restore_cat_app_settings_desc": "Nyelv, időskála, nézet és egyéb beállítások",
-  "restore_count_badge": "{count} db"
+  "restore_count_badge": "{count} db",
+  "toggle_channel_fav": "Kedvenc csatorna váltása"
 }

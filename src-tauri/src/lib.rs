@@ -614,14 +614,7 @@ fn open_and_init_db(data_dir: &std::path::Path) -> Result<Connection, String> {
          PRAGMA images_db.cache_size = -32000;";
     let _ = conn.execute_batch(pragma_sql);
 
-    if let Err(err) = migrations::run_migrations(&conn, Some(&db_path)) {
-        drop(conn);
-        let bak_path = db_path.with_file_name("epg.db.bak-v1");
-        if bak_path.exists() {
-            let _ = fs::copy(&bak_path, &db_path);
-        }
-        return Err(err);
-    }
+    migrations::run_migrations(&conn, Some(&db_path))?;
 
     let secret_store = trakt::secret::default_secret_store();
     if let Err(err) = migrate_plaintext_tmdb_api_key(&mut conn, secret_store.as_ref()) {
@@ -13317,6 +13310,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pos, 5);
+    }
+
+    #[test]
+    fn test_open_and_init_db_does_not_overwrite_with_bak_v1() {
+        let unique = format!(
+            "epg_bak_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let db_path = temp_dir.join("epg.db");
+        let bak_path = temp_dir.join("epg.db.bak-v1");
+
+        // Create a valid DB with a conflicting programmes_new table at user_version = 5
+        // so migration v6 fails cleanly via rollback.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sentinel (val TEXT NOT NULL);
+                 INSERT INTO sentinel (val) VALUES ('KEEP_CURRENT_DATA');
+                 CREATE TABLE programmes (
+                     id INTEGER PRIMARY KEY,
+                     channel_id TEXT,
+                     source_id TEXT,
+                     start TEXT,
+                     stop TEXT,
+                     title TEXT,
+                     desc TEXT
+                 );
+                 CREATE TABLE programmes_new (invalid_col INTEGER NOT NULL);
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+        // Plant an ancient epg.db.bak-v1 sentinel file that must NEVER overwrite epg.db.
+        fs::write(&bak_path, b"ANCIENT_V1_BACKUP_SENTINEL").unwrap();
+
+        let res = open_and_init_db(&temp_dir);
+        assert!(res.is_err(), "migration error expected when programmes_new already exists");
+
+        // Verify epg.db still has KEEP_CURRENT_DATA and was NOT overwritten by bak-v1.
+        let check_conn = Connection::open(&db_path).unwrap();
+        let val: String = check_conn
+            .query_row("SELECT val FROM sentinel", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "KEEP_CURRENT_DATA");
+
+        drop(check_conn);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
 
