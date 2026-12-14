@@ -134,14 +134,15 @@ pub async fn fetch_and_cache_my_calendar(
                 ])
                 .map_err(|e| e.to_string())?;
 
-                let _ = show_stmt.execute(params![
+                show_stmt.execute(params![
                     entry.show.ids.trakt,
                     entry.show.ids.tmdb,
                     entry.show.title,
                     entry.show.overview,
                     entry.show.network,
                     now,
-                ]);
+                ])
+                .map_err(|e| e.to_string())?;
             }
         }
 
@@ -344,7 +345,7 @@ pub async fn fetch_and_cache_global_calendar(
             .map_err(|e| e.to_string())?;
 
         for entry in entries {
-            let _ = stmt.execute(params![
+            stmt.execute(params![
                 entry.episode.ids.trakt,
                 entry.show.ids.trakt,
                 entry.show.ids.tmdb,
@@ -355,16 +356,18 @@ pub async fn fetch_and_cache_global_calendar(
                 entry.first_aired,
                 entry.show.network,
                 now,
-            ]);
+            ])
+            .map_err(|e| e.to_string())?;
 
-            let _ = show_stmt.execute(params![
+            show_stmt.execute(params![
                 entry.show.ids.trakt,
                 entry.show.ids.tmdb,
                 entry.show.title,
                 entry.show.overview,
                 entry.show.network,
                 now,
-            ]);
+            ])
+            .map_err(|e| e.to_string())?;
         }
     }
 

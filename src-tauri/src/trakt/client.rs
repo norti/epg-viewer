@@ -484,8 +484,10 @@ async fn trakt_get_with_ttl(
                 .get("Retry-After")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(5)
-                .min(60);
+                .unwrap_or(5);
+            if retry_secs > 60 {
+                return Err(TraktApiError::RateLimited(retry_secs));
+            }
             if retries < 2 {
                 retries += 1;
                 tokio::time::sleep(Duration::from_secs(retry_secs)).await;
@@ -612,8 +614,10 @@ pub async fn trakt_post(
                 .get("Retry-After")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(5)
-                .min(60);
+                .unwrap_or(5);
+            if retry_secs > 60 {
+                return Err(TraktApiError::RateLimited(retry_secs));
+            }
             if retries < 1 {
                 retries += 1;
                 tokio::time::sleep(Duration::from_secs(retry_secs)).await;

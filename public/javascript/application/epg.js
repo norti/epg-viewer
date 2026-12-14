@@ -55,28 +55,42 @@ const MAX_WINDOW_CACHE_ENTRIES = 280;
 const MAX_SINGLE_CHANNEL_CACHE = 10;
 
 export function parseEPGDate(str, manualOffsetHours = 0) {
-  if (!str || str.length < 12) return new Date();
+  if (!str || typeof str !== "string") return new Date(NaN);
+  const trimmed = str.trim();
+  const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?(?:\s*(Z|[+-]\d{2}(?::?\d{2})?))?$/i.exec(
+    trimmed,
+  );
+  if (!match) return new Date(NaN);
 
-  const y = parseInt(str.substring(0, 4), 10);
-  const m = parseInt(str.substring(4, 6), 10) - 1;
-  const d = parseInt(str.substring(6, 8), 10);
-  const h = parseInt(str.substring(8, 10), 10);
-  const min = parseInt(str.substring(10, 12), 10);
-  const sec = str.length >= 14 ? parseInt(str.substring(12, 14), 10) : 0;
+  const y = parseInt(match[1], 10);
+  const mNum = parseInt(match[2], 10);
+  const d = parseInt(match[3], 10);
+  const h = parseInt(match[4], 10);
+  const min = parseInt(match[5], 10);
+  const sec = match[6] ? parseInt(match[6], 10) : 0;
 
-  let tzOffsetMin = 0;
-  const spaceIdx = str.indexOf(" ");
-  if (spaceIdx !== -1) {
-    const tzStr = str.substring(spaceIdx + 1).trim();
-    if (tzStr.length >= 5) {
-      const sign = tzStr.charAt(0) === "-" ? -1 : 1;
-      const tzH = parseInt(tzStr.substring(1, 3), 10);
-      const tzM = parseInt(tzStr.substring(3, 5), 10);
-      tzOffsetMin = sign * (tzH * 60 + tzM);
-    }
+  if (mNum < 1 || mNum > 12 || h > 23 || min > 59 || sec > 60) {
+    return new Date(NaN);
+  }
+  const maxDay = new Date(Date.UTC(y, mNum, 0)).getUTCDate();
+  if (d < 1 || d > maxDay) {
+    return new Date(NaN);
   }
 
-  let utcMs = Date.UTC(y, m, d, h, min, sec) - tzOffsetMin * 60 * 1000;
+  let tzOffsetMin = 0;
+  const tzStr = match[7];
+  if (tzStr && tzStr.toUpperCase() !== "Z") {
+    const sign = tzStr.charAt(0) === "-" ? -1 : 1;
+    const digits = tzStr.slice(1).replace(":", "");
+    const tzH = parseInt(digits.slice(0, 2), 10);
+    const tzM = digits.length >= 4 ? parseInt(digits.slice(2, 4), 10) : 0;
+    if (isNaN(tzH) || isNaN(tzM) || tzH > 23 || tzM > 59) {
+      return new Date(NaN);
+    }
+    tzOffsetMin = sign * (tzH * 60 + tzM);
+  }
+
+  let utcMs = Date.UTC(y, mNum - 1, d, h, min, sec) - tzOffsetMin * 60 * 1000;
 
   if (manualOffsetHours) {
     utcMs += manualOffsetHours * 3600 * 1000;
@@ -614,6 +628,9 @@ function setupMainHeaderPointerDrag(headerItem, columnWrapper, channelId) {
 }
 
 function createProgrammeCardElement(prog, channel, opts) {
+  if (!prog?.start || isNaN(prog.start.getTime()) || !prog?.stop || isNaN(prog.stop.getTime())) {
+    return null;
+  }
   const {
     dayStart,
     dayEnd,
@@ -1184,6 +1201,8 @@ async function fetchWindowBatch(channelIds, epoch) {
               const k = getWindowCacheKey(sourceId, dateStr, cid);
               setLruEntry(windowProgramCache, k, list, MAX_WINDOW_CACHE_ENTRIES);
             }
+          } catch (err) {
+            console.error("[EPG] get_epg_window error:", err);
           } finally {
             for (const cid of toFetch) {
               inflightChunks.delete(getWindowCacheKey(sourceId, dateStr, cid));
@@ -2206,6 +2225,14 @@ export function initEpg() {
   };
 
   setInterval(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
     renderNowLine();
   }, 60000);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && !document.body.classList.contains("platform-android")) {
+        renderNowLine();
+      }
+    });
+  }
 }

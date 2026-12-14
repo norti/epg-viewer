@@ -1,6 +1,6 @@
 use crate::trakt::auth::{
-    cancel_device_flow, get_auth_status, logout, save_custom_client_secret, start_device_flow,
-    DeviceCodeResponse, TraktAuthStatus,
+    cancel_device_flow, get_auth_status, get_custom_client_secret, logout,
+    save_custom_client_secret, start_device_flow, DeviceCodeResponse, TraktAuthStatus,
 };
 use crate::trakt::calendar::{
     fetch_and_cache_global_calendar, fetch_and_cache_my_calendar, load_global_calendar_filters,
@@ -293,29 +293,59 @@ pub async fn trakt_set_enabled(
 #[tauri::command]
 pub async fn trakt_set_custom_keys(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     client_id: String,
     client_secret: Option<String>,
 ) -> Result<(), String> {
     let store = default_secret_store();
-    let conn = state.db.lock().await;
-    let clean_id = client_id.trim();
-    if clean_id.is_empty() {
-        conn.execute(
-            "DELETE FROM settings WHERE key = 'trakt_client_id_override'",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-    } else {
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES ('trakt_client_id_override', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![clean_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
+    let clean_id = client_id.trim().to_string();
+    let (keys_changed, is_logged_in) = {
+        let conn = state.db.lock().await;
+        let old_override: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'trakt_client_id_override'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let old_secret = get_custom_client_secret(&conn, store.as_ref());
+        let logged_in: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM trakt_auth WHERE id = 1 AND access_blob != '')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
 
-    if let Some(sec) = client_secret {
-        save_custom_client_secret(&conn, store.as_ref(), Some(&sec))?;
+        let id_changed = old_override.trim() != clean_id;
+        let sec_changed = client_secret
+            .as_deref()
+            .map(|s| s.trim() != old_secret.as_deref().map(|o| o.trim()).unwrap_or(""))
+            .unwrap_or(false);
+
+        if clean_id.is_empty() {
+            conn.execute(
+                "DELETE FROM settings WHERE key = 'trakt_client_id_override'",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('trakt_client_id_override', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![clean_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        if let Some(sec) = client_secret {
+            save_custom_client_secret(&conn, store.as_ref(), Some(&sec))?;
+        }
+        (id_changed || sec_changed, logged_in)
+    };
+
+    if keys_changed && is_logged_in {
+        logout(state.inner(), Some(&app)).await?;
     }
     Ok(())
 }
@@ -652,7 +682,7 @@ pub async fn trakt_mark_watched(
                         updated_at = excluded.updated_at",
                     params![sid, s_num, e_num, trakt_id, episode_title, ts, now_iso_utc()],
                 )
-                .ok();
+                .map_err(|e| e.to_string())?;
             }
         }
 
@@ -676,7 +706,7 @@ pub async fn trakt_mark_watched(
                 poster_path,
             ],
         )
-        .ok();
+        .map_err(|e| e.to_string())?;
 
         if history_dirty {
             tx.execute(
@@ -684,16 +714,17 @@ pub async fn trakt_mark_watched(
                  ON CONFLICT(key) DO UPDATE SET value = '1'",
                 [],
             )
-            .ok();
+            .map_err(|e| e.to_string())?;
         }
 
         if let Some(sid) = show_trakt_id {
-            let prefix = format!("/shows/{}/progress/watched%", sid);
+            let prefix = format!("/shows/{}/progress/watched", sid);
+            let upper = format!("{}\u{10ffff}", prefix);
             tx.execute(
-                "DELETE FROM trakt_http_cache WHERE key LIKE ?1",
-                params![prefix],
+                "DELETE FROM trakt_http_cache WHERE key >= ?1 AND key < ?2",
+                params![prefix, upper],
             )
-            .ok();
+            .map_err(|e| e.to_string())?;
             if queued {
                 if let (Some(s_num), Some(e_num)) = (season, episode) {
                     tx.execute(
@@ -702,7 +733,7 @@ pub async fn trakt_mark_watched(
                          WHERE show_trakt_id = ?1 AND next_season = ?2 AND next_episode = ?3",
                         params![sid, s_num, e_num],
                     )
-                    .ok();
+                    .map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -711,7 +742,7 @@ pub async fn trakt_mark_watched(
             "DELETE FROM trakt_http_cache WHERE key LIKE '/users/%/stats'",
             [],
         )
-        .ok();
+        .map_err(|e| e.to_string())?;
 
         tx.commit().map_err(|e| e.to_string())?;
     }
@@ -1815,7 +1846,11 @@ pub async fn trakt_resolve_for_title(
     }
 
     // Check negative cache by title in trakt_http_cache / trakt_cache
-    let neg_key = format!("neg_title:{}", norm);
+    let neg_key = if let Some(y) = year_hint {
+        format!("neg_title:{}:{}", norm, y)
+    } else {
+        format!("neg_title:{}", norm)
+    };
     {
         let conn = state.db.lock().await;
         let neg_hit: Option<String> = conn

@@ -781,10 +781,11 @@ pub async fn logout(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<
 
     let (token_opt, client_id, client_secret) = {
         let store = default_secret_store();
-        let mut guard = state.trakt.token.lock().await;
+        let guard = state.trakt.token.lock().await;
         let conn = state.db.lock().await;
         let tok = guard
-            .take()
+            .as_ref()
+            .cloned()
             .or_else(|| load_tokens_from_db(&conn, store.as_ref()).ok().flatten());
         let cid = get_client_id(&conn);
         let csec = get_custom_client_secret(&conn, store.as_ref());
@@ -823,22 +824,33 @@ pub async fn logout(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<
                 "UPDATE trakt_auth SET access_blob = '', refresh_blob = '', expires_at = 0 WHERE id = 1",
                 [],
             )
-            .ok();
+            .map_err(|e| e.to_string())?;
         } else {
-            tx.execute("DELETE FROM trakt_auth WHERE id = 1", []).ok();
+            tx.execute("DELETE FROM trakt_auth WHERE id = 1", [])
+                .map_err(|e| e.to_string())?;
         }
-        tx.execute("DELETE FROM trakt_sync_state", []).ok();
-        tx.execute("DELETE FROM trakt_watchlist_cache", []).ok();
-        tx.execute("DELETE FROM trakt_history_cache", []).ok();
+        tx.execute("DELETE FROM trakt_sync_state", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trakt_watchlist_cache", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trakt_history_cache", [])
+            .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM trakt_calendar_cache WHERE scope = 'my'", [])
-            .ok();
-        tx.execute("DELETE FROM trakt_episodes", []).ok();
-        tx.execute("DELETE FROM trakt_show_progress", []).ok();
-        tx.execute("DELETE FROM trakt_show_fp", []).ok();
-        tx.execute("DELETE FROM trakt_pending_actions", []).ok();
-        tx.execute("DELETE FROM trakt_http_cache", []).ok();
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trakt_episodes", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trakt_show_progress", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trakt_show_fp", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trakt_pending_actions", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trakt_http_cache", [])
+            .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
     }
+
+    *state.trakt.token.lock().await = None;
 
     let new_ver = {
         let ver = state.trakt.watchlist_version.fetch_add(1, Ordering::SeqCst) + 1;

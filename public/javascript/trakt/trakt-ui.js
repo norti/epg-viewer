@@ -1138,7 +1138,12 @@ import {
         const lBtn = accountCard.querySelector('#traktSettingsLogoutBtn');
         if (lBtn) {
           lBtn.onclick = async () => {
-            const ok = await showConfirm(t('trakt_btn_logout'), t('trakt_confirm_logout'));
+            const pendingCount = Number(syncStatus.pendingActionsCount || 0);
+            const confirmMsg =
+              pendingCount > 0
+                ? t('trakt_confirm_logout_pending', { count: pendingCount })
+                : t('trakt_confirm_logout');
+            const ok = await showConfirm(t('trakt_btn_logout'), confirmMsg);
             if (!ok) return;
             await invoke('trakt_logout');
             authStatus.loggedIn = false;
@@ -1187,10 +1192,25 @@ import {
       saveKeysBtn.onclick = async () => {
         const cid = customIdInput ? customIdInput.value.trim() : '';
         const csec = customSecretInput ? customSecretInput.value.trim() : '';
+        const idChanged = cid !== (authStatus.customClientId || '').trim();
+        const willChangeKeys = idChanged || !!csec;
+        if (authStatus.loggedIn && willChangeKeys) {
+          const ok = await showConfirm(
+            t('trakt_custom_keys_title'),
+            t('trakt_confirm_custom_keys_logout'),
+          );
+          if (!ok) return;
+        }
         await invoke('trakt_set_custom_keys', {
           clientId: cid,
           clientSecret: csec || null,
         });
+        authStatus = await invoke('trakt_get_auth_status');
+        if (willChangeKeys && !authStatus.loggedIn) {
+          cachedAvatarUrl = null;
+          cachedAvatarDataUri = null;
+          await refreshEpgAfterWatchlistChange({ rerender: !traktModeActive });
+        }
         await showAlert(t('alert_success_title'), t('trakt_custom_keys_saved'));
         await loadSettingsTab();
       };

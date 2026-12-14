@@ -1226,8 +1226,16 @@ export function bindMobileEpgGestures() {
 
   if (!mobileEpgState.nowTimer) {
     mobileEpgState.nowTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       renderMobileNowLine();
     }, 60000);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && document.body.classList.contains("platform-android")) {
+          renderMobileNowLine();
+        }
+      });
+    }
   }
 }
 

@@ -156,3 +156,36 @@ async fn test_transient_error_keeps_the_whole_batch_queued() {
         .unwrap();
     assert_eq!(attempts, 1);
 }
+
+#[tokio::test]
+async fn test_auth_expired_preserves_pending_actions_across_repeated_flushes() {
+    let base = spawn_mock_server(|_method, path, _body| {
+        if path.contains("/oauth/token") {
+            (401, vec![], r#"{"error":"invalid_grant"}"#.to_string())
+        } else {
+            (401, vec![], r#"{"error":"unauthorized"}"#.to_string())
+        }
+    })
+    .await;
+    let state = make_test_state(base.clone(), base);
+    let store = default_secret_store();
+    {
+        let mut conn = state.db.lock().await;
+        save_tokens_tx(&mut conn, store.as_ref(), "expired_acc", "bad_ref", 1).unwrap();
+    }
+    queue(&state, "history_add", r#"{"episodes":[{"ids":{"trakt":1}}]}"#).await;
+    queue(&state, "history_add", r#"{"episodes":[{"ids":{"trakt":2}}]}"#).await;
+
+    for _ in 0..5 {
+        let res = flush_pending_actions(&state, None).await;
+        assert!(res.is_err());
+    }
+    assert_eq!(remaining(&state).await, 2);
+    let max_attempts: i64 = state
+        .db
+        .lock()
+        .await
+        .query_row("SELECT MAX(attempts) FROM trakt_pending_actions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(max_attempts, 0, "AuthExpired must not increment attempts or drop rows");
+}

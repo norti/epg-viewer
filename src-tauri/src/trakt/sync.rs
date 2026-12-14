@@ -531,6 +531,16 @@ pub async fn flush_pending_actions(
                     flushed += batch.len();
                     continue;
                 }
+                Err(err)
+                    if matches!(
+                        err,
+                        TraktApiError::NotLoggedIn
+                            | TraktApiError::AuthExpired
+                            | TraktApiError::Disabled
+                    ) =>
+                {
+                    return Err(err.to_user_string());
+                }
                 Err(err) if err.is_transient() => {
                     let conn = state.db.lock().await;
                     for &i in &batch {
@@ -553,6 +563,16 @@ pub async fn flush_pending_actions(
                     let _ = conn.execute("DELETE FROM trakt_pending_actions WHERE id = ?1", params![row.id]);
                     flushed += 1;
                 }
+                Err(err)
+                    if matches!(
+                        err,
+                        TraktApiError::NotLoggedIn
+                            | TraktApiError::AuthExpired
+                            | TraktApiError::Disabled
+                    ) =>
+                {
+                    return Err(err.to_user_string());
+                }
                 Err(err) if err.is_transient() => {
                     let conn = state.db.lock().await;
                     let _ = conn.execute(
@@ -571,6 +591,13 @@ pub async fn flush_pending_actions(
                             | TraktApiError::Http(400..=499, _)
                     ) || row.attempts >= 3
                     {
+                        eprintln!(
+                            "[TraktPending] Véglegesen eldobott művelet (id={}, action={}, attempts={}): {}",
+                            row.id,
+                            row.action,
+                            row.attempts,
+                            err.to_user_string()
+                        );
                         let _ = conn.execute("DELETE FROM trakt_pending_actions WHERE id = ?1", params![row.id]);
                     } else {
                         let _ = conn.execute(
@@ -932,24 +959,33 @@ pub async fn run_sync(
         // A failed or cancelled request keeps the stored flags: an incomplete list would un-hide shows.
         if let Ok(hidden_ids) = fetch_hidden_progress_show_ids(state, app, bypass_cache).await {
             if !is_sync_cancelled(state) {
-                let conn = state.db.lock().await;
-                let _ = conn.execute(
+                let mut conn = state.db.lock().await;
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                tx.execute(
                     "UPDATE trakt_show_progress SET hidden_from_progress = 0 WHERE hidden_from_progress != 0",
                     [],
-                );
-                for hid in hidden_ids {
-                    let _ = conn.execute(
-                        "INSERT INTO trakt_show_progress (show_trakt_id, hidden_from_progress, updated_at)
-                         VALUES (?1, 1, ?2)
-                         ON CONFLICT(show_trakt_id) DO UPDATE SET hidden_from_progress = 1",
-                        params![hid, now_iso_utc()],
-                    );
+                )
+                .map_err(|e| e.to_string())?;
+                {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO trakt_show_progress (show_trakt_id, hidden_from_progress, updated_at)
+                             VALUES (?1, 1, ?2)
+                             ON CONFLICT(show_trakt_id) DO UPDATE SET hidden_from_progress = 1",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let now_ts = now_iso_utc();
+                    for hid in hidden_ids {
+                        stmt.execute(params![hid, &now_ts])
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
-                save_activity_stage(&conn, |cur| {
+                save_activity_stage(&tx, |cur| {
                     let shows = cur.shows.get_or_insert_default();
                     shows.hidden_at = fresh_hidden_at.clone();
                     shows.dropped_at = fresh_dropped_at.clone();
                 });
+                tx.commit().map_err(|e| e.to_string())?;
             }
         }
     }
@@ -981,7 +1017,9 @@ pub async fn run_sync(
             last_ok_prev.as_deref(),
             None,
         );
-        let _ = sync_show_progress(state, app, show_id, true).await;
+        if let Err(e) = sync_show_progress(state, app, show_id, true).await {
+            eprintln!("[TraktSync] show_id={} progress frissítési hiba: {}", show_id, e);
+        }
     }
 
     if is_sync_cancelled(state) {
@@ -1234,7 +1272,7 @@ pub async fn sync_watchlist(
                     "DELETE FROM trakt_watchlist_cache WHERE media_type = ?1 AND trakt_id = ?2",
                     params![mt, eid],
                 )
-                .ok();
+                .map_err(|e| e.to_string())?;
             }
         }
         tx.commit().map_err(|e| e.to_string())?;

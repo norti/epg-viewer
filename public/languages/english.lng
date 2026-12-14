@@ -585,5 +585,8 @@
   "restore_cat_app_settings_title": "App settings",
   "restore_cat_app_settings_desc": "Language, time scale, layout, and other preferences",
   "restore_count_badge": "{count}",
-  "toggle_channel_fav": "Toggle favorite channel"
+  "toggle_channel_fav": "Toggle favorite channel",
+  "trakt_confirm_logout_pending": "You have {count} unsynced Trakt watched mark(s) queued offline. Signing out will permanently discard them. Are you sure you want to sign out?",
+  "trakt_custom_keys_title": "Custom Trakt API keys",
+  "trakt_confirm_custom_keys_logout": "Changing custom Trakt API keys will sign out your current Trakt session so you can sign in with the new keys. Continue?"
 }
