@@ -63,6 +63,7 @@ const DEFAULT_ICONS = [
   'info-circle',
   'alert-triangle',
   'plus',
+  'minus',
   'shield-check',
   'player-stop',
   'wand',

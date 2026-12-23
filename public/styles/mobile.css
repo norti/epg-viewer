@@ -2555,17 +2555,24 @@ body.platform-android .sources-header-actions {
   gap: 8px;
 }
 
+body.platform-android #toggleAddSourceBtn {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 12px;
+}
+
 body.platform-android #sortSourcesAzBtn {
-  min-height: 40px;
+  min-height: 44px;
 }
 
 body.platform-android #updateAllSourcesBtn {
   flex: 1 1 auto;
-  min-height: 40px;
+  min-height: 44px;
   justify-content: center;
 }
 
-body.platform-android .source-input-box {
+body.platform-android .source-input-box,
+body.platform-android .source-inline-edit-form {
   padding: 10px;
   border-radius: 10px;
 }
@@ -2579,7 +2586,10 @@ body.platform-android .source-options-row {
 
 body.platform-android #sourceNameInput,
 body.platform-android #sourceUrlInput,
-body.platform-android #sourceCountrySelect {
+body.platform-android #sourceCountrySelect,
+body.platform-android .source-inline-edit-form .source-edit-name,
+body.platform-android .source-inline-edit-form .source-edit-url,
+body.platform-android .source-inline-edit-form .source-edit-country {
   flex: 1 1 100%;
   min-width: 0;
   width: 100%;
@@ -2595,7 +2605,8 @@ body.platform-android .source-field-group {
   gap: 8px;
 }
 
-body.platform-android #sourceOffsetInput {
+body.platform-android #sourceOffsetInput,
+body.platform-android .source-inline-edit-form .source-edit-offset {
   height: 38px;
   font-size: 14px;
 }
@@ -2606,12 +2617,13 @@ body.platform-android .source-form-actions {
   justify-content: flex-end;
 }
 
-body.platform-android #saveSourceBtn {
+body.platform-android #saveSourceBtn,
+body.platform-android .source-inline-edit-form .btn-source-inline-save {
   flex: 1 1 auto;
   min-height: 40px;
 }
 
-body.platform-android #cancelEditSourceBtn {
+body.platform-android .source-inline-edit-form .btn-source-inline-cancel {
   min-width: 40px;
   min-height: 40px;
 }

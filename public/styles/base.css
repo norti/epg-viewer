@@ -239,6 +239,7 @@ header {
   }
 }
 input[type="text"],
+input[type="url"],
 input[type="number"],
 select {
   padding: 8px 12px;
@@ -250,10 +251,12 @@ select {
   cursor: pointer;
 }
 input[type="text"],
+input[type="url"],
 input[type="number"] {
   cursor: text;
 }
-input[type="text"] {
+input[type="text"],
+input[type="url"] {
   width: 160px;
 }
 
@@ -2899,7 +2902,7 @@ input[type="text"].channel-edit-input:focus {
 .sources-header-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   margin-bottom: 12px;
   gap: 10px;
 }
@@ -2910,6 +2913,7 @@ input[type="text"].channel-edit-input:focus {
   gap: 8px;
 }
 
+#toggleAddSourceBtn,
 #updateAllSourcesBtn,
 #sortSourcesAzBtn {
   padding: 6px 14px;
@@ -2917,24 +2921,42 @@ input[type="text"].channel-edit-input:focus {
   flex-shrink: 0;
 }
 
-#sourceNameInput {
+#toggleAddSourceBtn {
+  padding: 6px 10px;
+  min-width: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#toggleAddSourceBtn.is-open {
+  background: var(--bg-btn-secondary);
+  border-color: var(--accent-green-border);
+  color: var(--accent-green-active);
+}
+
+#sourceNameInput,
+.source-inline-edit-form .source-edit-name {
   flex: 1;
   min-width: 140px;
 }
 
-#sourceUrlInput {
+#sourceUrlInput,
+.source-inline-edit-form .source-edit-url {
   flex: 2;
   min-width: 200px;
 }
 
-#sourceCountrySelect {
+#sourceCountrySelect,
+.source-inline-edit-form .source-edit-country {
   width: 210px;
   max-width: 100%;
   min-width: 0;
   flex: 0 1 210px;
 }
 
-#sourceOffsetInput {
+#sourceOffsetInput,
+.source-inline-edit-form .source-edit-offset {
   width: 56px;
   padding: 8px 6px;
   box-sizing: border-box;
@@ -2949,13 +2971,14 @@ input[type="text"].channel-edit-input:focus {
   flex-shrink: 0;
 }
 
-#saveSourceBtn {
+#saveSourceBtn,
+.source-inline-edit-form .btn-source-inline-save {
   padding: 6px 16px;
   font-weight: bold;
   flex-shrink: 0;
 }
 
-#cancelEditSourceBtn {
+.source-inline-edit-form .btn-source-inline-cancel {
   background-color: var(--accent-red-dark);
   padding: 6px 8px;
   line-height: 1;
@@ -2963,6 +2986,25 @@ input[type="text"].channel-edit-input:focus {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.source-item.is-editing {
+  border-color: var(--accent-blue);
+}
+
+.btn-source-edit.active {
+  box-shadow: 0 0 0 2px var(--accent-blue-border);
+}
+
+.source-inline-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 12px;
+  background: var(--bg-modal);
+  border: 1px solid var(--border-input-subtle);
+  border-radius: 6px;
 }
 
 #sourcesList,

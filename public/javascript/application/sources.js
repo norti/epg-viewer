@@ -19,11 +19,274 @@ import {
 import { populateFavoritesSourceFilter } from "./favorites.js";
 import { syncMobileSourceDropdown } from "../mobile/mobile-shell.js";
 
+let isAddSourcePanelOpen = false;
+let editingSourceId = null;
+const sourceProgressText = new Map();
+
+export function formatSourceOffsetBadge(timeOffset) {
+  const num = Number(timeOffset) || 0;
+  const offset = `${num >= 0 ? "+" : ""}${num}`;
+  return t("source_offset_badge", { offset });
+}
+
+function formatSourceUpdateInfoHtml(src) {
+  const isDeleting = state.deletingSources.has(src.id);
+  const isDownloading = state.downloadingSources.has(src.id);
+  if (isDeleting) {
+    return `<span class="source-deleting-status"><span class="spinner-small"></span><span>${escapeHtml(t("status_deleting_source_db"))}</span></span>`;
+  }
+  if (isDownloading) {
+    const liveText = sourceProgressText.get(src.id) || t("status_updating");
+    return `${escapeHtml(t("last_updated"))} <span class="source-updating-status">${escapeHtml(liveText)}</span>`;
+  }
+  const dateText = src.lastDownloaded
+    ? new Date(src.lastDownloaded).toLocaleString(
+        getCurrentLang() === "english" ? "en-US" : "hu-HU",
+      )
+    : t("never_updated");
+  return `${escapeHtml(t("last_updated"))} ${escapeHtml(dateText)}`;
+}
+
+function syncAddSourceToggleUi() {
+  const panel = document.getElementById("sourceAddPanel");
+  const toggleBtn = document.getElementById("toggleAddSourceBtn");
+  if (panel) {
+    panel.classList.toggle("u-hidden", !isAddSourcePanelOpen);
+    panel.hidden = !isAddSourcePanelOpen;
+  }
+  if (toggleBtn) {
+    toggleBtn.classList.toggle("is-open", isAddSourcePanelOpen);
+    toggleBtn.setAttribute("aria-expanded", String(isAddSourcePanelOpen));
+    const titleKey = isAddSourcePanelOpen
+      ? "btn_add_source_close_title"
+      : "btn_add_source_open_title";
+    toggleBtn.setAttribute("data-i18n-title", titleKey);
+    toggleBtn.setAttribute("data-i18n-aria-label", titleKey);
+    const label = t(titleKey);
+    toggleBtn.title = label;
+    toggleBtn.setAttribute("aria-label", label);
+    const iconEl = toggleBtn.querySelector(".toggle-add-source-icon");
+    const iconName = isAddSourcePanelOpen ? "minus" : "plus";
+    if (iconEl) {
+      iconEl.setAttribute("data-icon", iconName);
+      iconEl.innerHTML = iconHtml(iconName, 16);
+    }
+  }
+}
+
+export function setAddSourcePanelOpen(open, options = {}) {
+  isAddSourcePanelOpen = Boolean(open);
+  syncAddSourceToggleUi();
+  if (isAddSourcePanelOpen && options.focus) {
+    requestAnimationFrame(() => {
+      document.getElementById("sourceNameInput")?.focus();
+    });
+  }
+}
+
+function syncSourcesToolbarBusyUi() {
+  const busy = state.deletingSources.size > 0 || state.isUpdatingAllSources;
+  const updateAllBtnEl = document.getElementById("updateAllSourcesBtn");
+  if (updateAllBtnEl) {
+    updateAllBtnEl.disabled = busy;
+  }
+  const clearDbBtnEl = document.getElementById("clearDbBtn");
+  if (clearDbBtnEl) {
+    clearDbBtnEl.disabled = busy;
+  }
+  const sortAzBtnEl = document.getElementById("sortSourcesAzBtn");
+  if (sortAzBtnEl) {
+    sortAzBtnEl.disabled = busy;
+  }
+  const saveSourceBtnEl = document.getElementById("saveSourceBtn");
+  if (saveSourceBtnEl) {
+    saveSourceBtnEl.disabled = busy;
+  }
+}
+
+function closeInlineEditInDom() {
+  document.querySelectorAll(".source-item.is-editing").forEach((el) => {
+    el.classList.remove("is-editing");
+    const editBtn = el.querySelector(".btn-source-edit");
+    if (editBtn) {
+      editBtn.classList.remove("active");
+      editBtn.setAttribute("aria-expanded", "false");
+    }
+    el.querySelector(".source-inline-edit-form")?.remove();
+  });
+}
+
+function buildInlineEditForm(src) {
+  const form = document.createElement("form");
+  form.className = "source-inline-edit-form";
+  form.noValidate = true;
+
+  const uid = `src_edit_${src.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  const countrySelectId = `${uid}_country`;
+  const offsetInputId = `${uid}_offset`;
+
+  form.innerHTML = `
+    <div class="source-input-row">
+      <input
+        type="text"
+        class="source-edit-name"
+        name="sourceName"
+        placeholder="${escapeHtml(t("source_name_placeholder"))}"
+        aria-label="${escapeHtml(t("source_name_placeholder"))}"
+        autocomplete="off"
+      />
+      <input
+        type="url"
+        class="source-edit-url"
+        name="sourceUrl"
+        placeholder="${escapeHtml(t("source_url_placeholder"))}"
+        aria-label="${escapeHtml(t("source_url_placeholder"))}"
+        inputmode="url"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+      />
+    </div>
+    <div class="source-options-row">
+      <div class="source-field-group">
+        <label class="settings-label" for="${countrySelectId}">${escapeHtml(t("source_lang_code"))}</label>
+        <select id="${countrySelectId}" class="source-edit-country" name="sourceCountry"></select>
+      </div>
+      <div class="source-field-group">
+        <label class="settings-label" for="${offsetInputId}">${escapeHtml(t("source_offset"))}</label>
+        <input
+          type="number"
+          id="${offsetInputId}"
+          class="source-edit-offset"
+          name="sourceOffset"
+          placeholder="0"
+          title="${escapeHtml(t("source_offset_title"))}"
+          min="-24"
+          max="24"
+        />
+        <span class="source-offset-hint">${escapeHtml(t("source_offset_unit"))}</span>
+      </div>
+      <div class="source-form-actions">
+        <button type="submit" class="btn btn-green btn-source-inline-save">${escapeHtml(t("btn_save_source"))}</button>
+        <button type="button" class="btn btn-red btn-icon-only btn-source-inline-cancel" title="${escapeHtml(t("btn_cancel"))}" aria-label="${escapeHtml(t("btn_cancel"))}">${iconHtml("x", 15)}</button>
+      </div>
+    </div>
+  `;
+
+  const nameInput = form.querySelector(".source-edit-name");
+  const urlInput = form.querySelector(".source-edit-url");
+  const countrySelect = form.querySelector(".source-edit-country");
+  const offsetInput = form.querySelector(".source-edit-offset");
+  const cancelBtn = form.querySelector(".btn-source-inline-cancel");
+
+  if (nameInput) nameInput.value = src.name || "";
+  if (urlInput) urlInput.value = src.url || "";
+  if (countrySelect) {
+    const normalizedCountry = Countries.normalizeCode(src.countryCode);
+    Countries.populateSelect(countrySelect, {
+      format: "source",
+      selected: normalizedCountry,
+    });
+  }
+  if (offsetInput) offsetInput.value = String(src.timeOffset || 0);
+
+  if (cancelBtn) {
+    cancelBtn.onclick = () => {
+      editingSourceId = null;
+      closeInlineEditInDom();
+    };
+  }
+
+  form.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !e.isComposing) {
+      e.preventDefault();
+      e.stopPropagation();
+      editingSourceId = null;
+      closeInlineEditInDom();
+    }
+  });
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    await saveSourceData({
+      id: src.id,
+      name: nameInput ? nameInput.value.trim() : "",
+      url: urlInput ? urlInput.value.trim() : "",
+      countryCode: countrySelect ? countrySelect.value : "HU",
+      rawOffset: parseInt(offsetInput ? offsetInput.value : "0", 10),
+      isNew: false,
+    });
+  };
+
+  return form;
+}
+
+async function saveSourceData({
+  id,
+  name,
+  url,
+  countryCode,
+  rawOffset,
+  isNew,
+}) {
+  if (state.isUpdatingAllSources || state.deletingSources.size > 0) return false;
+
+  const timeOffset = Number.isNaN(rawOffset)
+    ? 0
+    : Math.max(-24, Math.min(24, rawOffset));
+
+  if (!name || !url) {
+    await showAlert(t("alert_warning_title"), t("alert_fill_fields"));
+    return false;
+  }
+  if (!/^https?:\/\/\S+$/i.test(url)) {
+    await showAlert(t("alert_warning_title"), t("err_invalid_url"));
+    return false;
+  }
+
+  const sourceObj = {
+    id: isNew ? "src_" + Date.now() : id,
+    name,
+    url,
+    lastDownloaded: null,
+    countryCode,
+    timeOffset,
+  };
+
+  try {
+    await invoke("save_source", { source: sourceObj });
+    invalidateEpgSourceCache(sourceObj.id);
+    if (isNew) {
+      resetSourceForm();
+      setAddSourcePanelOpen(false);
+    } else {
+      editingSourceId = null;
+    }
+    await refreshSourcesFromDb();
+
+    if (!state.currentSourceId || (!isNew && sourceObj.id === state.currentSourceId)) {
+      state.currentSourceId = sourceObj.id;
+      const sourceSelect = document.getElementById("sourceSelect");
+      if (sourceSelect) sourceSelect.value = state.currentSourceId;
+      syncMobileSourceDropdown();
+      await fetchEPG({ forceReload: true });
+    } else if (!isNew && state.currentSourceId === "__ALL_FAVORITES__") {
+      state.settingsEpgDirty = true;
+    }
+    return true;
+  } catch (err) {
+    await showAlert(t("alert_error_title"), String(err));
+    return false;
+  }
+}
+
 export function applySourcesUi() {
   invalidateChannelOrderCache();
   loadSourcesDropdown();
   loadChannelOrderSourcesDropdown();
   populateFavoritesSourceFilter();
+  syncAddSourceToggleUi();
 }
 
 export async function refreshSourcesFromDb() {
@@ -71,8 +334,16 @@ async function saveSourceOrderFromDom() {
 export function loadSourcesDropdown() {
   const sourceSelect = document.getElementById("sourceSelect");
   const sourcesList = document.getElementById("sourcesList");
+  if (!sourceSelect || !sourcesList) return;
   sourceSelect.innerHTML = "";
   sourcesList.innerHTML = "";
+
+  if (
+    editingSourceId &&
+    !state.sources.some((s) => s.id === editingSourceId)
+  ) {
+    editingSourceId = null;
+  }
 
   if (state.sources.length > 0) {
     const allFavOpt = document.createElement("option");
@@ -89,20 +360,10 @@ export function loadSourcesDropdown() {
 
     const isDownloading = state.downloadingSources.has(s.id);
     const isDeleting = state.deletingSources.has(s.id);
-    const lastDateHtml = isDeleting
-      ? `<span class="source-deleting-status"><span class="spinner-small"></span><span>${escapeHtml(t("status_deleting_source_db"))}</span></span>`
-      : isDownloading
-        ? `<span class="source-updating-status">${escapeHtml(t("status_updating"))}</span>`
-        : escapeHtml(
-            s.lastDownloaded
-              ? new Date(s.lastDownloaded).toLocaleString(
-                  getCurrentLang() === "english" ? "en-US" : "hu-HU",
-                )
-              : t("never_updated"),
-          );
-
     const isUpdatingAll = state.isUpdatingAllSources;
     const isRowBusy = isDownloading || isDeleting || isUpdatingAll;
+    const isEditing = !isRowBusy && editingSourceId === s.id;
+
     const allCount =
       s.channelCount !== undefined && s.channelCount !== null
         ? s.channelCount
@@ -115,24 +376,24 @@ export function loadSourcesDropdown() {
       s.hiddenCount !== undefined && s.hiddenCount !== null ? s.hiddenCount : 0;
 
     const item = document.createElement("div");
-    item.className = `source-item${isDeleting ? " is-deleting" : ""}`;
+    item.className = `source-item${isDeleting ? " is-deleting" : ""}${isEditing ? " is-editing" : ""}`;
     item.dataset.sourceId = s.id;
     item.innerHTML = `
                     <div class="source-row-header">
                         <div class="source-title-group">
                             <span class="source-drag-handle" title="${escapeHtml(t("sources_drag_hint"))}">${iconHtml("grip-vertical", 16)}</span>
                             <span class="source-order-index">${idx + 1}</span>
-                            <strong class="source-name">${escapeHtml(s.name)} <span class="source-country-badge">${escapeHtml(s.countryCode || "HU")}</span> <span class="source-offset-badge">(Offset: ${s.timeOffset >= 0 ? "+" : ""}${s.timeOffset || 0}h)</span></strong>
+                            <strong class="source-name">${escapeHtml(s.name)} <span class="source-country-badge">${escapeHtml(s.countryCode || "HU")}</span> <span class="source-offset-badge">${escapeHtml(formatSourceOffsetBadge(s.timeOffset))}</span></strong>
                         </div>
                         <div class="source-header-actions">
                             <div class="source-reorder-btns">
-                                <button class="btn-order-arrow btn-up" title="${escapeHtml(t("btn_move_up"))}"${isRowBusy ? " disabled" : ""}>${iconHtml("caret-up-filled", 13)}</button>
-                                <button class="btn-order-arrow btn-down" title="${escapeHtml(t("btn_move_down"))}"${isRowBusy ? " disabled" : ""}>${iconHtml("caret-down-filled", 13)}</button>
+                                <button type="button" class="btn-order-arrow btn-up" title="${escapeHtml(t("btn_move_up"))}"${isRowBusy ? " disabled" : ""}>${iconHtml("caret-up-filled", 13)}</button>
+                                <button type="button" class="btn-order-arrow btn-down" title="${escapeHtml(t("btn_move_down"))}"${isRowBusy ? " disabled" : ""}>${iconHtml("caret-down-filled", 13)}</button>
                             </div>
                             <div class="source-actions">
-                                <button class="btn btn-green btn-source-update"${isRowBusy ? " disabled" : ""}>${escapeHtml(isDownloading ? t("status_updating") : t("btn_update"))}</button>
-                                <button class="btn btn-blue btn-source-edit"${isRowBusy ? " disabled" : ""}>${escapeHtml(t("btn_edit"))}</button>
-                                <button class="btn btn-red btn-source-delete"${isRowBusy ? " disabled" : ""}>${escapeHtml(isDeleting ? t("btn_deleting") : t("btn_delete"))}</button>
+                                <button type="button" class="btn btn-green btn-source-update"${isRowBusy ? " disabled" : ""}>${escapeHtml(isDownloading ? t("status_updating") : t("btn_update"))}</button>
+                                <button type="button" class="btn btn-blue btn-source-edit${isEditing ? " active" : ""}" aria-expanded="${isEditing ? "true" : "false"}"${isRowBusy ? " disabled" : ""}>${escapeHtml(t("btn_edit"))}</button>
+                                <button type="button" class="btn btn-red btn-source-delete"${isRowBusy ? " disabled" : ""}>${escapeHtml(isDeleting ? t("btn_deleting") : t("btn_delete"))}</button>
                             </div>
                         </div>
                     </div>
@@ -143,10 +404,14 @@ export function loadSourcesDropdown() {
                         <span class="source-stat-badge source-stat-all">${escapeHtml(t("source_stat_all"))}: ${allCount}</span>
                         <span class="source-stat-badge source-stat-fav">${escapeHtml(t("source_stat_fav"))}: ${favCount}</span>
                         <span class="source-stat-badge source-stat-hid">${escapeHtml(t("source_stat_hid"))}: ${hidCount}</span>
-                        <span class="source-update-info">${isDeleting ? lastDateHtml : `${escapeHtml(t("last_updated"))} ${lastDateHtml}`}</span>
+                        <span class="source-update-info">${formatSourceUpdateInfoHtml(s)}</span>
                         <button type="button" class="btn-icon-only btn-toggle-source-url" title="${escapeHtml(t("source_toggle_url_title"))}" aria-label="${escapeHtml(t("source_toggle_url_title"))}">${iconHtml("eye", 14)}</button>
                     </div>
                 `;
+
+    if (isEditing) {
+      item.appendChild(buildInlineEditForm(s));
+    }
 
     const updateBtn = item.querySelector(".btn-source-update");
     if (updateBtn) updateBtn.onclick = () => downloadSource(s.id);
@@ -235,15 +500,7 @@ export function loadSourcesDropdown() {
     sourcesList.appendChild(item);
   });
 
-  const anyDeleting = state.deletingSources.size > 0;
-  const updateAllBtnEl = document.getElementById("updateAllSourcesBtn");
-  if (updateAllBtnEl) {
-    updateAllBtnEl.disabled = anyDeleting || state.isUpdatingAllSources;
-  }
-  const clearDbBtnEl = document.getElementById("clearDbBtn");
-  if (clearDbBtnEl) {
-    clearDbBtnEl.disabled = anyDeleting || state.isUpdatingAllSources;
-  }
+  syncSourcesToolbarBusyUi();
 
   if (!state.currentSourceId && state.sources.length > 0) {
     state.currentSourceId = "__ALL_FAVORITES__";
@@ -277,6 +534,7 @@ export function loadSourcesDropdown() {
   const sortAzBtn = document.getElementById("sortSourcesAzBtn");
   if (sortAzBtn) {
     sortAzBtn.onclick = async () => {
+      if (state.isUpdatingAllSources || state.deletingSources.size > 0) return;
       const items = Array.from(sourcesList.querySelectorAll(".source-item"));
       if (items.length === 0) return;
       items.sort((a, b) => {
@@ -298,23 +556,94 @@ export function loadSourcesDropdown() {
   }
 }
 
+function findSourceRowElement(sourceId) {
+  const escaped =
+    typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(sourceId)
+      : String(sourceId).replace(/(["\\])/g, "\\$1");
+  return document.querySelector(`.source-item[data-source-id="${escaped}"]`);
+}
+
+function updateSourceRowUi(sourceId) {
+  const row = findSourceRowElement(sourceId);
+  const src = state.sources.find((x) => x.id === sourceId);
+  if (!row || !src) return;
+
+  const isDownloading = state.downloadingSources.has(sourceId);
+  const isDeleting = state.deletingSources.has(sourceId);
+  const isRowBusy = isDownloading || isDeleting || state.isUpdatingAllSources;
+
+  row.classList.toggle("is-deleting", isDeleting);
+
+  const updBtn = row.querySelector(".btn-source-update");
+  if (updBtn) {
+    updBtn.disabled = isRowBusy;
+    updBtn.textContent = isDownloading ? t("status_updating") : t("btn_update");
+  }
+  const delBtn = row.querySelector(".btn-source-delete");
+  if (delBtn) {
+    delBtn.disabled = isRowBusy;
+    delBtn.textContent = isDeleting ? t("btn_deleting") : t("btn_delete");
+  }
+  row
+    .querySelectorAll(".btn-order-arrow, .btn-source-edit")
+    .forEach((b) => {
+      b.disabled = isRowBusy;
+    });
+
+  const allCount =
+    src.channelCount !== undefined && src.channelCount !== null
+      ? src.channelCount
+      : 0;
+  const favCount =
+    src.favoriteCount !== undefined && src.favoriteCount !== null
+      ? src.favoriteCount
+      : 0;
+  const hidCount =
+    src.hiddenCount !== undefined && src.hiddenCount !== null
+      ? src.hiddenCount
+      : 0;
+
+  const allEl = row.querySelector(".source-stat-all");
+  if (allEl) allEl.textContent = `${t("source_stat_all")}: ${allCount}`;
+  const favEl = row.querySelector(".source-stat-fav");
+  if (favEl) favEl.textContent = `${t("source_stat_fav")}: ${favCount}`;
+  const hidEl = row.querySelector(".source-stat-hid");
+  if (hidEl) hidEl.textContent = `${t("source_stat_hid")}: ${hidCount}`;
+
+  const infoEl = row.querySelector(".source-update-info");
+  if (infoEl) {
+    infoEl.innerHTML = formatSourceUpdateInfoHtml(src);
+  }
+}
+
 export async function downloadSource(id, options = {}) {
   const src = state.sources.find((s) => s.id === id);
   if (!src || state.downloadingSources.has(id) || state.deletingSources.has(id)) return false;
 
-  state.downloadingSources.add(id);
-  loadSourcesDropdown();
+  if (editingSourceId === id) {
+    editingSourceId = null;
+    closeInlineEditInDom();
+  }
 
-  document.getElementById("status").textContent = t("status_downloading", {
-    name: src.name,
-  });
+  state.downloadingSources.add(id);
+  sourceProgressText.delete(id);
+  updateSourceRowUi(id);
+
+  const statusEl = document.getElementById("status");
+  if (statusEl) {
+    statusEl.textContent = t("status_downloading", {
+      name: src.name,
+    });
+  }
   try {
     await invoke("update_source_epg", { sourceId: src.id, url: src.url });
     state.downloadingSources.delete(id);
+    sourceProgressText.delete(id);
     invalidateEpgSourceCache(id);
     await refreshSourcesFromDb();
 
-    document.getElementById("status").textContent = t("status_download_success");
+    if (statusEl) statusEl.textContent = t("status_download_success");
     if (
       !options.skipFetch &&
       (id === state.currentSourceId ||
@@ -375,13 +704,14 @@ export async function downloadSource(id, options = {}) {
     return true;
   } catch (err) {
     state.downloadingSources.delete(id);
+    sourceProgressText.delete(id);
     await refreshSourcesFromDb();
     console.error(err);
     await showAlert(
       t("alert_error_title"),
       t("status_download_error") + ": " + err,
     );
-    document.getElementById("status").textContent = t("status_download_error");
+    if (statusEl) statusEl.textContent = t("status_download_error");
     return false;
   }
 }
@@ -410,21 +740,6 @@ export async function toggleAllFavoritesView() {
   fetchEPG();
 }
 
-function setSourceRowBusyUi(sourceId, busy) {
-  const row = document.querySelector(`.source-item[data-source-id="${CSS.escape(sourceId)}"]`);
-  if (!row) return;
-  const updBtn = row.querySelector(".btn-source-update");
-  if (updBtn) {
-    updBtn.disabled = busy;
-    updBtn.textContent = busy ? t("status_updating") : t("btn_update");
-  }
-  row
-    .querySelectorAll(".btn-order-arrow, .btn-source-edit, .btn-source-delete")
-    .forEach((b) => {
-      b.disabled = busy;
-    });
-}
-
 export async function updateAllSources() {
   if (state.isUpdatingAllSources || state.deletingSources.size > 0) return;
   if (!state.sources || state.sources.length === 0) {
@@ -433,13 +748,18 @@ export async function updateAllSources() {
   }
 
   state.isUpdatingAllSources = true;
+  if (editingSourceId) {
+    editingSourceId = null;
+    closeInlineEditInDom();
+  }
   if (isAndroid()) {
     setSyncWakeLock(true).catch(() => {});
   }
   const btn = document.getElementById("updateAllSourcesBtn");
-  const originalText = btn ? btn.textContent : t("btn_update_all");
 
   const sourcesToUpdate = [...state.sources];
+  syncSourcesToolbarBusyUi();
+  sourcesToUpdate.forEach((s) => updateSourceRowUi(s.id));
 
   let updatedCount = 0;
   let hasErrors = false;
@@ -457,7 +777,8 @@ export async function updateAllSources() {
       }
 
       state.downloadingSources.add(s.id);
-      setSourceRowBusyUi(s.id, true);
+      sourceProgressText.delete(s.id);
+      updateSourceRowUi(s.id);
 
       try {
         await invoke("update_source_epg", { sourceId: s.id, url: s.url });
@@ -468,11 +789,17 @@ export async function updateAllSources() {
         hasErrors = true;
       } finally {
         state.downloadingSources.delete(s.id);
-        setSourceRowBusyUi(s.id, false);
+        sourceProgressText.delete(s.id);
+        try {
+          state.sources = await invoke("get_sources");
+        } catch (_) {}
+        updateSourceRowUi(s.id);
       }
     }
   } finally {
     state.isUpdatingAllSources = false;
+    if (btn) btn.textContent = t("btn_update_all");
+    syncSourcesToolbarBusyUi();
     if (isAndroid()) {
       setSyncWakeLock(false).catch(() => {});
     }
@@ -481,7 +808,6 @@ export async function updateAllSources() {
   await refreshSourcesFromDb();
   invalidateEpgSourceCache();
 
-  if (btn) btn.textContent = originalText;
   const statusEl = document.getElementById("status");
   if (hasErrors) {
     if (statusEl) statusEl.textContent = t("status_download_error");
@@ -502,29 +828,63 @@ export async function updateAllSources() {
 }
 
 function resetSourceForm() {
-  document.getElementById("editSourceId").value = "";
-  document.getElementById("sourceNameInput").value = "";
-  document.getElementById("sourceUrlInput").value = "";
-  document.getElementById("sourceCountrySelect").value = "HU";
-  document.getElementById("sourceOffsetInput").value = 0;
-  document.getElementById("saveSourceBtn").textContent = t("btn_save_source");
-  const cancelBtn = document.getElementById("cancelEditSourceBtn");
-  if (cancelBtn) cancelBtn.classList.add("u-hidden");
+  const nameInput = document.getElementById("sourceNameInput");
+  const urlInput = document.getElementById("sourceUrlInput");
+  const countrySelect = document.getElementById("sourceCountrySelect");
+  const offsetInput = document.getElementById("sourceOffsetInput");
+  const saveBtn = document.getElementById("saveSourceBtn");
+
+  if (nameInput) nameInput.value = "";
+  if (urlInput) urlInput.value = "";
+  if (countrySelect) countrySelect.value = "HU";
+  if (offsetInput) offsetInput.value = "0";
+  if (saveBtn) saveBtn.textContent = t("btn_save_source");
 }
 
 export function editSource(id) {
+  if (
+    state.isUpdatingAllSources ||
+    state.downloadingSources.has(id) ||
+    state.deletingSources.has(id)
+  ) {
+    return;
+  }
+
+  if (editingSourceId === id) {
+    editingSourceId = null;
+    closeInlineEditInDom();
+    return;
+  }
+
   const src = state.sources.find((s) => s.id === id);
   if (!src) return;
 
-  document.getElementById("editSourceId").value = src.id;
-  document.getElementById("sourceNameInput").value = src.name;
-  document.getElementById("sourceUrlInput").value = src.url;
-  const normalizedCountry = Countries.normalizeCode(src.countryCode);
-  document.getElementById("sourceCountrySelect").value = normalizedCountry;
-  document.getElementById("sourceOffsetInput").value = src.timeOffset || 0;
-  document.getElementById("saveSourceBtn").textContent = t("btn_save_source");
-  const cancelBtn = document.getElementById("cancelEditSourceBtn");
-  if (cancelBtn) cancelBtn.classList.remove("u-hidden");
+  closeInlineEditInDom();
+  editingSourceId = id;
+
+  const row = findSourceRowElement(id);
+  if (!row) {
+    loadSourcesDropdown();
+    return;
+  }
+
+  row.classList.add("is-editing");
+  const editBtn = row.querySelector(".btn-source-edit");
+  if (editBtn) {
+    editBtn.classList.add("active");
+    editBtn.setAttribute("aria-expanded", "true");
+  }
+
+  const form = buildInlineEditForm(src);
+  row.appendChild(form);
+
+  if (typeof row.scrollIntoView === "function") {
+    row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  const nameInput = form.querySelector(".source-edit-name");
+  if (nameInput && typeof nameInput.focus === "function") {
+    nameInput.focus();
+  }
 }
 
 export async function deleteSource(id) {
@@ -544,6 +904,9 @@ export async function deleteSource(id) {
 
   const srcName = state.sources.find((s) => s.id === id)?.name || id;
   const statusEl = document.getElementById("status");
+  if (editingSourceId === id) {
+    editingSourceId = null;
+  }
   state.deletingSources.add(id);
   loadSourcesDropdown();
   if (statusEl) {
@@ -557,9 +920,6 @@ export async function deleteSource(id) {
     await invoke("delete_source", { sourceId: id });
     state.deletingSources.delete(id);
     invalidateEpgSourceCache(id);
-    if (document.getElementById("editSourceId")?.value === id) {
-      resetSourceForm();
-    }
     await refreshSourcesFromDb();
 
     if (state.sources.length === 0) {
@@ -602,29 +962,58 @@ export async function deleteSource(id) {
   }
 }
 
+export function handleEpgImportProgress(payload) {
+  if (!payload) return;
+  const phase = payload.phase || payload.stage;
+  let progressText = "";
+  if (phase === "downloading") {
+    const bytes = Number(payload.bytesDownloaded ?? payload.downloadedBytes) || 0;
+    const mb = (bytes / 1048576).toFixed(1);
+    progressText = t("epg_import_downloading", { mb });
+  } else if (phase === "parsing") {
+    const count = Number(payload.programmesParsed ?? payload.programmesCount) || 0;
+    progressText = t("epg_import_parsing", { count });
+  } else if (phase === "saving") {
+    const count = Number(payload.programmesParsed ?? payload.programmesCount) || 0;
+    progressText = t("epg_import_saving", { count });
+  }
+  if (!progressText) return;
+
+  const statusEl = document.getElementById("status");
+  if (statusEl) {
+    statusEl.textContent = progressText;
+  }
+
+  const sourceId = payload.sourceId;
+  if (sourceId && state.downloadingSources.has(sourceId)) {
+    sourceProgressText.set(sourceId, progressText);
+    const row = findSourceRowElement(sourceId);
+    const infoEl = row?.querySelector(".source-update-info");
+    if (infoEl) {
+      infoEl.innerHTML = `${escapeHtml(t("last_updated"))} <span class="source-updating-status">${escapeHtml(progressText)}</span>`;
+    }
+  }
+}
+
 let epgImportProgressBound = false;
 
 export function initSources() {
   if (!epgImportProgressBound) {
     epgImportProgressBound = true;
     listen("epg-import-progress", (event) => {
-      const payload = event?.payload;
-      if (!payload) return;
-      const statusEl = document.getElementById("status");
-      if (!statusEl) return;
-      if (payload.stage === "downloading") {
-        const mb = ((Number(payload.downloadedBytes) || 0) / 1048576).toFixed(1);
-        statusEl.textContent = t("epg_import_downloading", { mb });
-      } else if (payload.stage === "parsing") {
-        statusEl.textContent = t("epg_import_parsing", {
-          count: Number(payload.programmesCount) || 0,
-        });
-      } else if (payload.stage === "saving") {
-        statusEl.textContent = t("epg_import_saving", {
-          count: Number(payload.programmesCount) || 0,
-        });
-      }
+      handleEpgImportProgress(event?.payload);
     }).catch(() => {});
+  }
+
+  syncAddSourceToggleUi();
+
+  const toggleAddBtn = document.getElementById("toggleAddSourceBtn");
+  if (toggleAddBtn) {
+    toggleAddBtn.onclick = () => {
+      setAddSourcePanelOpen(!isAddSourcePanelOpen, {
+        focus: !isAddSourcePanelOpen,
+      });
+    };
   }
 
   const updateAllBtn = document.getElementById("updateAllSourcesBtn");
@@ -632,74 +1021,53 @@ export function initSources() {
     updateAllBtn.onclick = () => updateAllSources();
   }
 
-  document.getElementById("clearDbBtn").onclick = async () => {
-    const confirmed = await showConfirm(
-      t("confirm_clear_db_title"),
-      t("confirm_clear_db"),
-    );
-    if (!confirmed) return;
+  const clearDbBtn = document.getElementById("clearDbBtn");
+  if (clearDbBtn) {
+    clearDbBtn.onclick = async () => {
+      const confirmed = await showConfirm(
+        t("confirm_clear_db_title"),
+        t("confirm_clear_db"),
+      );
+      if (!confirmed) return;
 
-    try {
-      state.activeSingleChannelId = null;
-      await invoke("clear_entire_database");
-      invalidateEpgSourceCache();
-      await refreshSourcesFromDb();
-      state.epgData = { channels: [], programmes: [] };
-      renderEPG();
-      renderChannelOrderList();
-      await showAlert(t("alert_success_title"), t("alert_db_cleared"));
-    } catch (err) {
-      console.error(err);
-      await showAlert(t("alert_error_title"), err);
-    }
-  };
-
-  const cancelEditBtn = document.getElementById("cancelEditSourceBtn");
-  if (cancelEditBtn) {
-    cancelEditBtn.onclick = () => resetSourceForm();
+      try {
+        state.activeSingleChannelId = null;
+        await invoke("clear_entire_database");
+        invalidateEpgSourceCache();
+        await refreshSourcesFromDb();
+        state.epgData = { channels: [], programmes: [] };
+        renderEPG();
+        renderChannelOrderList();
+        await showAlert(t("alert_success_title"), t("alert_db_cleared"));
+      } catch (err) {
+        console.error(err);
+        await showAlert(t("alert_error_title"), err);
+      }
+    };
   }
 
-  document.getElementById("saveSourceBtn").onclick = async () => {
-    const editId = document.getElementById("editSourceId").value;
-    const name = document.getElementById("sourceNameInput").value.trim();
-    const url = document.getElementById("sourceUrlInput").value.trim();
-    const countryCode = document.getElementById("sourceCountrySelect").value;
-    const rawOffset = parseInt(document.getElementById("sourceOffsetInput").value, 10);
-    const timeOffset = Number.isNaN(rawOffset)
-      ? 0
-      : Math.max(-24, Math.min(24, rawOffset));
+  const handleAddSubmit = async (e) => {
+    if (e) e.preventDefault();
+    const nameInput = document.getElementById("sourceNameInput");
+    const urlInput = document.getElementById("sourceUrlInput");
+    const countrySelect = document.getElementById("sourceCountrySelect");
+    const offsetInput = document.getElementById("sourceOffsetInput");
 
-    if (!name || !url) {
-      return await showAlert(t("alert_warning_title"), t("alert_fill_fields"));
-    }
-    if (!/^https?:\/\/\S+$/i.test(url)) {
-      return await showAlert(t("alert_warning_title"), t("err_invalid_url"));
-    }
-
-    const sourceObj = {
-      id: editId ? editId : "src_" + Date.now(),
-      name,
-      url,
-      lastDownloaded: null,
-      countryCode,
-      timeOffset,
-    };
-
-    try {
-      await invoke("save_source", { source: sourceObj });
-      invalidateEpgSourceCache(sourceObj.id);
-      await refreshSourcesFromDb();
-
-      resetSourceForm();
-
-      if (!state.currentSourceId || editId === state.currentSourceId) {
-        state.currentSourceId = sourceObj.id;
-        document.getElementById("sourceSelect").value = state.currentSourceId;
-        syncMobileSourceDropdown();
-        await fetchEPG({ forceReload: true });
-      }
-    } catch (err) {
-      await showAlert(t("alert_error_title"), String(err));
-    }
+    await saveSourceData({
+      id: "",
+      name: nameInput ? nameInput.value.trim() : "",
+      url: urlInput ? urlInput.value.trim() : "",
+      countryCode: countrySelect ? countrySelect.value : "HU",
+      rawOffset: parseInt(offsetInput ? offsetInput.value : "0", 10),
+      isNew: true,
+    });
   };
+
+  const addPanelForm = document.getElementById("sourceAddPanel");
+  if (addPanelForm) {
+    addPanelForm.onsubmit = handleAddSubmit;
+  } else {
+    const saveBtn = document.getElementById("saveSourceBtn");
+    if (saveBtn) saveBtn.onclick = handleAddSubmit;
+  }
 }

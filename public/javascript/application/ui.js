@@ -742,12 +742,19 @@ export function renderEmptySourcesState() {
                     <button id="emptySourcesOpenSettingsBtn" class="btn btn-green">${t("empty_sources_btn")}</button>
                 </div>
             `;
+  const openEmptySourcesAddFlow = () => {
+    document.getElementById("settingsBtn")?.click();
+    const toggleBtn = document.getElementById("toggleAddSourceBtn");
+    if (toggleBtn && toggleBtn.getAttribute("aria-expanded") !== "true") {
+      toggleBtn.click();
+    }
+  };
   const mobileStage = document.getElementById("mobileEpgStage");
   if (document.body.classList.contains("platform-android") && mobileStage) {
     mobileStage.innerHTML = html;
     const openBtn = mobileStage.querySelector("#emptySourcesOpenSettingsBtn");
     if (openBtn) {
-      openBtn.onclick = () => document.getElementById("settingsBtn")?.click();
+      openBtn.onclick = openEmptySourcesAddFlow;
     }
     const mobileDateSel = document.getElementById("mobileDateSelect");
     if (mobileDateSel) mobileDateSel.innerHTML = "";
@@ -759,7 +766,7 @@ export function renderEmptySourcesState() {
     container.innerHTML = html;
     const openBtn = document.getElementById("emptySourcesOpenSettingsBtn");
     if (openBtn) {
-      openBtn.onclick = () => document.getElementById("settingsBtn")?.click();
+      openBtn.onclick = openEmptySourcesAddFlow;
     }
   }
   document.getElementById("timeColumn").innerHTML = "";

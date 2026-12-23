@@ -461,11 +461,22 @@
             <!-- 1. FORRÁSOK TAB -->
             <div class="settings-tab-pane active" id="tabPaneSources">
               <div class="sources-header-row">
-                <h3 data-i18n="sources_heading">
-                  EPG Források Kezelése
-                </h3>
                 <div class="sources-header-actions">
                   <button
+                    type="button"
+                    class="btn btn-green btn-toggle-add-source"
+                    id="toggleAddSourceBtn"
+                    aria-expanded="false"
+                    aria-controls="sourceAddPanel"
+                    title="Új forrás hozzáadása"
+                    data-i18n-title="btn_add_source_open_title"
+                    aria-label="Új forrás hozzáadása"
+                    data-i18n-aria-label="btn_add_source_open_title"
+                  >
+                    <span class="toggle-add-source-icon" data-icon="plus" data-icon-size="16" aria-hidden="true"></span>
+                  </button>
+                  <button
+                    type="button"
                     class="btn btn-blue"
                     id="sortSourcesAzBtn"
                     title="Források rendezése A-Z szerint"
@@ -475,6 +486,7 @@
                     A-Z
                   </button>
                   <button
+                    type="button"
                     class="btn btn-green"
                     id="updateAllSourcesBtn"
                     data-i18n="btn_update_all"
@@ -483,20 +495,31 @@
                   </button>
                 </div>
               </div>
-              <div class="source-input-box">
+              <form class="source-input-box u-hidden" id="sourceAddPanel" hidden novalidate>
                 <div class="source-input-row">
-                  <input type="hidden" id="editSourceId" />
                   <input
                     type="text"
                     id="sourceNameInput"
+                    name="sourceName"
                     placeholder="Forrás neve"
                     data-i18n-placeholder="source_name_placeholder"
+                    aria-label="Forrás neve"
+                    data-i18n-aria-label="source_name_placeholder"
+                    autocomplete="off"
                   />
                   <input
-                    type="text"
+                    type="url"
                     id="sourceUrlInput"
+                    name="sourceUrl"
                     placeholder="EPG URL (.xml vagy .gz)"
                     data-i18n-placeholder="source_url_placeholder"
+                    aria-label="EPG URL (.xml vagy .gz)"
+                    data-i18n-aria-label="source_url_placeholder"
+                    inputmode="url"
+                    autocomplete="off"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
                   />
                 </div>
 
@@ -509,7 +532,7 @@
                       data-i18n="source_lang_code"
                       >Nyelvkód:</label
                     >
-                    <select id="sourceCountrySelect"></select>
+                    <select id="sourceCountrySelect" name="sourceCountry"></select>
                   </div>
 
                   <!-- Manuális időeltolás (Offset) -->
@@ -523,36 +546,29 @@
                     <input
                       type="number"
                       id="sourceOffsetInput"
+                      name="sourceOffset"
                       placeholder="0"
                       title="Manuális eltolás órában (+/-)"
                       data-i18n-title="source_offset_title"
                       value="0"
-                      min="-12"
-                      max="12"
+                      min="-24"
+                      max="24"
                     />
                     <span class="source-offset-hint" data-i18n="source_offset_unit">óra</span>
                   </div>
 
                   <div class="source-form-actions">
                     <button
+                      type="submit"
                       class="btn btn-green"
                       id="saveSourceBtn"
                       data-i18n="btn_save_source"
                     >
                       MENTÉS
                     </button>
-                    <button
-                      type="button"
-                      class="btn btn-red btn-icon-only u-hidden"
-                      id="cancelEditSourceBtn"
-                      title="Mégse"
-                      data-i18n-title="btn_cancel"
-                    >
-                      <span data-icon="x" data-icon-size="15"></span>
-                    </button>
                   </div>
                 </div>
-              </div>
+              </form>
               <div
                 id="sourcesList"
                 class="custom-scroll"
