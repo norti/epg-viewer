@@ -30,7 +30,6 @@ scripts/
 .antigravityignore
 eslint.config.mjs
 .idea/
-AGENTS.md
 
 # OS által generált fájlok
 .DS_Store
