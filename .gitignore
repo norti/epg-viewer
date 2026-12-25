@@ -24,7 +24,6 @@ src-tauri/gen/schemas/
 *.bak
 *.tmp
 *.log
-.addons/
 cloudflare-worker/
 scripts/
 .antigravityignore
