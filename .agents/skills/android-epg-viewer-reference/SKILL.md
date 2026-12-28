@@ -15,7 +15,7 @@ Whenever designing, implementing, or debugging Android UI, mobile UX, or Android
 
 > **Path Note:** All paths below are repository-relative to the `epg-viewer` root:
 > - In the **multi-repo Antigravity cloud workspace**, they live under `epg-viewer/` (e.g., `epg-viewer/public/javascript/mobile/mobile-shell.js`).
-> - On the **local Windows desktop**, the repository root is `c:\norti\IPTV\github\epg-viewer`.
+> - On the **local Windows desktop**, the repository root is `w:\Github\epg-viewer`.
 
 ## Reference Map (`epg-viewer`)
 
