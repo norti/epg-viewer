@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.5.0 (2026-12-29)
+
+### Magyar
+- Android fekvő és tablet nézet, valamint mobil UI fejlesztések: többoszlopos (1–5 oszlop) és vízszintes/függőleges EPG-rács telefonon fekvő módban és tableten, görgetéskor automatikusan elrejtődő felső/alsó navigációs sávok, pontosított „MOST” görgetés, egycsatornás visszalépő fejléc és finomított mobil elrendezés
+- Helyben történő forrás hozzáadás és szerkesztés: az EPG források mostantól közvetlenül a forráslistában, felugró ablak nélkül adhatók hozzá és módosíthatók, időeltolás jelvénnyel és gyors űrlapváltással (Windows és Android)
+- Tömörített ZIP biztonsági mentések és Google Drive szinkronizáció: a csatornaadat- és alkalmazásmentések, valamint a Google Drive szinkronfájl tömörített ZIP formátumra váltott (a korábbi JSON/CSV mentések visszafelé kompatibilis importjával és natív Android SAF bináris támogatással)
+- Beépített diagnosztikai hibalog és frissítési/biztonsági szigorítások: helyi rotált hibalog érzékeny adatok automatikus maszkolásával (megtekintés, másolás, ZIP export), Minisign digitális aláírás-ellenőrzés és host-szűrés az Android APK frissítőben, valamint szigorított SSRF-védelem a képletöltéseknél
+- Teljesítmény- és felületi finomítások: nagy kedvenc- és adáslisták darabolt/lusta betöltése, rendszer-nyelv alapú alapértelmezett nyelv (magyar / angol) zászlóikonokkal, összecsukható aktuális változásnapló a Névjegyben, valamint adatbázis-karbantartási javítások
+
+### English
+- Android landscape & tablet multi-view and mobile UI improvements: multi-column (1–5 columns) and horizontal/vertical EPG grid support on landscape phones and tablets, auto-hiding top/bottom bars while scrolling, refined "NOW" positioning, single-channel back header badge, and mobile layout fixes
+- In-place EPG source adding and editing: add and edit EPG sources directly inline within the Sources list with time-offset badges and quick form toggling (Windows and Android)
+- Compressed ZIP backups and Google Drive sync: channel data exports, full settings backups, and Google Drive cloud sync now use compressed ZIP archives (with backward-compatible import for legacy JSON/CSV files and native Android SAF binary file support)
+- Built-in diagnostic error log and updater/security hardening: local rotated diagnostic log with automatic secret/token masking (in-app viewer, copy, ZIP export), Minisign signature verification and redirect allowlisting for Android APK updates, and stricter SSRF protection for image downloads
+- Performance and UX polish: lazy/chunked rendering for large Favorites and airing lists, locale-based default language detection (Hungarian / English) with flag icons, collapsible current-version changelog in About, and database maintenance improvements
+
 ## v1.4.0 (2026-12-14)
 
 ### Magyar
