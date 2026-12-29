@@ -36,6 +36,10 @@ fn load_env_local_vars(keys: &[&str]) {
 }
 
 fn main() {
+    // Note: For Google "Desktop app" OAuth clients, GOOGLE_CLIENT_SECRET is intentionally
+    // treated as a non-confidential public identifier per Google's OAuth docs; the authorization
+    // flow is protected by PKCE + loopback redirect. Keep Google Cloud Console APIs strictly
+    // scoped (drive.appdata, calendar.calendarlist.readonly, calendar.events) and monitor quotas.
     load_env_local_vars(&[
         "GOOGLE_CLIENT_ID",
         "GOOGLE_CLIENT_SECRET",

@@ -264,9 +264,12 @@ export function updateMobileChannelBar() {
   if (pickerHint) {
     const idx = visible.findIndex((c) => c.id === ch.id);
     const pos = idx >= 0 ? `${idx + 1}/${visible.length}` : "";
-    pickerHint.textContent = pos
-      ? `${pos} · ${t("mobile_tap_to_switch_channel")}`
-      : t("mobile_tap_to_switch_channel");
+    const srcName = ch.sourceName
+      || state.sources.find((s) => s.id === state.currentSourceId)?.name
+      || "";
+    pickerHint.textContent = pos && srcName
+      ? `${pos} · ${srcName}`
+      : pos || srcName;
   }
 
   if (favBtn) {
@@ -1170,6 +1173,24 @@ export function renderMobileNowLine() {
   const dayStart = new Date(`${dayStr}T00:00:00`);
   const nowMin = Math.max(0, (now.getTime() - dayStart.getTime()) / 60000);
   line.style.top = `${nowMin * getMobileMinuteHeight()}px`;
+}
+
+export function getMobileVisibleMinuteOfDay() {
+  const stage = document.getElementById("mobileEpgStage");
+  if (!stage || mobileEpgState.searchQuery) return null;
+  const mh = getMobileMinuteHeight();
+  const topOffset = stage.scrollTop + Math.round((stage.clientHeight || 0) * 0.25);
+  return Math.max(0, Math.min(1439, topOffset / mh));
+}
+
+export function scrollMobileToMinuteOfDay(minute) {
+  const stage = document.getElementById("mobileEpgStage");
+  if (!stage || mobileEpgState.searchQuery || !Number.isFinite(minute)) return;
+  const mh = getMobileMinuteHeight();
+  requestAnimationFrame(() => {
+    const targetPx = Math.max(0, minute * mh - Math.round((stage.clientHeight || 0) * 0.25));
+    stage.scrollTop = targetPx;
+  });
 }
 
 export function scrollMobileToNow() {

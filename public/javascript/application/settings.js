@@ -1,15 +1,16 @@
 import { state, invoke, setFavoritesList } from "./state.js";
-import { t, setLanguage, addLanguageChangeListener } from "./i18n.js";
+import { t, setLanguage, resolveDefaultLanguage, addLanguageChangeListener } from "./i18n.js";
 import {
   isAndroid,
-  safSaveTextFile,
-  safReadTextFile,
-  shareTextFile,
+  safSaveBinaryFile,
+  safReadBinaryFile,
+  shareBinaryFile,
   setSyncWakeLock,
 } from "./platform.js";
 import {
-  saveExportedText,
-  readImportedText,
+  saveExportedBinary,
+  readImportedBinary,
+  uint8ArrayToBase64,
   summarizeSettingsBackup,
   summarizeChannelDataImport,
   escapeCsvField,
@@ -134,6 +135,7 @@ export function switchSettingsTab(tabName) {
     document.getElementById("tabPaneExport").classList.add("active");
     updateCacheSectionStats();
     updateDatabaseStats();
+    updateDiagnosticLogStats();
   } else if (tabName === "about") {
     document.getElementById("tabPaneAbout").classList.add("active");
     loadAboutTab();
@@ -155,8 +157,8 @@ export function switchSettingsTab(tabName) {
   }
 }
 
-function desktopDownloadText(fileName, mimeType, content) {
-  const blob = new Blob([content], { type: mimeType });
+function desktopDownloadBinary(fileName, mimeType, bytes) {
+  const blob = new Blob([bytes], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -165,6 +167,14 @@ function desktopDownloadText(fileName, mimeType, content) {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+async function packTextToZipBase64(entryName, content) {
+  return invoke("pack_text_to_zip_base64", { entryName, content });
+}
+
+async function unpackTextFromBase64OrZip(dataB64, expectedNames) {
+  return invoke("unpack_text_from_base64_or_zip", { dataB64, expectedNames });
 }
 
 async function applyImportedSettingsJson(text, fileName = "") {
@@ -219,10 +229,13 @@ async function applyImportedSettingsJson(text, fileName = "") {
   }
   if (options.appSettings) {
     state.settings = await invoke("get_settings");
-    if (isAndroid()) {
-      state.currentLayout = "vertical";
+    if (
+      state.settings.view_layout === "horizontal" ||
+      state.settings.view_layout === "vertical"
+    ) {
+      state.currentLayout = state.settings.view_layout;
     }
-    await setLanguage(state.settings.language || "hungarian", {
+    await setLanguage(state.settings.language || resolveDefaultLanguage(), {
       persist: false,
       notify: true,
     });
@@ -262,7 +275,7 @@ function initSettingsExportHandlers() {
 
   const exportSettingsBtn = document.getElementById("exportSettingsBtn");
   const omitSourceUrlsCb = document.getElementById("exportOmitSourceUrlsCheckbox");
-  const settingsFileName = () => `epg-viewer-settings-${new Date().toISOString().slice(0, 10)}.json`;
+  const settingsFileName = () => `epg-viewer-settings-${new Date().toISOString().slice(0, 10)}.zip`;
 
   exportSettingsBtn.onclick = async () => {
     try {
@@ -274,13 +287,14 @@ function initSettingsExportHandlers() {
       const omitSourceUrls = Boolean(omitSourceUrlsCb && omitSourceUrlsCb.checked);
       const backup = await invoke("export_settings", { omitSourceUrls });
       const json = JSON.stringify(backup, null, 2);
-      const res = await saveExportedText({
+      const zipB64 = await packTextToZipBase64("settings.json", json);
+      const res = await saveExportedBinary({
         isAndroidPlatform: isAndroid(),
         fileName: settingsFileName(),
-        mimeType: "application/json",
-        content: json,
-        safSave: safSaveTextFile,
-        desktopDownload: desktopDownloadText,
+        mimeType: "application/zip",
+        dataB64: zipB64,
+        safSaveBinary: safSaveBinaryFile,
+        desktopDownloadBinary,
       });
       if (res.cancelled) {
         setExportImportStatus(
@@ -319,7 +333,8 @@ function initSettingsExportHandlers() {
         setExportImportStatus("settingsDataStatus", t("status_exporting"), "loading");
         const omitSourceUrls = Boolean(omitSourceUrlsCb && omitSourceUrlsCb.checked);
         const backup = await invoke("export_settings", { omitSourceUrls });
-        await shareTextFile(settingsFileName(), "application/json", JSON.stringify(backup, null, 2));
+        const zipB64 = await packTextToZipBase64("settings.json", JSON.stringify(backup, null, 2));
+        await shareBinaryFile(settingsFileName(), "application/zip", zipB64);
         setExportImportStatus("settingsDataStatus", t("alert_export_success"), "success");
       } catch (err) {
         setExportImportStatus("settingsDataStatus", t("alert_export_error"), "error");
@@ -339,12 +354,13 @@ function initSettingsExportHandlers() {
     importSettingsLabel.addEventListener("click", async (e) => {
       e.preventDefault();
       try {
-        const res = await readImportedText({
-          safRead: safReadTextFile,
-          mimeTypes: ["application/json", "text/plain", "*/*"],
+        const res = await readImportedBinary({
+          safReadBinary: safReadBinaryFile,
+          mimeTypes: ["application/zip", "application/x-zip-compressed", "application/json", "text/plain", "*/*"],
         });
         if (res.cancelled) return;
-        await applyImportedSettingsJson(res.content, res.name);
+        const text = await unpackTextFromBase64OrZip(res.dataB64, ["settings.json"]);
+        await applyImportedSettingsJson(text, res.name);
       } catch (err) {
         setExportImportStatus("settingsDataStatus", t("alert_import_error"), "error");
         await showAlert(t("alert_error_title"), t("alert_import_error") + ": " + err);
@@ -356,7 +372,11 @@ function initSettingsExportHandlers() {
     const file = e.target.files[0];
     if (!file) return;
     try {
-      const text = await file.text();
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const text = await unpackTextFromBase64OrZip(
+        uint8ArrayToBase64(buf),
+        ["settings.json"],
+      );
       await applyImportedSettingsJson(text, file.name);
     } catch (err) {
       setExportImportStatus(
@@ -600,7 +620,7 @@ async function applyImportedChannelText(text, fileName = "") {
 
 function initChannelExportImportHandlers() {
   const exportChBtn = document.getElementById("exportChannelDataBtn");
-  const channelFileName = () => `epg-channels-${new Date().toISOString().slice(0, 10)}.csv`;
+  const channelFileName = () => `epg-channels-${new Date().toISOString().slice(0, 10)}.zip`;
 
   exportChBtn.onclick = async () => {
     try {
@@ -610,13 +630,14 @@ function initChannelExportImportHandlers() {
         "loading",
       );
       const csvString = await buildChannelExportCsv();
-      const res = await saveExportedText({
+      const zipB64 = await packTextToZipBase64("channels.csv", csvString);
+      const res = await saveExportedBinary({
         isAndroidPlatform: isAndroid(),
         fileName: channelFileName(),
-        mimeType: "text/csv;charset=utf-8;",
-        content: csvString,
-        safSave: safSaveTextFile,
-        desktopDownload: desktopDownloadText,
+        mimeType: "application/zip",
+        dataB64: zipB64,
+        safSaveBinary: safSaveBinaryFile,
+        desktopDownloadBinary,
       });
       if (res.cancelled) {
         setExportImportStatus(
@@ -654,7 +675,8 @@ function initChannelExportImportHandlers() {
       try {
         setExportImportStatus("channelDataStatus", t("status_exporting"), "loading");
         const csvString = await buildChannelExportCsv();
-        await shareTextFile(channelFileName(), "text/csv", csvString);
+        const zipB64 = await packTextToZipBase64("channels.csv", csvString);
+        await shareBinaryFile(channelFileName(), "application/zip", zipB64);
         setExportImportStatus("channelDataStatus", t("alert_export_success"), "success");
       } catch (err) {
         setExportImportStatus("channelDataStatus", t("alert_channel_export_error"), "error");
@@ -674,12 +696,13 @@ function initChannelExportImportHandlers() {
     importChLabel.addEventListener("click", async (e) => {
       e.preventDefault();
       try {
-        const res = await readImportedText({
-          safRead: safReadTextFile,
-          mimeTypes: ["text/csv", "text/comma-separated-values", "application/json", "text/plain", "*/*"],
+        const res = await readImportedBinary({
+          safReadBinary: safReadBinaryFile,
+          mimeTypes: ["application/zip", "application/x-zip-compressed", "text/csv", "text/comma-separated-values", "application/json", "text/plain", "*/*"],
         });
         if (res.cancelled) return;
-        await applyImportedChannelText(res.content, res.name);
+        const text = await unpackTextFromBase64OrZip(res.dataB64, ["channels.csv", "channels.json"]);
+        await applyImportedChannelText(text, res.name);
       } catch (err) {
         setExportImportStatus("channelDataStatus", t("alert_channel_import_error"), "error");
         await showAlert(t("alert_error_title"), t("alert_channel_import_error") + ": " + err);
@@ -691,7 +714,11 @@ function initChannelExportImportHandlers() {
     const file = e.target.files[0];
     if (!file) return;
     try {
-      const text = await file.text();
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const text = await unpackTextFromBase64OrZip(
+        uint8ArrayToBase64(buf),
+        ["channels.csv", "channels.json"],
+      );
       await applyImportedChannelText(text, file.name);
     } catch (err) {
       setExportImportStatus(
@@ -839,11 +866,135 @@ export function closeSettingsModal() {
   }
 }
 
+export async function updateDiagnosticLogStats() {
+  const sizeEl = document.getElementById("diagLogSizeVal");
+  const linesEl = document.getElementById("diagLogLinesVal");
+  if (!sizeEl) return;
+
+  try {
+    const info = await invoke("get_diagnostic_log_info");
+    sizeEl.textContent = formatByteSize(info.totalBytes || 0);
+    if (linesEl) linesEl.textContent = String(info.lineCount || 0);
+  } catch (err) {
+    console.error("Hiba a diagnosztikai napló statisztikáinak lekérésekor:", err);
+  }
+}
+
+function initDiagnosticLogHandlers() {
+  const viewBtn = document.getElementById("viewDiagLogBtn");
+  const exportBtn = document.getElementById("exportDiagLogBtn");
+  const clearBtn = document.getElementById("clearDiagLogBtn");
+  const modal = document.getElementById("diagLogModalOverlay");
+  const pre = document.getElementById("diagLogContentPre");
+  const closeBtn = document.getElementById("diagLogModalClose");
+  const okBtn = document.getElementById("diagLogModalOkBtn");
+  const refreshBtn = document.getElementById("diagLogRefreshBtn");
+  const copyBtn = document.getElementById("diagLogCopyBtn");
+  if (!viewBtn || !exportBtn || !clearBtn) return;
+
+  const logFileName = () => `epg-viewer-log-${new Date().toISOString().slice(0, 10)}.zip`;
+
+  const loadLogIntoModal = async () => {
+    if (!pre) return;
+    try {
+      const content = await invoke("read_diagnostic_log", { maxBytes: 128 * 1024 });
+      pre.textContent = content && content.trim() ? content : t("diag_log_empty");
+      pre.scrollTop = pre.scrollHeight;
+    } catch (err) {
+      pre.textContent = String(err);
+    }
+  };
+
+  const closeModal = () => modal?.classList.remove("active");
+  if (closeBtn) closeBtn.onclick = closeModal;
+  if (okBtn) okBtn.onclick = closeModal;
+  if (modal) {
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeModal();
+    });
+  }
+  if (refreshBtn) refreshBtn.onclick = loadLogIntoModal;
+  if (copyBtn && pre) {
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(pre.textContent || "");
+        setExportImportStatus("diagLogStatus", t("diag_log_copied"), "success");
+      } catch (err) {
+        await showAlert(t("alert_error_title"), String(err));
+      }
+    };
+  }
+
+  viewBtn.onclick = async () => {
+    modal?.classList.add("active");
+    await loadLogIntoModal();
+  };
+
+  exportBtn.onclick = async () => {
+    try {
+      const zipB64 = await invoke("export_diagnostic_log_zip");
+      const res = await saveExportedBinary({
+        isAndroidPlatform: isAndroid(),
+        fileName: logFileName(),
+        mimeType: "application/zip",
+        dataB64: zipB64,
+        safSaveBinary: safSaveBinaryFile,
+        desktopDownloadBinary,
+      });
+      if (res.cancelled) {
+        setExportImportStatus("diagLogStatus", t("mobile_export_cancelled"), "info");
+      } else {
+        setExportImportStatus("diagLogStatus", t("diag_log_export_success"), "success");
+      }
+    } catch (err) {
+      setExportImportStatus("diagLogStatus", String(err), "error");
+      await showAlert(t("alert_error_title"), String(err));
+    }
+  };
+
+  if (isAndroid() && exportBtn.parentNode && !document.getElementById("shareDiagLogBtn")) {
+    const shareLogBtn = document.createElement("button");
+    shareLogBtn.type = "button";
+    shareLogBtn.id = "shareDiagLogBtn";
+    shareLogBtn.className = "btn btn-green";
+    shareLogBtn.innerHTML = `${iconHtml("external-link", 15)} <span id="shareDiagLogBtnLabel" data-i18n="mobile_share_btn">${t("mobile_share_btn")}</span>`;
+    shareLogBtn.onclick = async () => {
+      try {
+        const zipB64 = await invoke("export_diagnostic_log_zip");
+        await shareBinaryFile(logFileName(), "application/zip", zipB64);
+        setExportImportStatus("diagLogStatus", t("diag_log_export_success"), "success");
+      } catch (err) {
+        setExportImportStatus("diagLogStatus", String(err), "error");
+        await showAlert(t("alert_error_title"), String(err));
+      }
+    };
+    const clearParent = clearBtn.parentNode;
+    clearParent.insertBefore(shareLogBtn, clearBtn);
+  }
+
+  clearBtn.onclick = async () => {
+    const confirmed = await showConfirm(t("diag_log_title"), t("diag_log_confirm_clear"));
+    if (!confirmed) return;
+    try {
+      await invoke("clear_diagnostic_log");
+      await updateDiagnosticLogStats();
+      if (pre && modal?.classList.contains("active")) {
+        pre.textContent = t("diag_log_empty");
+      }
+      setExportImportStatus("diagLogStatus", t("diag_log_cleared"), "success");
+    } catch (err) {
+      setExportImportStatus("diagLogStatus", String(err), "error");
+      await showAlert(t("alert_error_title"), String(err));
+    }
+  };
+}
+
 export function initSettings() {
   initMobileSettingsTabScrollIndicators();
   initSettingsExportHandlers();
   initChannelExportImportHandlers();
   initCacheClearHandlers();
+  initDiagnosticLogHandlers();
   initUpdater();
 
   const maintainDatabaseBtn = document.getElementById("maintainDatabaseBtn");
@@ -896,6 +1047,8 @@ export function initSettings() {
     if (shareChLbl) shareChLbl.textContent = t("mobile_share_btn");
     const shareSetLbl = document.getElementById("shareSettingsBtnLabel");
     if (shareSetLbl) shareSetLbl.textContent = t("mobile_share_btn");
+    const shareLogLbl = document.getElementById("shareDiagLogBtnLabel");
+    if (shareLogLbl) shareLogLbl.textContent = t("mobile_share_btn");
     if (typeof updateMobileSettingsTabIndicators === "function") {
       requestAnimationFrame(updateMobileSettingsTabIndicators);
     }

@@ -2,6 +2,7 @@ package hu.nrt.epgviewer.bridge
 
 import android.app.Activity
 import android.content.Intent
+import android.util.Base64
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
@@ -56,6 +57,20 @@ class ShareTextArgs {
 }
 
 @InvokeArg
+class SafSaveBinaryArgs {
+    var fileName: String = "export.bin"
+    var mimeType: String = "application/octet-stream"
+    var dataB64: String = ""
+}
+
+@InvokeArg
+class ShareBinaryArgs {
+    var fileName: String = "export.bin"
+    var mimeType: String = "application/octet-stream"
+    var dataB64: String = ""
+}
+
+@InvokeArg
 class ConfigureSystemBarsArgs {
     var darkBgHex: String? = null
 }
@@ -84,6 +99,9 @@ class EpgAndroidBridgePlugin(private val activity: Activity) : Plugin(activity) 
 
     @Volatile
     private var pendingSafContent: String? = null
+
+    @Volatile
+    private var pendingSafBytes: ByteArray? = null
 
     override fun load(webView: WebView) {
         this.webView = webView
@@ -255,6 +273,106 @@ class EpgAndroidBridgePlugin(private val activity: Activity) : Plugin(activity) 
             invoke.resolve(JSObject().apply { put("shared", true) })
         } catch (e: Exception) {
             invoke.reject(e.message ?: "Share sheet launch failed")
+        }
+    }
+
+    @Command
+    fun safSaveBinaryFile(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(SafSaveBinaryArgs::class.java)
+            val bytes = Base64.decode(args.dataB64.trim(), Base64.DEFAULT)
+            pendingSafBytes = bytes
+            val intent = saf.createSaveIntent(args.fileName, args.mimeType)
+            startActivityForResult(invoke, intent, "onSafSaveBinaryResult")
+        } catch (e: Exception) {
+            pendingSafBytes = null
+            invoke.reject(e.message ?: "SAF binary save launch failed")
+        }
+    }
+
+    @ActivityCallback
+    fun onSafSaveBinaryResult(invoke: Invoke, result: ActivityResult) {
+        val bytes = pendingSafBytes
+        pendingSafBytes = null
+        if (result.resultCode != Activity.RESULT_OK) {
+            invoke.resolve(JSObject().apply {
+                put("saved", false)
+                put("cancelled", true)
+            })
+            return
+        }
+        val uri = result.data?.data
+        if (uri == null || bytes == null) {
+            invoke.reject("Hiányzó cél URI vagy tartalom a mentéshez.")
+            return
+        }
+        ioExecutor.execute {
+            try {
+                saf.writeBytesToUri(activity, uri, bytes)
+                invoke.resolve(JSObject().apply {
+                    put("saved", true)
+                    put("cancelled", false)
+                })
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "SAF bináris írási hiba")
+            }
+        }
+    }
+
+    @Command
+    fun safReadBinaryFile(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(SafReadArgs::class.java)
+            val intent = saf.createOpenIntent(args.mimeTypes ?: emptyList())
+            startActivityForResult(invoke, intent, "onSafOpenBinaryResult")
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: "SAF binary open launch failed")
+        }
+    }
+
+    @ActivityCallback
+    fun onSafOpenBinaryResult(invoke: Invoke, result: ActivityResult) {
+        if (result.resultCode != Activity.RESULT_OK) {
+            invoke.resolve(JSObject().apply {
+                put("cancelled", true)
+                put("dataB64", null)
+                put("name", null)
+            })
+            return
+        }
+        val uri = result.data?.data
+        if (uri == null) {
+            invoke.resolve(JSObject().apply {
+                put("cancelled", true)
+                put("dataB64", null)
+                put("name", null)
+            })
+            return
+        }
+        ioExecutor.execute {
+            try {
+                val (bytes, name) = saf.readBytesFromUri(activity, uri)
+                val dataB64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                invoke.resolve(JSObject().apply {
+                    put("cancelled", false)
+                    put("dataB64", dataB64)
+                    put("name", name)
+                })
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "SAF bináris olvasási hiba")
+            }
+        }
+    }
+
+    @Command
+    fun shareBinaryFile(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(ShareBinaryArgs::class.java)
+            val bytes = Base64.decode(args.dataB64.trim(), Base64.DEFAULT)
+            saf.shareBinaryFile(activity, args.fileName, args.mimeType, bytes)
+            invoke.resolve(JSObject().apply { put("shared", true) })
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: "Binary share sheet launch failed")
         }
     }
 

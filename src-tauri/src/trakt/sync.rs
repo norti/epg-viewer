@@ -460,8 +460,13 @@ fn plan_pending_batches(rows: &[(String, serde_json::Value)]) -> Vec<Vec<usize>>
             rows[b[0]].0 == *action && items_in_batch + n <= PENDING_BATCH_MAX_ITEMS
         });
         if joins_previous {
-            batches.last_mut().unwrap().push(i);
-            items_in_batch += n;
+            if let Some(last) = batches.last_mut() {
+                last.push(i);
+                items_in_batch += n;
+            } else {
+                batches.push(vec![i]);
+                items_in_batch = n;
+            }
         } else {
             batches.push(vec![i]);
             items_in_batch = n;

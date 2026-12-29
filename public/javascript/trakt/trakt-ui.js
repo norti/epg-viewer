@@ -1053,7 +1053,9 @@ import {
       customSecretInput.value = '';
       customSecretInput.placeholder = authStatus.hasCustomClientSecret
         ? t('trakt_custom_secret_saved_placeholder')
-        : t('trakt_custom_secret_placeholder');
+        : isAndroid()
+          ? t('trakt_custom_secret_placeholder_android')
+          : t('trakt_custom_secret_placeholder');
     }
 
     if (accountCard) {

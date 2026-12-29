@@ -327,8 +327,12 @@ input[type="url"] {
 .active-channel-logo {
   max-height: 26px;
   max-width: 44px;
+  padding: 2px 4px;
+  background-color: var(--logo-plate-bg);
+  border: 1px solid var(--logo-plate-border);
   object-fit: contain;
-  border-radius: 3px;
+  border-radius: 4px;
+  box-sizing: border-box;
 }
 .active-channel-name {
   color: var(--accent-yellow);
@@ -780,13 +784,15 @@ input[type="url"] {
   text-align: center;
 }
 .channel-header-logo {
-  background-color: var(--bg-surface-elevated);
+  background-color: var(--logo-plate-bg);
+  border: 1px solid var(--logo-plate-border);
   max-height: 36px;
   max-width: 60px;
   object-fit: contain;
-  padding: 2px 2px;
+  padding: 3px 4px;
   border-radius: 4px;
   flex-shrink: 0;
+  box-sizing: border-box;
 }
 .channel-header-fav-btn,
 .btn-channel-fav {
@@ -2178,17 +2184,22 @@ input[type="url"] {
   width: 32px;
   height: 32px;
   border-radius: 4px;
-  background: var(--bg-panel-sub);
-  border: 1px solid var(--border-card);
+  background: var(--logo-plate-bg);
+  border: 1px solid var(--logo-plate-border);
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
   flex-shrink: 0;
+  padding: 3px;
+  box-sizing: border-box;
 }
 .channel-order-logo-preview img {
   max-width: 100%;
   max-height: 100%;
+  width: auto;
+  height: auto;
+  display: block;
   object-fit: contain;
 }
 .channel-order-item .channel-order-name {
@@ -2847,8 +2858,8 @@ input[type="text"].channel-edit-input:focus {
   width: 60px;
   height: 60px;
   padding: 6px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-modal);
+  background: var(--logo-plate-bg);
+  border: 1px solid var(--logo-plate-border);
   border-radius: 6px;
   display: flex;
   align-items: center;
@@ -2860,6 +2871,9 @@ input[type="text"].channel-edit-input:focus {
 .channel-edit-logo-preview img {
   max-width: 100%;
   max-height: 100%;
+  width: auto;
+  height: auto;
+  display: block;
   object-fit: contain;
 }
 
@@ -3745,16 +3759,21 @@ input[type="text"].channel-edit-input:focus {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-panel-sub);
-  border: 1px solid var(--border-subtle-alpha);
+  background: var(--logo-plate-bg);
+  border: 1px solid var(--logo-plate-border);
   border-radius: 4px;
-  padding: 3px;
+  padding: 4px;
+  overflow: hidden;
+  box-sizing: border-box;
   flex-shrink: 0;
 }
 
 .logo-match-thumb img {
   max-width: 100%;
   max-height: 100%;
+  width: auto;
+  height: auto;
+  display: block;
   object-fit: contain;
 }
 
@@ -7183,4 +7202,103 @@ body.trakt-mode #epgViewport {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Language picker inline SVG flag */
+.settings-lang-flag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 14px;
+  border-radius: 2px;
+  overflow: hidden;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2);
+}
+
+.settings-lang-flag svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* Channels preset actions wrapper (inline on desktop) */
+.channels-presets-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Collapsible current release changelog in Settings -> About */
+.about-current-release {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-divider);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-panel-sub);
+}
+
+.about-current-release-toggle {
+  width: 100%;
+}
+
+.about-current-release-body {
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--border-divider);
+}
+
+.about-current-release.is-collapsed .about-current-release-body {
+  display: none;
+}
+
+/* Opaque TMDB fix overlay background so underlying modal text does not bleed through */
+.modal-fix-overlay {
+  background-color: var(--bg-modal) !important;
+}
+
+/* Diagnostic log viewer modal */
+.diag-log-modal-card {
+  width: min(860px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+}
+
+.diag-log-modal-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.diag-log-pre {
+  flex: 1;
+  min-height: 240px;
+  max-height: 60vh;
+  margin: 0;
+  padding: 12px;
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-divider);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Lazy airing list show-more button */
+.airing-show-more-btn {
+  width: 100%;
+  margin: 6px 0 2px;
+  justify-content: center;
+  background: var(--bg-btn-secondary);
+  border: 1px solid var(--border-input);
+  color: var(--text-secondary);
 }

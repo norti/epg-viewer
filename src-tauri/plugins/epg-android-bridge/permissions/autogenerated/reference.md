@@ -8,6 +8,9 @@ Default permissions for the epg-android-bridge plugin
 - `allow-saf-save-text-file`
 - `allow-saf-read-text-file`
 - `allow-share-text-file`
+- `allow-saf-save-binary-file`
+- `allow-saf-read-binary-file`
+- `allow-share-binary-file`
 - `allow-configure-system-bars`
 - `allow-move-task-to-back`
 - `allow-set-sync-wake-lock`
@@ -102,6 +105,32 @@ Denies the ping command without any pre-configured scope.
 <tr>
 <td>
 
+`epg-android-bridge:allow-saf-read-binary-file`
+
+</td>
+<td>
+
+Enables the saf_read_binary_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`epg-android-bridge:deny-saf-read-binary-file`
+
+</td>
+<td>
+
+Denies the saf_read_binary_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `epg-android-bridge:allow-saf-read-text-file`
 
 </td>
@@ -121,6 +150,32 @@ Enables the saf_read_text_file command without any pre-configured scope.
 <td>
 
 Denies the saf_read_text_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`epg-android-bridge:allow-saf-save-binary-file`
+
+</td>
+<td>
+
+Enables the saf_save_binary_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`epg-android-bridge:deny-saf-save-binary-file`
+
+</td>
+<td>
+
+Denies the saf_save_binary_file command without any pre-configured scope.
 
 </td>
 </tr>
@@ -173,6 +228,32 @@ Enables the set_sync_wake_lock command without any pre-configured scope.
 <td>
 
 Denies the set_sync_wake_lock command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`epg-android-bridge:allow-share-binary-file`
+
+</td>
+<td>
+
+Enables the share_binary_file command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`epg-android-bridge:deny-share-binary-file`
+
+</td>
+<td>
+
+Denies the share_binary_file command without any pre-configured scope.
 
 </td>
 </tr>

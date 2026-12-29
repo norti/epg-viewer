@@ -2,6 +2,7 @@ mod db;
 mod epg_queries;
 mod google;
 mod images;
+mod logger;
 mod logos;
 mod migrations;
 mod search;
@@ -10,6 +11,7 @@ mod tmdb;
 mod trakt;
 mod updater;
 mod xmltv;
+mod zip_io;
 #[cfg(test)]
 mod tmdb_tests;
 
@@ -31,7 +33,7 @@ pub(crate) use xmltv::*;
 #[cfg(test)]
 use flate2::read::GzDecoder;
 #[cfg(test)]
-use crate::migrations::{EMBEDDED_ENGLISH_LNG, EMBEDDED_HUNGARIAN_LNG};
+use crate::migrations::EMBEDDED_ENGLISH_LNG;
 #[cfg(test)]
 use std::fs;
 use rusqlite::{params, Connection};
@@ -171,7 +173,7 @@ fn spawn_programmes_backfill(app_handle: tauri::AppHandle) {
                 }
                 Err(e) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
-                    eprintln!("[Backfill] programmes backfill hiba ({}/3): {}", consecutive_errors, e);
+                    logger::log_error("backfill", &format!("programmes backfill hiba ({}/3): {}", consecutive_errors, e));
                     if consecutive_errors >= 3 {
                         break;
                     }
@@ -266,16 +268,27 @@ pub fn run() {
     let http_client = base_http_builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .expect("HTTP kliens létrehozási hiba");
+        .unwrap_or_else(|e| {
+            eprintln!("HTTP kliens létrehozási hiba: {e}");
+            reqwest::Client::new()
+        });
+
+    let http_image_client = build_image_http_client().unwrap_or_else(|e| {
+        eprintln!("Kép HTTP kliens létrehozási hiba: {e}");
+        reqwest::Client::new()
+    });
 
     // Dedicated client for EPG downloads: shares base settings (user agent, redirects, pool limits)
     // with gzip transport compression enabled for plain .xml feeds (while decode_xmltv_bytes still
-    // transparently handles .xml.gz files via magic bytes) and a 60s timeout for large XML/GZ downloads.
+    // transparently handles .xml.gz files via magic bytes) and a 300s timeout for large XML/GZ downloads.
     let http_epg_client = base_http_builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(300))
         .build()
-        .expect("EPG HTTP kliens létrehozási hiba");
+        .unwrap_or_else(|e| {
+            eprintln!("EPG HTTP kliens létrehozási hiba: {e}");
+            reqwest::Client::new()
+        });
 
     let images_ro_slot: std::sync::Arc<
         std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Option<Connection>>>>,
@@ -293,31 +306,48 @@ pub fn run() {
     builder
         .register_asynchronous_uri_scheme_protocol("epgimg", move |_ctx, request, responder| {
             let sha = request.uri().path().trim_start_matches('/').to_string();
+            let allowed_origin: &'static str = match request
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+            {
+                "https://tauri.localhost" => "https://tauri.localhost",
+                "tauri://localhost" => "tauri://localhost",
+                _ => "http://tauri.localhost",
+            };
 
-            let build_ok = |mime: &str, bytes: Vec<u8>| {
+            let build_ok = move |mime: &str, bytes: Vec<u8>| {
                 let mut builder = tauri::http::Response::builder()
                     .status(200)
                     .header("Content-Type", mime)
                     .header("X-Content-Type-Options", "nosniff")
                     .header("Cache-Control", "public, max-age=31536000, immutable")
-                    .header("Access-Control-Allow-Origin", "*");
+                    .header("Access-Control-Allow-Origin", allowed_origin)
+                    .header("Vary", "Origin");
                 if mime.eq_ignore_ascii_case("image/svg+xml") {
                     builder = builder.header(
                         "Content-Security-Policy",
                         "default-src 'none'; style-src 'unsafe-inline'; sandbox",
                     );
                 }
-                builder.body(bytes).unwrap()
+                builder.body(bytes).unwrap_or_else(|_| {
+                    tauri::http::Response::builder()
+                        .status(500)
+                        .body(Vec::new())
+                        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+                })
             };
 
-            let build_not_found = || {
+            let build_not_found = move || {
                 tauri::http::Response::builder()
                     .status(404)
                     .header("Content-Type", "text/plain")
                     .header("Cache-Control", "no-store")
-                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Origin", allowed_origin)
+                    .header("Vary", "Origin")
                     .body(Vec::new())
-                    .unwrap()
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
             };
 
             if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -360,7 +390,15 @@ pub fn run() {
             updater::cleanup_android_update_cache(app.handle());
 
             let data_dir = resolve_app_data_dir(app).map_err(std::io::Error::other)?;
-            let db_conn = open_and_init_db(&data_dir).map_err(std::io::Error::other)?;
+            logger::init_logger(&data_dir);
+            logger::log_info(
+                "startup",
+                &format!("EPG Viewer v{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS),
+            );
+            let db_conn = open_and_init_db(&data_dir).map_err(|e| {
+                logger::log_error("db", &e);
+                std::io::Error::other(e)
+            })?;
             let initial_window_title = resolve_initial_window_title(&db_conn);
 
             // Drop expired Trakt & Google HTTP cache rows on startup.
@@ -389,6 +427,7 @@ pub fn run() {
                 epg_ro_db: epg_ro_pool,
                 images_ro_db: images_ro_arc,
                 http: http_client,
+                http_image: http_image_client,
                 http_epg: http_epg_client,
                 trakt: trakt_state,
                 tmdb: TmdbRuntime::new(),
@@ -411,6 +450,40 @@ pub fn run() {
             #[cfg(not(desktop))]
             let _ = initial_window_title;
             spawn_programmes_backfill(app.handle().clone());
+            let maint_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                use tauri::Manager;
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                let st = maint_handle.state::<AppState>();
+                let data_dir = st.data_dir.clone();
+                let wal_threshold: u64 = 8 * 1024 * 1024;
+                let epg_wal_len = std::fs::metadata(data_dir.join("epg.db-wal"))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let img_wal_len = std::fs::metadata(data_dir.join("images.db-wal"))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if epg_wal_len > wal_threshold || img_wal_len > wal_threshold {
+                    if let Ok(conn) = st.db.try_lock() {
+                        checkpoint_wal_truncate(&conn);
+                        logger::log_info(
+                            "db",
+                            &format!(
+                                "Induláskori WAL checkpoint lefutott (epg={} MB, img={} MB)",
+                                epg_wal_len / (1024 * 1024),
+                                img_wal_len / (1024 * 1024)
+                            ),
+                        );
+                    }
+                }
+                let removed = cleanup_obsolete_migration_backups(&data_dir);
+                if removed > 0 {
+                    logger::log_info(
+                        "db",
+                        &format!("Elavult migrációs mentések törölve: {removed} db"),
+                    );
+                }
+            });
             let startup_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 use tauri::Manager;
@@ -505,7 +578,7 @@ pub fn run() {
                         let _ = google::drive::save_to_drive(st.inner()).await;
                     }
                     Err(e) => {
-                        eprintln!("Google Drive startup ellenőrzés hiba: {e}");
+                        logger::log_error("google_drive", &format!("Google Drive startup ellenőrzés hiba: {e}"));
                     }
                 }
             });
@@ -567,6 +640,13 @@ pub fn run() {
             settings_io::import_settings,
             settings_io::export_channel_data,
             settings_io::import_channel_data,
+            settings_io::pack_text_to_zip_base64,
+            settings_io::unpack_text_from_base64_or_zip,
+            logger::log_frontend_event,
+            logger::get_diagnostic_log_info,
+            logger::read_diagnostic_log,
+            logger::export_diagnostic_log_zip,
+            logger::clear_diagnostic_log,
             settings_io::get_settings,
             settings_io::set_setting,
             settings_io::get_language_content,
@@ -2491,10 +2571,10 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrations::run_migrations(&conn, None).unwrap();
 
-        // No saved language -> defaults to Hungarian
+        // No saved language -> defaults to English
         assert_eq!(
             resolve_initial_window_title(&conn),
-            extract_app_title(EMBEDDED_HUNGARIAN_LNG).unwrap()
+            extract_app_title(EMBEDDED_ENGLISH_LNG).unwrap()
         );
 
         // Saved English language -> English title
@@ -2871,6 +2951,7 @@ mod tests {
             images_ro_db: open_images_ro_connection(&dir)
                 .map(|c| std::sync::Arc::new(std::sync::Mutex::new(Some(c)))),
             http: new_http_client_builder().build().unwrap(),
+            http_image: build_image_http_client().unwrap(),
             http_epg: new_http_client_builder().build().unwrap(),
             trakt,
             tmdb: TmdbRuntime::new(),
@@ -3774,12 +3855,12 @@ mod tests {
 
     #[test]
     fn test_phase2_ssrf_and_language_schema_and_titles_and_logos() {
-        // SEC-02: strict SSRF checks (block loopback / link-local / localhost, allow LAN IPTV/Tvheadend)
+        // SEC-02: strict SSRF checks (block loopback / link-local / private RFC1918 / localhost)
         assert!(is_blocked_image_url_strict("http://127.0.0.1:8080/logo.png"));
         assert!(is_blocked_image_url_strict("http://169.254.169.254/latest/meta-data"));
         assert!(is_blocked_image_url_strict("http://[::1]/logo.png"));
         assert!(is_blocked_image_url_strict("http://localhost/logo.png"));
-        assert!(!is_blocked_image_url_strict("http://192.168.1.50:9981/imagecache/1"));
+        assert!(is_blocked_image_url_strict("http://192.168.1.50:9981/imagecache/1"));
         assert!(!is_blocked_image_url_strict("https://image.tmdb.org/t/p/w500/abc.jpg"));
 
         // SEC-04: language JSON schema validator
@@ -4019,6 +4100,7 @@ mod tests {
             epg_ro_db: ro_pool,
             images_ro_db: Some(std::sync::Arc::clone(&img_ro_arc)),
             http: new_http_client_builder().build().unwrap(),
+            http_image: build_image_http_client().unwrap(),
             http_epg: new_http_client_builder().build().unwrap(),
             trakt: trakt::TraktState::new(&Connection::open_in_memory().unwrap()),
             tmdb: TmdbRuntime::new(),

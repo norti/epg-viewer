@@ -32,7 +32,7 @@ Whenever designing, implementing, or debugging Android UI, mobile UX, or Android
   - `public/javascript/mobile/mobile-channel-sheet.js`
 - **Tabler Icons inline SVG registry & source SVG library:**
   - `public/javascript/utils/icons.js`
-  - `TODO/tabler-icons` *(desktop-only / gitignored — not present in the GitHub cloud clone)*
+  - `Docs/tabler-icons` *(desktop-only / gitignored — not present in the GitHub cloud clone)*
 
 ### Android Native Backend & Tauri v2 Plugin
 - **Edge-to-edge Activity setup:**

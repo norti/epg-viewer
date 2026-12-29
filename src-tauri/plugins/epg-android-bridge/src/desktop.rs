@@ -72,6 +72,27 @@ impl<R: Runtime> EpgAndroidBridge<R> {
         Err("Share sheet csak Androidon érhető el".to_string())
     }
 
+    pub fn saf_save_binary_file(
+        &self,
+        _payload: SafSaveBinaryFileRequest,
+    ) -> Result<SafSaveTextFileResponse, String> {
+        Err("SAF csak Androidon érhető el".to_string())
+    }
+
+    pub fn saf_read_binary_file(
+        &self,
+        _payload: SafReadTextFileRequest,
+    ) -> Result<SafReadBinaryFileResponse, String> {
+        Err("SAF csak Androidon érhető el".to_string())
+    }
+
+    pub fn share_binary_file(
+        &self,
+        _payload: ShareBinaryFileRequest,
+    ) -> Result<ShareTextFileResponse, String> {
+        Err("Share sheet csak Androidon érhető el".to_string())
+    }
+
     pub fn configure_system_bars(
         &self,
         _payload: ConfigureSystemBarsRequest,

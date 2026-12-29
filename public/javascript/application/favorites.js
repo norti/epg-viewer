@@ -13,9 +13,11 @@ import {
   getAiringStartDate,
   getAiringStopDate,
   getGroupCollapseSummary,
+  groupAirings,
   parseSortLevelsSetting,
   renderAiringGroups,
   setAllGroupsCollapsed,
+  sortAirings,
 } from "./airing-list.js";
 import { syncWatchlistEpgFavoriteButtons } from "../trakt/trakt-watchlist-epg.js";
 
@@ -26,6 +28,7 @@ const favModalState = {
   sortLevels: null,
   lastPrimarySortKey: null,
   collapsedKeys: new Set(),
+  autoCollapsedPrimaryKeys: new Set(),
   airings: [],
   fetchSeq: 0,
   searchBoxCtrl: null,
@@ -231,6 +234,20 @@ export function renderFavoritesList() {
   const frag = document.createDocumentFragment();
 
   if (filteredAirings.length > 0) {
+    if (
+      filteredAirings.length > 120 &&
+      !favModalState.query &&
+      !favModalState.autoCollapsedPrimaryKeys.has(primaryKey) &&
+      favModalState.collapsedKeys.size === 0
+    ) {
+      favModalState.autoCollapsedPrimaryKeys.add(primaryKey);
+      const previewGroups = groupAirings(
+        sortAirings(filteredAirings, favModalState.sortLevels, getCurrentLang()),
+        primaryKey,
+        getCurrentLang(),
+      );
+      previewGroups.slice(2).forEach((g) => favModalState.collapsedKeys.add(g.key));
+    }
     renderAiringGroups({
       container: content,
       activeHeaderEl: activeDayEl,

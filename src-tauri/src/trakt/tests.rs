@@ -20,6 +20,7 @@ pub(crate) fn make_test_state(api_base: String, auth_base: String) -> AppState {
     run_migrations(&conn, None).unwrap();
     let trakt = TraktState::with_bases(&conn, api_base, auth_base);
     let http = crate::new_http_client_builder().build().unwrap();
+    let http_image = crate::build_image_http_client().unwrap();
     let http_epg = crate::new_http_client_builder().build().unwrap();
     AppState {
         data_dir: std::path::PathBuf::new(),
@@ -27,6 +28,7 @@ pub(crate) fn make_test_state(api_base: String, auth_base: String) -> AppState {
         epg_ro_db: crate::RoDbPool::default(),
         images_ro_db: None,
         http,
+        http_image,
         http_epg,
         trakt,
         tmdb: crate::TmdbRuntime::new(),

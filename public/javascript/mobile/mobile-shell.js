@@ -15,6 +15,9 @@ import {
   scrollToNow,
   jumpToTodayNow,
   setGridTimeStep,
+  getVisibleMinuteOfDay,
+  scrollToMinuteOfDay,
+  hasDesktopGridDataForCurrentSource,
 } from "../application/epg.js";
 import { openFavoritesModal } from "../application/favorites.js";
 import {
@@ -22,16 +25,25 @@ import {
   editActiveChannel,
   getActiveMobileChannel,
   getMobileSearchQuery,
+  getMobileVisibleMinuteOfDay,
   openMobileChannelPicker,
   renderMobileEPG,
   resetMobileEpgView,
   runMobileSearch,
+  scrollMobileToMinuteOfDay,
   setMobileSearchQuery,
   switchMobileChannel,
   syncMobileBottomBarVisibility,
   syncMobileDateSelectFromDesktop,
   toggleActiveChannelFavorite,
 } from "./mobile-epg.js";
+import {
+  initMobileViewport,
+  applyAndroidGridSizing,
+  getEffectiveAndroidGridCols,
+  setAndroidGridCols,
+  isAndroidMultiViewMode,
+} from "./mobile-viewport.js";
 import {
   closeMobileChannelSheet,
   isMobileChannelSheetOpen,
@@ -68,6 +80,16 @@ function buildMobileShellDom() {
         <option value="10">10p</option>
         <option value="5">5p</option>
       </select>
+      <select id="mobileColsSelect" class="mobile-cols-select" aria-label="${escapeHtml(t("mobile_grid_cols_aria"))}" data-i18n-aria-label="mobile_grid_cols_aria">
+        <option value="1">1</option>
+        <option value="2">2</option>
+        <option value="3" selected>3</option>
+        <option value="4">4</option>
+        <option value="5">5</option>
+      </select>
+      <button type="button" class="btn mobile-icon-btn mobile-layout-toggle-btn" id="mobileLayoutToggleBtn" aria-label="${escapeHtml(t("mobile_layout_toggle_title"))}" data-i18n-aria-label="mobile_layout_toggle_title" title="${escapeHtml(t("mobile_layout_toggle_title"))}" data-i18n-title="mobile_layout_toggle_title">
+        ${iconHtml("layout-rows", 16)}
+      </button>
       <button type="button" class="btn mobile-icon-btn" id="mobileAllFavBtn" aria-label="${escapeHtml(t("favorites_heading"))}" data-i18n-aria-label="favorites_heading">
         <span id="mobileAllFavIcon">${iconHtml("star", 16)}</span>
       </button>
@@ -239,6 +261,7 @@ export function syncMobileNavState() {
   document
     .getElementById("mobileNavSettingsBtn")
     ?.classList.toggle("active", !!settingsOpen);
+  document.body.classList.toggle("android-search-mode", !!searchOpen);
 
   document
     .getElementById("mobileTraktSubbar")
@@ -322,6 +345,7 @@ export function clearAndCloseMobileSearch() {
   searchInputCtrl?.clear();
   setMobileSearchQuery("");
   document.getElementById("mobileSearchRow")?.classList.add("u-hidden");
+  document.body.classList.remove("android-search-mode");
   syncMobileBottomBarVisibility();
   syncMobileNavState();
   renderMobileEPG();
@@ -350,10 +374,100 @@ function closeTransientMobileOverlays({ keepFavorites = false, keepSettings = fa
   }
 }
 
+export function syncMobileMultiViewControls() {
+  if (!isAndroid()) return;
+  const multi = isAndroidMultiViewMode();
+  const isHoriz = state.currentLayout === "horizontal";
+  const layoutBtn = document.getElementById("mobileLayoutToggleBtn");
+  if (layoutBtn) {
+    layoutBtn.innerHTML = iconHtml(isHoriz ? "layout-columns" : "layout-rows", 16);
+    layoutBtn.classList.toggle("active", isHoriz);
+  }
+  const colsSel = document.getElementById("mobileColsSelect");
+  if (colsSel) {
+    colsSel.classList.toggle("u-hidden", !multi || isHoriz);
+    colsSel.value = String(getEffectiveAndroidGridCols());
+  }
+}
+
 export function initMobileShell() {
   if (!isAndroid()) return;
   buildMobileShellDom();
   bindMobileEpgGestures();
+
+  // Layout toggle (hidden in phone portrait via CSS)
+  const mobileLayoutToggleBtn = document.getElementById("mobileLayoutToggleBtn");
+  if (mobileLayoutToggleBtn) {
+    mobileLayoutToggleBtn.onclick = async () => {
+      const prevMin = getVisibleMinuteOfDay();
+      state.currentLayout =
+        state.currentLayout === "horizontal" ? "vertical" : "horizontal";
+      await invoke("set_setting", {
+        key: "view_layout",
+        value: state.currentLayout,
+      }).catch(() => {});
+      syncMobileMultiViewControls();
+      applyAndroidGridSizing();
+      renderEPG();
+      if (prevMin !== null) {
+        scrollToMinuteOfDay(prevMin);
+      } else {
+        scrollToNow();
+      }
+    };
+  }
+
+  // Column count selector (1–5 columns in multi-view vertical mode)
+  const mobileColsSelect = document.getElementById("mobileColsSelect");
+  if (mobileColsSelect) {
+    mobileColsSelect.value = String(getEffectiveAndroidGridCols());
+    mobileColsSelect.onchange = async (e) => {
+      const prevMin = getVisibleMinuteOfDay();
+      await setAndroidGridCols(e.target.value);
+      renderEPG();
+      if (prevMin !== null) {
+        scrollToMinuteOfDay(prevMin);
+      }
+    };
+  }
+
+  initMobileViewport({
+    onModeChange: async (prevMode, nextMode) => {
+      const wasSingle = prevMode === "phone-portrait";
+      const isSingle = nextMode === "phone-portrait";
+      const savedMin = wasSingle ? getMobileVisibleMinuteOfDay() : getVisibleMinuteOfDay();
+
+      applyAndroidGridSizing();
+      syncMobileMultiViewControls();
+
+      if (state.currentSourceId && state.sources.length > 0) {
+        if (!isSingle && !hasDesktopGridDataForCurrentSource()) {
+          await fetchEPG();
+        } else if (wasSingle !== isSingle) {
+          await fetchEPG();
+        } else {
+          renderEPG();
+        }
+        if (savedMin !== null && savedMin >= 1) {
+          if (isSingle) scrollMobileToMinuteOfDay(savedMin);
+          else scrollToMinuteOfDay(savedMin);
+        } else {
+          scrollToNow();
+        }
+      }
+    },
+    onResize: () => {
+      syncMobileMultiViewControls();
+      if (isAndroidMultiViewMode() && state.currentSourceId && state.sources.length > 0) {
+        const savedMin = getVisibleMinuteOfDay();
+        renderEPG();
+        if (savedMin !== null) {
+          scrollToMinuteOfDay(savedMin);
+        }
+      }
+    },
+  });
+  syncMobileMultiViewControls();
 
   // Source select
   const mobileSourceSel = document.getElementById("mobileSourceSelect");

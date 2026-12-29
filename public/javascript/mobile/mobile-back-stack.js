@@ -52,6 +52,10 @@ export function createBackHandler({
       clickButton("updateModalClose");
       return true;
     }
+    if (isOverlayActive("diagLogModalOverlay")) {
+      clickButton("diagLogModalClose");
+      return true;
+    }
 
     // 2. Poster Lightbox (M4)
     if (isOverlayActive("mobileLightboxOverlay")) {

@@ -35,6 +35,62 @@ export async function readImportedText({ safRead, mimeTypes = [] }) {
   };
 }
 
+export function base64ToUint8Array(b64) {
+  const clean = String(b64 || "").replace(/\s+/g, "");
+  const binStr = atob(clean);
+  const len = binStr.length;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = binStr.charCodeAt(i);
+  }
+  return out;
+}
+
+export function uint8ArrayToBase64(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const CHUNK = 0x8000;
+  let bin = "";
+  for (let i = 0; i < u8.length; i += CHUNK) {
+    const sub = u8.subarray(i, Math.min(i + CHUNK, u8.length));
+    bin += String.fromCharCode(...sub);
+  }
+  return btoa(bin);
+}
+
+export async function saveExportedBinary({
+  isAndroidPlatform,
+  fileName,
+  mimeType,
+  dataB64,
+  safSaveBinary,
+  desktopDownloadBinary,
+}) {
+  if (isAndroidPlatform) {
+    const res = await safSaveBinary?.(fileName, mimeType, dataB64);
+    return {
+      saved: !!res?.saved,
+      cancelled: !!res?.cancelled,
+    };
+  }
+  desktopDownloadBinary?.(fileName, mimeType, base64ToUint8Array(dataB64));
+  return {
+    saved: true,
+    cancelled: false,
+  };
+}
+
+export async function readImportedBinary({ safReadBinary, mimeTypes = [] }) {
+  const res = await safReadBinary?.(mimeTypes);
+  if (!res || res.cancelled || typeof res.dataB64 !== "string") {
+    return { cancelled: true };
+  }
+  return {
+    cancelled: false,
+    dataB64: res.dataB64,
+    name: res.name || "",
+  };
+}
+
 function isProtectedSettingKey(key) {
   return (
     key === "tmdb_api_key" ||

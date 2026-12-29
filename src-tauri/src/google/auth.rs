@@ -93,6 +93,9 @@ pub fn get_google_client_credentials(
         })
         .ok_or_else(|| "GOOGLE_NOT_CONFIGURED".to_string())?;
 
+    // Note: For Google "Desktop app" (installed) OAuth clients, the client secret embedded via
+    // option_env!("GOOGLE_CLIENT_SECRET") is not a confidential secret; PKCE + loopback protect
+    // the auth flow. Ensure Cloud Console grants only minimal scopes and monitor usage quotas.
     let client_secret = custom_secret
         .or_else(|| {
             option_env!("GOOGLE_CLIENT_SECRET")

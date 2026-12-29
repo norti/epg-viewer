@@ -8,7 +8,8 @@ use crate::{
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-const DRIVE_FILE_NAME: &str = "epg_viewer_sync.json";
+const DRIVE_FILE_NAME: &str = "epg_viewer_sync.zip";
+const LEGACY_DRIVE_FILE_NAME: &str = "epg_viewer_sync.json";
 const DRIVE_SPACES: &str = "appDataFolder";
 pub(crate) const CURRENT_SYNC_SCHEMA_VERSION: u32 = 1;
 
@@ -27,6 +28,8 @@ pub(crate) struct SyncPayload {
 pub struct DriveFileMeta {
     pub id: String,
     pub modified_time: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 fn get_sync_state(conn: &Connection, key: &str) -> Option<String> {
@@ -53,9 +56,9 @@ fn clear_cached_drive_file_id(conn: &Connection) {
 pub(crate) fn build_sync_payload_from_conn(conn: &Connection) -> Result<SyncPayload, String> {
     let backup = export_settings_from_conn(conn)?;
     #[cfg(target_os = "android")]
-    let client_name = "EPG-Viewer-Android".to_string();
+    let client_name = "EPG Viewer (Android)".to_string();
     #[cfg(not(target_os = "android"))]
-    let client_name = "EPG-Viewer-Desktop".to_string();
+    let client_name = "EPG Viewer (Desktop)".to_string();
     Ok(SyncPayload {
         sync_schema_version: CURRENT_SYNC_SCHEMA_VERSION,
         timestamp: now_iso_utc(),
@@ -73,55 +76,64 @@ pub(crate) async fn build_sync_payload(state: &AppState) -> Result<SyncPayload, 
 pub async fn fetch_remote_file_meta(state: &AppState) -> Result<Option<DriveFileMeta>, String> {
     let mut token = ensure_valid_google_token(state).await?;
 
-    for attempt in 0..2 {
-        let resp = state
-            .google
-            .client
-            .get("https://www.googleapis.com/drive/v3/files")
-            .bearer_auth(token.as_str())
-            .query(&[
-                ("spaces", DRIVE_SPACES),
-                ("q", &format!("name='{DRIVE_FILE_NAME}' and trashed=false")),
-                ("fields", "files(id,name,modifiedTime)"),
-                ("orderBy", "modifiedTime desc"),
-                ("pageSize", "1"),
-            ])
-            .send()
-            .await
-            .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?;
+    for target_name in [DRIVE_FILE_NAME, LEGACY_DRIVE_FILE_NAME] {
+        for attempt in 0..2 {
+            let resp = state
+                .google
+                .client
+                .get("https://www.googleapis.com/drive/v3/files")
+                .bearer_auth(token.as_str())
+                .query(&[
+                    ("spaces", DRIVE_SPACES),
+                    ("q", &format!("name='{target_name}' and trashed=false")),
+                    ("fields", "files(id,name,modifiedTime)"),
+                    ("orderBy", "modifiedTime desc"),
+                    ("pageSize", "1"),
+                ])
+                .send()
+                .await
+                .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?;
 
-        let status = resp.status().as_u16();
-        if status == 401 && attempt == 0 {
-            token = force_refresh_google_token(state, token.as_str()).await?;
-            continue;
-        }
-        if !resp.status().is_success() {
-            return Err(match status {
-                401 => "GOOGLE_SESSION_EXPIRED".to_string(),
-                _ => format!("Drive keresés sikertelen ({status})"),
-            });
-        }
+            let status = resp.status().as_u16();
+            if status == 401 && attempt == 0 {
+                token = force_refresh_google_token(state, token.as_str()).await?;
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(match status {
+                    401 => "GOOGLE_SESSION_EXPIRED".to_string(),
+                    _ => format!("Drive keresés sikertelen ({status})"),
+                });
+            }
 
-        let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-        let meta = body["files"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|f| {
-                Some(DriveFileMeta {
-                    id: f["id"].as_str()?.to_string(),
-                    modified_time: f["modifiedTime"].as_str().map(str::to_string),
-                })
-            });
+            let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let meta = body["files"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|f| {
+                    Some(DriveFileMeta {
+                        id: f["id"].as_str()?.to_string(),
+                        modified_time: f["modifiedTime"].as_str().map(str::to_string),
+                        name: f["name"].as_str().map(str::to_string),
+                    })
+                });
 
-        let conn = state.db.lock().await;
-        match &meta {
-            Some(m) => set_sync_state(&conn, "drive_file_id", &m.id),
-            None => clear_cached_drive_file_id(&conn),
+            if let Some(m) = meta {
+                let conn = state.db.lock().await;
+                if m.name.as_deref() == Some(DRIVE_FILE_NAME) {
+                    set_sync_state(&conn, "drive_file_id", &m.id);
+                } else {
+                    clear_cached_drive_file_id(&conn);
+                }
+                return Ok(Some(m));
+            }
+            break;
         }
-        return Ok(meta);
     }
 
-    Err("GOOGLE_SESSION_EXPIRED".to_string())
+    let conn = state.db.lock().await;
+    clear_cached_drive_file_id(&conn);
+    Ok(None)
 }
 
 pub(crate) fn check_drive_write_conflict(
@@ -153,7 +165,7 @@ pub async fn save_to_drive_with_options(
     let _sync_guard = state.google.sync_lock.lock().await;
     let mut token = ensure_valid_google_token(state).await?;
 
-    let existing_id = if !force_overwrite {
+    let existing_zip_id = if !force_overwrite {
         let remote = fetch_remote_file_meta(state).await?;
         let local_last_modified = {
             let conn = state.db.lock().await;
@@ -164,7 +176,9 @@ pub async fn save_to_drive_with_options(
             remote.as_ref(),
             force_overwrite,
         )?;
-        remote.map(|m| m.id)
+        remote
+            .filter(|m| m.name.as_deref() == Some(DRIVE_FILE_NAME))
+            .map(|m| m.id)
     } else {
         let cached_id = {
             let conn = state.db.lock().await;
@@ -172,14 +186,18 @@ pub async fn save_to_drive_with_options(
         };
         match cached_id {
             Some(id) => Some(id),
-            None => fetch_remote_file_meta(state).await?.map(|m| m.id),
+            None => fetch_remote_file_meta(state)
+                .await?
+                .filter(|m| m.name.as_deref() == Some(DRIVE_FILE_NAME))
+                .map(|m| m.id),
         }
     };
 
     let payload = build_sync_payload(state).await?;
     let json_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let zip_bytes = crate::zip_io::write_single_file_zip(LEGACY_DRIVE_FILE_NAME, &json_bytes)?;
 
-    let meta = match existing_id {
+    let meta = match existing_zip_id {
         Some(id) => {
             let mut updated: Option<DriveFileMeta> = None;
             for attempt in 0..2 {
@@ -190,9 +208,9 @@ pub async fn save_to_drive_with_options(
                         "https://www.googleapis.com/upload/drive/v3/files/{id}"
                     ))
                     .bearer_auth(token.as_str())
-                    .query(&[("uploadType", "media"), ("fields", "id,modifiedTime")])
-                    .header("Content-Type", "application/json")
-                    .body(json_bytes.clone())
+                    .query(&[("uploadType", "media"), ("fields", "id,name,modifiedTime")])
+                    .header("Content-Type", "application/zip")
+                    .body(zip_bytes.clone())
                     .send()
                     .await
                     .map_err(|e| format!("GOOGLE_OFFLINE: {e}"))?;
@@ -207,7 +225,7 @@ pub async fn save_to_drive_with_options(
                         let conn = state.db.lock().await;
                         clear_cached_drive_file_id(&conn);
                     }
-                    updated = Some(create_drive_file(state, token.as_str(), json_bytes.clone()).await?);
+                    updated = Some(create_drive_file(state, token.as_str(), zip_bytes.clone()).await?);
                     break;
                 }
                 if !resp.status().is_success() {
@@ -220,12 +238,13 @@ pub async fn save_to_drive_with_options(
                 updated = Some(DriveFileMeta {
                     id: body["id"].as_str().unwrap_or(&id).to_string(),
                     modified_time: body["modifiedTime"].as_str().map(str::to_string),
+                    name: body["name"].as_str().map(str::to_string).or_else(|| Some(DRIVE_FILE_NAME.to_string())),
                 });
                 break;
             }
             updated.ok_or_else(|| "GOOGLE_SESSION_EXPIRED".to_string())?
         }
-        None => create_drive_file(state, token.as_str(), json_bytes).await?,
+        None => create_drive_file(state, token.as_str(), zip_bytes).await?,
     };
 
     let saved_at = now_iso_utc();
@@ -244,14 +263,14 @@ pub async fn save_to_drive_with_options(
 async fn create_drive_file(
     state: &AppState,
     token: &str,
-    json_bytes: Vec<u8>,
+    zip_bytes: Vec<u8>,
 ) -> Result<DriveFileMeta, String> {
     use reqwest::multipart;
 
     let metadata = serde_json::json!({
         "name": DRIVE_FILE_NAME,
         "parents": [DRIVE_SPACES],
-        "mimeType": "application/json"
+        "mimeType": "application/zip"
     });
 
     let form = multipart::Form::new()
@@ -263,8 +282,8 @@ async fn create_drive_file(
         )
         .part(
             "media",
-            multipart::Part::bytes(json_bytes)
-                .mime_str("application/json")
+            multipart::Part::bytes(zip_bytes)
+                .mime_str("application/zip")
                 .map_err(|e| e.to_string())?,
         );
 
@@ -273,7 +292,7 @@ async fn create_drive_file(
         .client
         .post("https://www.googleapis.com/upload/drive/v3/files")
         .bearer_auth(token)
-        .query(&[("uploadType", "multipart"), ("fields", "id,modifiedTime")])
+        .query(&[("uploadType", "multipart"), ("fields", "id,name,modifiedTime")])
         .multipart(form)
         .send()
         .await
@@ -293,8 +312,12 @@ async fn create_drive_file(
         .ok_or_else(|| "Hiányzó fájl ID a Drive válaszból".to_string())?
         .to_string();
     let modified_time = body["modifiedTime"].as_str().map(str::to_string);
+    let name = body["name"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| Some(DRIVE_FILE_NAME.to_string()));
 
-    Ok(DriveFileMeta { id, modified_time })
+    Ok(DriveFileMeta { id, modified_time, name })
 }
 
 pub(crate) async fn load_and_stage_from_drive(state: &AppState) -> Result<SyncPayload, String> {
@@ -330,7 +353,14 @@ pub(crate) async fn load_and_stage_from_drive(state: &AppState) -> Result<SyncPa
             return Err(format!("Drive letöltés sikertelen ({status})"));
         }
 
-        let payload: SyncPayload = resp.json().await.map_err(|e| e.to_string())?;
+        let raw_bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        let json_bytes = crate::zip_io::read_single_file_zip(
+            &raw_bytes,
+            &[LEGACY_DRIVE_FILE_NAME],
+            crate::zip_io::MAX_BACKUP_UNCOMPRESSED_BYTES,
+        )?;
+        let payload: SyncPayload =
+            serde_json::from_slice(&json_bytes).map_err(|e| e.to_string())?;
         if payload.sync_schema_version > CURRENT_SYNC_SCHEMA_VERSION {
             return Err(format!(
                 "A felhős mentés verziója ({}) újabb az alkalmazásnál ({}). Frissítse az alkalmazást.",

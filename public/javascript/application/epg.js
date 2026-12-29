@@ -6,6 +6,7 @@ import {
   HORIZONTAL_SCALE_MAP,
 } from "./state.js";
 import { isAndroid } from "./platform.js";
+import { isAndroidSingleColumnMode } from "../mobile/mobile-viewport.js";
 import {
   fetchMobileEPG,
   renderMobileEPG,
@@ -444,7 +445,7 @@ async function ensureDayActiveChannels(sourceId, dateStr) {
 }
 
 export async function fetchEPG(options = {}) {
-  if (isAndroid()) {
+  if (isAndroidSingleColumnMode()) {
     return fetchMobileEPG(options);
   }
   const gen = ++epgFetchGen;
@@ -2022,7 +2023,7 @@ function getFilteredVisibleChannels(filterText) {
 }
 
 export function renderEPG(options = {}) {
-  if (isAndroid()) {
+  if (isAndroidSingleColumnMode()) {
     renderMobileEPG();
     return;
   }
@@ -2382,7 +2383,7 @@ function handleSearchInputChange(rawValue) {
 }
 
 export async function jumpToEpgAiring(airing) {
-  if (isAndroid()) {
+  if (isAndroidSingleColumnMode()) {
     return jumpMobileToEpgAiring(airing);
   }
   if (!airing || !airing.sourceId || !airing.channelId) return;
@@ -2542,7 +2543,7 @@ export async function refreshEpgAfterWatchlistChange({ rerender = true } = {}) {
   singleChannelProgCache.clear();
   inflightChunks.clear();
 
-  if (isAndroid()) {
+  if (isAndroidSingleColumnMode()) {
     await refreshMobileEpgAfterWatchlistChange({ rerender });
     return;
   }
@@ -2589,7 +2590,7 @@ export function refreshMountedChannelHeader(channel) {
 }
 
 export function refreshMountedFavoriteStates(title = null, favKey = null) {
-  if (isAndroid()) {
+  if (isAndroidSingleColumnMode()) {
     refreshMobileFavoriteStates(title, favKey);
     return;
   }
@@ -2620,7 +2621,7 @@ export function refreshMountedFavoriteStates(title = null, favKey = null) {
 
 export function refreshMountedCalendarBadge(epgKey, added) {
   if (!epgKey) return;
-  if (isAndroid()) {
+  if (isAndroidSingleColumnMode()) {
     refreshMobileCalendarBadge(epgKey, added);
     return;
   }
@@ -2779,8 +2780,52 @@ export function renderNowLine() {
   }
 }
 
+export function hasDesktopGridDataForCurrentSource() {
+  return Boolean(
+    state.epgData &&
+      Array.isArray(state.epgData.channels) &&
+      state.epgData.channels.length > 0 &&
+      state.currentSourceId &&
+      sourceMetaCache.has(state.currentSourceId),
+  );
+}
+
+export function getVisibleMinuteOfDay() {
+  const viewport = document.getElementById("epgViewport");
+  if (!viewport) return null;
+  if (state.currentLayout === "horizontal") {
+    const scale = getEffectiveMinuteScale();
+    if (!scale) return null;
+    const anchorPx = viewport.scrollLeft + Math.min(200, (viewport.clientWidth || 0) * 0.25);
+    return Math.max(0, Math.min(1439, anchorPx / scale));
+  }
+  const scale = state.currentMinuteHeight || 2;
+  const anchorPx = viewport.scrollTop + Math.min(160, (viewport.clientHeight || 0) * 0.25);
+  return Math.max(0, Math.min(1439, anchorPx / scale));
+}
+
+export function scrollToMinuteOfDay(minute) {
+  const viewport = document.getElementById("epgViewport");
+  if (!viewport || !Number.isFinite(minute)) return;
+  requestAnimationFrame(() => {
+    if (state.currentLayout === "horizontal") {
+      const scale = getEffectiveMinuteScale();
+      viewport.scrollLeft = Math.max(
+        0,
+        minute * scale - Math.min(200, (viewport.clientWidth || 0) * 0.25),
+      );
+    } else {
+      const scale = state.currentMinuteHeight || 2;
+      viewport.scrollTop = Math.max(
+        0,
+        minute * scale - Math.min(160, (viewport.clientHeight || 0) * 0.25),
+      );
+    }
+  });
+}
+
 export function scrollToNow() {
-  if (isAndroid()) {
+  if (isAndroidSingleColumnMode()) {
     scrollMobileToNow();
     return;
   }
@@ -2857,8 +2902,8 @@ function getEffectiveMinuteScale() {
 }
 
 function setupViewportPan() {
-  if (isAndroid()) return;
   const viewport = document.getElementById("epgViewport");
+  if (!viewport) return;
   let isPanning = false;
   let hasDragged = false;
   let panStartX = 0;
@@ -2878,6 +2923,7 @@ function setupViewportPan() {
   };
 
   viewport.addEventListener("pointerdown", (e) => {
+    if (isAndroid() && e.pointerType !== "mouse") return;
     if (e.button !== 0) return;
 
     if (

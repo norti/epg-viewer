@@ -137,6 +137,7 @@ pub struct AppState {
     pub epg_ro_db: RoDbPool,
     pub images_ro_db: Option<std::sync::Arc<std::sync::Mutex<Option<Connection>>>>,
     pub http: reqwest::Client,
+    pub http_image: reqwest::Client,
     pub http_epg: reqwest::Client,
     pub trakt: trakt::TraktState,
     pub tmdb: TmdbRuntime,
@@ -608,6 +609,7 @@ pub(crate) fn checkpoint_wal_truncate(conn: &Connection) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn checkpoint_wal_passive(conn: &Connection) {
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     if is_images_db_attached(conn) {
@@ -740,6 +742,27 @@ pub(crate) fn available_disk_bytes(path: &std::path::Path) -> Option<u64> {
     }
 }
 
+pub(crate) fn cleanup_obsolete_migration_backups(data_dir: &std::path::Path) -> usize {
+    let db_path = data_dir.join("epg.db");
+    let current_ver: i64 = Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .and_then(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
+    .unwrap_or(0);
+    if current_ver < crate::migrations::latest_schema_version() as i64 {
+        return 0;
+    }
+    let mut removed = 0usize;
+    for suffix in ["epg.db.bak-v1", "epg.db.bak-v4"] {
+        let candidate = data_dir.join(suffix);
+        if candidate.is_file() && fs::remove_file(&candidate).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub(crate) fn maintain_database_inner(
     conn: &Connection,
     epg_path: Option<&std::path::Path>,
@@ -814,6 +837,12 @@ pub(crate) fn maintain_database_inner(
     }
     checkpoint_wal_truncate(conn);
     let _ = conn.execute("PRAGMA optimize", []);
+
+    if let Some(epg_file) = epg_path {
+        if let Some(dir) = epg_file.parent() {
+            let _ = cleanup_obsolete_migration_backups(dir);
+        }
+    }
 
     let after_bytes = sqlite_db_bytes(conn, "main", epg_path).saturating_add(if has_images {
         sqlite_db_bytes(conn, "images_db", images_path)

@@ -92,6 +92,33 @@ impl<R: Runtime> EpgAndroidBridge<R> {
             .map_err(|e| e.to_string())
     }
 
+    pub fn saf_save_binary_file(
+        &self,
+        payload: SafSaveBinaryFileRequest,
+    ) -> Result<SafSaveTextFileResponse, String> {
+        self.0
+            .run_mobile_plugin("safSaveBinaryFile", payload)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn saf_read_binary_file(
+        &self,
+        payload: SafReadTextFileRequest,
+    ) -> Result<SafReadBinaryFileResponse, String> {
+        self.0
+            .run_mobile_plugin("safReadBinaryFile", payload)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn share_binary_file(
+        &self,
+        payload: ShareBinaryFileRequest,
+    ) -> Result<ShareTextFileResponse, String> {
+        self.0
+            .run_mobile_plugin("shareBinaryFile", payload)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn configure_system_bars(
         &self,
         payload: ConfigureSystemBarsRequest,

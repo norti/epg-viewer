@@ -21,14 +21,18 @@ class SafFileHandler {
         }
     }
 
-    fun writeTextToUri(activity: Activity, uri: Uri, content: String) {
-        val stream = activity.contentResolver.openOutputStream(uri, "wt")
-            ?: activity.contentResolver.openOutputStream(uri, "w")
+    fun writeBytesToUri(activity: Activity, uri: Uri, bytes: ByteArray) {
+        val stream = activity.contentResolver.openOutputStream(uri, "w")
+            ?: activity.contentResolver.openOutputStream(uri, "wt")
             ?: throw IllegalStateException("Nem sikerült megnyitni a célfájlt írásra.")
         stream.use { out ->
-            out.write(content.toByteArray(StandardCharsets.UTF_8))
+            out.write(bytes)
             out.flush()
         }
+    }
+
+    fun writeTextToUri(activity: Activity, uri: Uri, content: String) {
+        writeBytesToUri(activity, uri, content.toByteArray(StandardCharsets.UTF_8))
     }
 
     fun createOpenIntent(mimeTypes: List<String>): Intent {
@@ -46,7 +50,7 @@ class SafFileHandler {
         }
     }
 
-    fun readTextFromUri(activity: Activity, uri: Uri): Pair<String, String?> {
+    fun readBytesFromUri(activity: Activity, uri: Uri): Pair<ByteArray, String?> {
         val reportedSize = queryFileSize(activity, uri)
         if (reportedSize != null && reportedSize > MAX_SAF_READ_BYTES) {
             throw IllegalStateException("ERR_SAF_FILE_TOO_LARGE")
@@ -68,8 +72,13 @@ class SafFileHandler {
             out.toByteArray()
         } ?: throw IllegalStateException("Nem sikerült megnyitni a kiválasztott fájlt.")
 
-        val content = String(bytes, StandardCharsets.UTF_8)
         val name = queryDisplayName(activity, uri)
+        return Pair(bytes, name)
+    }
+
+    fun readTextFromUri(activity: Activity, uri: Uri): Pair<String, String?> {
+        val (bytes, name) = readBytesFromUri(activity, uri)
+        val content = String(bytes, StandardCharsets.UTF_8)
         return Pair(content, name)
     }
 
@@ -84,13 +93,13 @@ class SafFileHandler {
         }
     }
 
-    fun shareTextFile(activity: Activity, fileName: String, mimeType: String, content: String) {
+    fun shareBinaryFile(activity: Activity, fileName: String, mimeType: String, bytes: ByteArray) {
         // Only prune exports older than 1 hour so active Intent.ACTION_SEND FileProvider shares are never broken.
         cleanupExportsDir(activity, SHARE_EXPORT_RETENTION_MS)
         val safeName = sanitizeFileName(fileName)
         val exportDir = File(activity.cacheDir, "exports").apply { mkdirs() }
         val targetFile = File(exportDir, safeName)
-        targetFile.writeText(content, StandardCharsets.UTF_8)
+        targetFile.writeBytes(bytes)
 
         val uri = FileProvider.getUriForFile(
             activity,
@@ -99,7 +108,7 @@ class SafFileHandler {
         )
 
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = mimeType.ifBlank { "text/plain" }
+            type = mimeType.ifBlank { "application/octet-stream" }
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, safeName)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -108,6 +117,15 @@ class SafFileHandler {
         activity.runOnUiThread {
             activity.startActivity(chooser)
         }
+    }
+
+    fun shareTextFile(activity: Activity, fileName: String, mimeType: String, content: String) {
+        shareBinaryFile(
+            activity,
+            fileName,
+            mimeType.ifBlank { "text/plain" },
+            content.toByteArray(StandardCharsets.UTF_8)
+        )
     }
 
     private fun queryFileSize(activity: Activity, uri: Uri): Long? {

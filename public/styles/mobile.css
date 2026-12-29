@@ -211,18 +211,23 @@ body.platform-android .mobile-channel-picker-btn:active {
 }
 
 body.platform-android .mobile-channel-bar-logo {
-  width: 32px;
-  height: 28px;
-  flex: 0 0 32px;
+  width: 38px;
+  height: 30px;
+  flex: 0 0 38px;
   display: flex;
   align-items: center;
   justify-content: center;
   color: var(--text-dim);
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 body.platform-android .mobile-channel-bar-img {
-  max-width: 32px;
-  max-height: 26px;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  display: block;
   object-fit: contain;
 }
 
@@ -735,17 +740,22 @@ body.platform-android .mobile-search-card-meta {
 }
 
 body.platform-android .mobile-search-ch-logo {
-  width: 20px;
-  height: 18px;
-  flex: 0 0 20px;
+  width: 26px;
+  height: 22px;
+  flex: 0 0 26px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 body.platform-android .mobile-search-ch-img {
-  max-width: 20px;
-  max-height: 18px;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  display: block;
   object-fit: contain;
 }
 
@@ -919,18 +929,23 @@ body.platform-android .mobile-channel-row.active {
 }
 
 body.platform-android .mobile-channel-row-logo {
-  width: 36px;
-  height: 30px;
-  flex: 0 0 36px;
+  width: 44px;
+  height: 34px;
+  flex: 0 0 44px;
   display: flex;
   align-items: center;
   justify-content: center;
   color: var(--text-dim);
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 body.platform-android .mobile-channel-row-img {
-  max-width: 36px;
-  max-height: 28px;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  display: block;
   object-fit: contain;
 }
 
@@ -2324,7 +2339,7 @@ body.platform-android .settings-sidebar {
   scrollbar-width: none;
   border-right: none;
   border-bottom: none;
-  padding: 8px 10px;
+  padding: 8px 26px;
   gap: 6px;
   -webkit-overflow-scrolling: touch;
   box-sizing: border-box;
@@ -2334,7 +2349,7 @@ body.platform-android .settings-tabs-scroll-indicator {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 24px;
+  width: 28px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2345,12 +2360,12 @@ body.platform-android .settings-tabs-scroll-indicator {
 
 body.platform-android .settings-tabs-scroll-indicator--left {
   left: 0;
-  background: linear-gradient(to right, var(--bg-modal-header) 60%, transparent);
+  background: linear-gradient(to right, var(--bg-modal-header) 68%, transparent);
 }
 
 body.platform-android .settings-tabs-scroll-indicator--right {
   right: 0;
-  background: linear-gradient(to left, var(--bg-modal-header) 60%, transparent);
+  background: linear-gradient(to left, var(--bg-modal-header) 68%, transparent);
 }
 
 body.platform-android .settings-sidebar::-webkit-scrollbar {
@@ -2360,10 +2375,10 @@ body.platform-android .settings-sidebar::-webkit-scrollbar {
 body.platform-android .settings-nav-item {
   flex: 0 0 auto;
   white-space: nowrap;
-  min-height: 36px;
+  min-height: 40px;
   padding: 6px 12px;
   gap: 6px;
-  font-size: 12.5px;
+  font-size: 12px;
   border-radius: 999px;
   margin-top: 0 !important;
   box-sizing: border-box;
@@ -2736,7 +2751,30 @@ body.platform-android .channel-sort-actions .btn {
 }
 
 body.platform-android .channels-presets-row .btn {
-  min-height: 38px;
+  min-height: 44px;
+}
+
+body.platform-android .channels-presets-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+body.platform-android #saveChannelSortPresetBtn {
+  flex: 1 1 auto;
+  justify-content: center;
+  min-height: 44px;
+}
+
+body.platform-android #renameChannelSortPresetBtn,
+body.platform-android #deleteChannelSortPresetBtn {
+  flex: 0 0 44px;
+  width: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
 }
 
 body.platform-android .channel-filter-tabs {
@@ -2879,12 +2917,14 @@ body.platform-android .channel-logo-row .channel-edit-input-group {
 
 body.platform-android .channel-logo-row .channel-logo-input {
   flex: 1 1 0;
-  width: auto;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
-  height: 38px;
+  height: 40px;
   padding: 0 10px;
   font-size: 13.5px;
-  line-height: 38px;
+  line-height: 40px;
+  text-overflow: ellipsis;
   box-sizing: border-box;
 }
 
@@ -3273,4 +3313,288 @@ body.platform-android #updateInstallBtn {
   width: 100%;
   min-height: 44px;
   justify-content: center;
+}
+
+/* ============================================================================
+   Dark logo contrast plate on Android (no drop shadow)
+   ============================================================================ */
+body.platform-android .mobile-channel-bar-logo,
+body.platform-android .mobile-channel-row-logo {
+  background: var(--logo-plate-bg);
+  border: 1px solid var(--logo-plate-border);
+  border-radius: 4px;
+  padding: 3px 4px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+body.platform-android .mobile-search-ch-logo {
+  background: var(--logo-plate-bg);
+  border: 1px solid var(--logo-plate-border);
+  border-radius: 4px;
+  padding: 2px 3px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+/* ============================================================================
+   Live Audit UI/UX Fixes
+   ============================================================================ */
+body.platform-android .mobile-prog-fav-btn {
+  min-width: 40px;
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+body.platform-android #modalContent .modal-title {
+  background-color: var(--bg-card);
+  color: var(--text-primary);
+  border: 1px solid var(--border-card);
+}
+
+body.platform-android #modalFixBtn,
+body.platform-android #modalClose,
+body.platform-android #favoritesModalClose {
+  min-width: 40px;
+  min-height: 40px !important;
+}
+
+body.platform-android #modalCalendarTargetName {
+  text-align: center;
+  justify-content: center;
+  width: 100%;
+  margin-top: 4px;
+}
+
+body.platform-android #channelEditLogoInput {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  text-overflow: ellipsis;
+}
+
+body.platform-android .channel-edit-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body.platform-android .mobile-trakt-tab {
+  min-height: 40px;
+}
+
+body.platform-android .logos-control-actions .btn {
+  min-height: 44px;
+  justify-content: center;
+}
+
+body.platform-android #googleCalendarDropdownBtn,
+body.platform-android #googleCalendarRefreshBtn {
+  min-height: 44px;
+}
+
+body.platform-android .airing-sort-level-label,
+body.platform-android .fav-sort-level-label {
+  font-size: 12px;
+}
+
+body.platform-android .mobile-multiday-time,
+body.platform-android .mobile-time-label {
+  font-size: 12px;
+}
+
+body.platform-android #sourcesList .btn-icon-only {
+  min-width: 40px;
+  min-height: 40px;
+}
+
+body.platform-android #diagLogModalOverlay .diag-log-modal-card {
+  width: calc(100vw - 16px);
+  max-height: calc(100dvh - 24px);
+}
+
+body.platform-android #diagLogModalOverlay .custom-dialog-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+body.platform-android #diagLogModalOverlay .custom-dialog-actions .btn {
+  min-height: 44px;
+  justify-content: center;
+}
+
+/* ============================================================================
+   Multi-Device Responsive Views (Phone Portrait / Landscape / Tablet)
+   ============================================================================ */
+body.platform-android .mobile-layout-toggle-btn,
+body.platform-android .mobile-cols-select {
+  display: none;
+}
+
+body.platform-android.android-multi-view .mobile-layout-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 40px;
+  min-height: 36px;
+}
+
+body.platform-android.android-multi-view .mobile-cols-select:not(.u-hidden) {
+  display: inline-block;
+  min-width: 46px;
+  height: 36px;
+  padding: 0 6px;
+  font-size: 13px;
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-input);
+}
+
+body.platform-android.android-multi-view #mobileEpgStage,
+body.platform-android.android-multi-view #mobileChannelBar {
+  display: none !important;
+}
+
+body.platform-android.android-multi-view.android-search-mode #mobileEpgStage {
+  display: block !important;
+}
+
+body.platform-android.android-multi-view.android-search-mode #epgViewport {
+  display: none !important;
+}
+
+body.platform-android.android-multi-view #epgViewport {
+  display: block !important;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y;
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  box-sizing: border-box;
+}
+
+body.platform-android.android-multi-view .channel-header-item {
+  grid-template-columns: minmax(0, 1fr) auto !important;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+body.platform-android.android-multi-view .epg-grid.layout-horizontal .channel-row-header {
+  grid-template-columns: minmax(0, 1fr) auto !important;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+body.platform-android.android-multi-view .channel-header-item .channel-name-badge,
+body.platform-android.android-multi-view .channel-row-header .channel-name-badge {
+  min-width: 0;
+  overflow: hidden;
+}
+
+body.platform-android.android-multi-view .channel-header-item .channel-name-badge span,
+body.platform-android.android-multi-view .channel-row-header .channel-name-badge span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+body.platform-android.android-multi-view .channel-header-btns-row,
+body.platform-android.android-multi-view .channel-header-source-col {
+  min-width: 0;
+  overflow: hidden;
+}
+
+body.platform-android.android-multi-view .channel-row {
+  height: var(--channel-row-height, 72px);
+}
+
+/* Safe-area horizontal insets on all shells (landscape camera cutout support) */
+body.platform-android .mobile-top-bar {
+  padding-left: calc(env(safe-area-inset-left, 0px) + 10px);
+  padding-right: calc(env(safe-area-inset-right, 0px) + 10px);
+}
+
+body.platform-android .mobile-epg-stage,
+body.platform-android .mobile-epg-bottom-bar {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  box-sizing: border-box;
+}
+
+body.platform-android .mobile-bottom-nav {
+  padding-left: calc(env(safe-area-inset-left, 0px) + 4px);
+  padding-right: calc(env(safe-area-inset-right, 0px) + 4px);
+}
+
+/* Compact Phone Landscape Chrome (>= 70% vertical space reserved for EPG grid) */
+body.platform-android.android-phone-landscape .mobile-top-bar {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 2px);
+  padding-bottom: 2px;
+}
+
+body.platform-android.android-phone-landscape .mobile-top-row {
+  min-height: 36px;
+  gap: 6px;
+}
+
+body.platform-android.android-phone-landscape .mobile-source-select,
+body.platform-android.android-phone-landscape .mobile-view-select,
+body.platform-android.android-phone-landscape .mobile-cols-select,
+body.platform-android.android-phone-landscape .mobile-icon-btn {
+  height: 34px;
+  min-height: 34px;
+}
+
+body.platform-android.android-phone-landscape .mobile-epg-bottom-bar {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+body.platform-android.android-phone-landscape .mobile-date-row {
+  min-height: 34px;
+  gap: 6px;
+}
+
+body.platform-android.android-phone-landscape .mobile-date-select,
+body.platform-android.android-phone-landscape .mobile-now-btn {
+  height: 32px;
+  min-height: 32px;
+}
+
+body.platform-android.android-phone-landscape .mobile-bottom-nav {
+  height: calc(38px + env(safe-area-inset-bottom, 0px));
+  padding-top: 1px;
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 1px);
+}
+
+body.platform-android.android-phone-landscape .mobile-nav-item {
+  flex-direction: row;
+  gap: 5px;
+  padding: 2px 6px;
+}
+
+body.platform-android.android-phone-landscape .mobile-nav-label {
+  font-size: 11px;
+}
+
+body.platform-android.android-phone-landscape .mobile-top-bar {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 1px);
+  padding-bottom: 1px;
+}
+
+body.platform-android.android-phone-landscape .mobile-top-row {
+  min-height: 32px;
+  gap: 5px;
+}
+
+body.platform-android.android-phone-landscape .mobile-date-row {
+  min-height: 30px;
+  gap: 5px;
 }

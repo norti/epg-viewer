@@ -1,6 +1,6 @@
 /**
  * Trakt.tv műveleti ikonok – Tabler Icons alapú (MIT licenc)
- * Forrás: TODO/tabler-icons/outline/ és TODO/tabler-icons/filled/
+ * Forrás: Docs/tabler-icons/outline/ és Docs/tabler-icons/filled/
  */
 import { Icons } from '../utils/icons.js';
 

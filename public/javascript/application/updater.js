@@ -11,6 +11,7 @@ let lastCheckResultLang = null;
 let isCheckingUpdates = false;
 let isInstallingUpdate = false;
 let expandedPreviousVersions = new Set();
+let currentChangelogCollapsed = false;
 
 function normalizeVersionKey(raw) {
   return String(raw || "")
@@ -134,7 +135,32 @@ export function renderAboutChangelog(allReleases, currentVersion = currentAppVer
   const metaEl = document.getElementById("aboutChangelogMeta");
   const listEl = document.getElementById("aboutChangelogList");
   const prevContainer = document.getElementById("aboutPreviousChangelogs");
+  const currentWrapEl = document.getElementById("aboutCurrentRelease");
+  const currentToggleBtn = document.getElementById("aboutCurrentChangelogToggle");
+  const currentChevronEl = document.getElementById("aboutCurrentChangelogChevron");
   if (!metaEl || !listEl) return;
+
+  const syncCurrentCollapseUi = () => {
+    if (currentWrapEl) {
+      currentWrapEl.classList.toggle("is-collapsed", currentChangelogCollapsed);
+    }
+    if (currentToggleBtn) {
+      currentToggleBtn.setAttribute("aria-expanded", String(!currentChangelogCollapsed));
+    }
+    if (currentChevronEl) {
+      currentChevronEl.innerHTML = Icons.get(
+        currentChangelogCollapsed ? "chevron-right" : "chevron-down",
+        { size: 14 },
+      );
+    }
+  };
+  if (currentToggleBtn) {
+    currentToggleBtn.onclick = () => {
+      currentChangelogCollapsed = !currentChangelogCollapsed;
+      syncCurrentCollapseUi();
+    };
+  }
+  syncCurrentCollapseUi();
 
   listEl.innerHTML = "";
   if (prevContainer) {
@@ -291,6 +317,7 @@ export async function loadAboutTab({ preserveExpanded = false } = {}) {
   if (!hasTauri()) return;
   if (!preserveExpanded) {
     expandedPreviousVersions = new Set();
+    currentChangelogCollapsed = false;
   }
 
   try {

@@ -119,6 +119,9 @@ const sampleReleases = [
   const metaEl = makeMockElement("span");
   const listEl = makeMockElement("ul");
   const prevEl = makeMockElement("div");
+  const currentWrapEl = makeMockElement("div");
+  const currentToggleBtn = makeMockElement("button");
+  const currentChevronEl = makeMockElement("span");
   prevEl.classList.add("u-hidden");
 
   globalThis.document = {
@@ -127,6 +130,9 @@ const sampleReleases = [
       if (id === "aboutChangelogMeta") return metaEl;
       if (id === "aboutChangelogList") return listEl;
       if (id === "aboutPreviousChangelogs") return prevEl;
+      if (id === "aboutCurrentRelease") return currentWrapEl;
+      if (id === "aboutCurrentChangelogToggle") return currentToggleBtn;
+      if (id === "aboutCurrentChangelogChevron") return currentChevronEl;
       return null;
     },
   };
@@ -137,6 +143,16 @@ const sampleReleases = [
   assert.strictEqual(listEl.children.length, 2);
   assert.strictEqual(listEl.children[0].textContent, "Current item A");
   assert.strictEqual(prevEl.classList.contains("u-hidden"), false);
+
+  // Current release starts expanded and can be collapsed/re-expanded
+  assert.strictEqual(currentWrapEl.classList.contains("is-collapsed"), false);
+  assert.strictEqual(currentToggleBtn.getAttribute("aria-expanded"), "true");
+  currentToggleBtn.onclick();
+  assert.strictEqual(currentWrapEl.classList.contains("is-collapsed"), true);
+  assert.strictEqual(currentToggleBtn.getAttribute("aria-expanded"), "false");
+  currentToggleBtn.onclick();
+  assert.strictEqual(currentWrapEl.classList.contains("is-collapsed"), false);
+  assert.strictEqual(currentToggleBtn.getAttribute("aria-expanded"), "true");
 
   const prevItems = prevEl.querySelectorAll(".about-prev-release");
   assert.strictEqual(prevItems.length, 3);

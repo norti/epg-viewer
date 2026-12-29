@@ -335,6 +335,7 @@ fn test_phase2_google_deterministic_id_and_drive_conflict() {
     let remote = DriveFileMeta {
         id: "file_1".to_string(),
         modified_time: Some("2026-12-14T10:00:00Z".to_string()),
+        name: Some("epg_viewer_sync.zip".to_string()),
     };
     assert!(check_drive_write_conflict(Some("2026-12-14T10:00:00Z"), Some(&remote), false).is_ok());
     assert!(check_drive_write_conflict(None, Some(&remote), false)

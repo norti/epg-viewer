@@ -1,4 +1,4 @@
-import { state, invoke, hasTauri } from "./state.js";
+import { invoke, hasTauri } from "./state.js";
 
 let platformInfo = {
   os: "unknown",
@@ -45,7 +45,6 @@ export async function initPlatform() {
   if (platformInfo.isAndroid && typeof document !== "undefined") {
     document.documentElement?.classList.add("platform-android");
     document.body?.classList.add("platform-android");
-    state.currentLayout = "vertical";
     if (hasTauri()) {
       invoke("plugin:epg-android-bridge|configure_system_bars", {
         payload: { darkBgHex: "#181920" },
@@ -87,6 +86,24 @@ export async function safReadTextFile(mimeTypes = []) {
 export async function shareTextFile(fileName, mimeType, content) {
   return invoke("plugin:epg-android-bridge|share_text_file", {
     payload: { fileName, mimeType, content },
+  });
+}
+
+export async function safSaveBinaryFile(fileName, mimeType, dataB64) {
+  return invoke("plugin:epg-android-bridge|saf_save_binary_file", {
+    payload: { fileName, mimeType, dataB64 },
+  });
+}
+
+export async function safReadBinaryFile(mimeTypes = []) {
+  return invoke("plugin:epg-android-bridge|saf_read_binary_file", {
+    payload: { mimeTypes },
+  });
+}
+
+export async function shareBinaryFile(fileName, mimeType, dataB64) {
+  return invoke("plugin:epg-android-bridge|share_binary_file", {
+    payload: { fileName, mimeType, dataB64 },
   });
 }
 

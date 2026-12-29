@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-saf-save-binary-file"
+description = "Enables the saf_save_binary_file command without any pre-configured scope."
+commands.allow = ["saf_save_binary_file"]
+
+[[permission]]
+identifier = "deny-saf-save-binary-file"
+description = "Denies the saf_save_binary_file command without any pre-configured scope."
+commands.deny = ["saf_save_binary_file"]

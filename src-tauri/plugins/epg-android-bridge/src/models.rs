@@ -101,6 +101,30 @@ pub struct ShareTextFileResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SafSaveBinaryFileRequest {
+    pub file_name: String,
+    pub mime_type: String,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafReadBinaryFileResponse {
+    pub cancelled: bool,
+    pub data_b64: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareBinaryFileRequest {
+    pub file_name: String,
+    pub mime_type: String,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConfigureSystemBarsRequest {
     pub dark_bg_hex: Option<String>,
 }

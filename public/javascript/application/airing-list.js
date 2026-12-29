@@ -699,12 +699,20 @@ export function createCollapseAllButton({ onToggle }) {
   };
 }
 
+function hydrateGroupIfNeeded(groupDiv) {
+  if (!groupDiv || typeof groupDiv._lazyRender !== "function") return;
+  const fn = groupDiv._lazyRender;
+  groupDiv._lazyRender = null;
+  fn();
+}
+
 export function createCollapsibleGroupElement({
   groupKey,
   label,
   count,
   collapsedKeys,
   onToggleGroup,
+  lazyRender = null,
 }) {
   const isCollapsed = !!(collapsedKeys && collapsedKeys.has(groupKey));
 
@@ -726,8 +734,17 @@ export function createCollapsibleGroupElement({
   const itemsWrap = document.createElement("div");
   itemsWrap.className = "fav-day-items";
 
+  if (isCollapsed && typeof lazyRender === "function") {
+    groupDiv._lazyRender = () => lazyRender(itemsWrap);
+  } else if (typeof lazyRender === "function") {
+    lazyRender(itemsWrap);
+  }
+
   headerBtn.onclick = () => {
     const nowCollapsed = !groupDiv.classList.contains("is-collapsed");
+    if (!nowCollapsed) {
+      hydrateGroupIfNeeded(groupDiv);
+    }
     groupDiv.classList.toggle("is-collapsed", nowCollapsed);
     headerBtn.setAttribute("aria-expanded", String(!nowCollapsed));
     const chev = headerBtn.querySelector(".fav-day-chevron");
@@ -768,6 +785,9 @@ export function setAllGroupsCollapsed(container, collapsedKeys, collapse) {
   const groups = Array.from(container.querySelectorAll(".fav-day-group"));
   for (const groupDiv of groups) {
     const key = groupDiv.dataset.groupKey;
+    if (!collapse) {
+      hydrateGroupIfNeeded(groupDiv);
+    }
     groupDiv.classList.toggle("is-collapsed", !!collapse);
     const headerBtn = groupDiv.querySelector(".fav-day-header-btn");
     if (headerBtn) {
@@ -797,6 +817,8 @@ export function renderAiringGroups({
   appendFragment = null,
   collapsedKeys = null,
   onCollapseChange = null,
+  lazyThreshold = 120,
+  chunkSize = 80,
 }) {
   if (!container) return;
   const activeLevels = normalizeSortLevels(levels);
@@ -806,26 +828,64 @@ export function renderAiringGroups({
     rowOptions.hideTitle !== undefined
       ? !!rowOptions.hideTitle
       : activeLevels[0] === "program";
+  const useLazy = (items || []).length >= lazyThreshold;
 
   const frag = appendFragment || document.createDocumentFragment();
 
+  const populateItems = (targetWrap, groupItems) => {
+    let rendered = 0;
+    const appendSlice = () => {
+      const end = Math.min(groupItems.length, rendered + chunkSize);
+      const sliceFrag = document.createDocumentFragment();
+      for (let i = rendered; i < end; i++) {
+        sliceFrag.appendChild(
+          renderAiringRow(groupItems[i], { ...rowOptions, hideTitle: hideRowTitle, lang }),
+        );
+      }
+      rendered = end;
+      targetWrap.appendChild(sliceFrag);
+      if (rendered < groupItems.length) {
+        const remaining = groupItems.length - rendered;
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "btn airing-show-more-btn";
+        moreBtn.textContent = lang === "english"
+          ? `Show ${remaining} more`
+          : `+${remaining} további adás megjelenítése`;
+        moreBtn.onclick = () => {
+          moreBtn.remove();
+          appendSlice();
+        };
+        targetWrap.appendChild(moreBtn);
+      }
+    };
+    if (!useLazy || groupItems.length <= chunkSize) {
+      for (const item of groupItems) {
+        targetWrap.appendChild(
+          renderAiringRow(item, { ...rowOptions, hideTitle: hideRowTitle, lang }),
+        );
+      }
+    } else {
+      appendSlice();
+    }
+  };
+
   for (const group of groups) {
-    const { groupDiv, itemsWrap } = createCollapsibleGroupElement({
+    const { groupDiv } = createCollapsibleGroupElement({
       groupKey: group.key,
       label: group.label,
       count: group.items.length,
       collapsedKeys,
+      lazyRender: useLazy ? (wrap) => populateItems(wrap, group.items) : null,
       onToggleGroup: () => {
         if (typeof onCollapseChange === "function") {
           onCollapseChange();
         }
       },
     });
-
-    for (const item of group.items) {
-      itemsWrap.appendChild(
-        renderAiringRow(item, { ...rowOptions, hideTitle: hideRowTitle, lang }),
-      );
+    if (!useLazy) {
+      const wrap = groupDiv.querySelector(".fav-day-items");
+      if (wrap) populateItems(wrap, group.items);
     }
 
     frag.appendChild(groupDiv);

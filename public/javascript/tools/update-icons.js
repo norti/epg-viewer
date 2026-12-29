@@ -3,7 +3,7 @@
  *
  * Használat:
  *   node public/javascript/tools/update-icons.js build         -> Újraépíti a public/javascript/utils/icons.js fájlt az alapértelmezett ikonokkal
- *   node public/javascript/tools/update-icons.js add <név...>   -> Új ikont ad a public/javascript/utils/icons.js-hez a helyi TODO/tabler-icons/ gyűjteményből
+ *   node public/javascript/tools/update-icons.js add <név...>   -> Új ikont ad a public/javascript/utils/icons.js-hez a helyi Docs/tabler-icons/ gyűjteményből
  *   node public/javascript/tools/update-icons.js search <kulcsszó> -> Keresés a helyi >6000 Tabler SVG ikon között
  *   node public/javascript/tools/update-icons.js list          -> Kilistázza a public/javascript/utils/icons.js-ben elérhető ikonokat
  */
@@ -16,8 +16,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const ROOT_DIR = path.resolve(__dirname, '..', '..', '..');
-const OUTLINE_DIR = path.join(ROOT_DIR, 'TODO', 'tabler-icons', 'outline');
-const FILLED_DIR = path.join(ROOT_DIR, 'TODO', 'tabler-icons', 'filled');
+const OUTLINE_DIR = path.join(ROOT_DIR, 'Docs', 'tabler-icons', 'outline');
+const FILLED_DIR = path.join(ROOT_DIR, 'Docs', 'tabler-icons', 'filled');
 const OUTPUT_FILE = path.join(ROOT_DIR, 'public', 'javascript', 'utils', 'icons.js');
 
 // Az alkalmazásban használt és a PRE-PLAN 2.1 alapján szükséges ikonok alapértelmezett listája

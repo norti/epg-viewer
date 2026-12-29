@@ -1,8 +1,10 @@
 import { state, invoke, setFavoritesList } from "./application/state.js";
+import { initFrontendLogger } from "./application/logger.js";
 import { initPlatform, isAndroid, moveTaskToBack } from "./application/platform.js";
 import {
   t,
   setLanguage,
+  resolveDefaultLanguage,
   addLanguageChangeListener,
 } from "./application/i18n.js";
 import { Icons } from "./utils/icons.js";
@@ -99,6 +101,7 @@ function initHeaderScroll() {
 }
 
 async function init() {
+  initFrontendLogger();
   await initPlatform();
 
   registerTraktIcons();
@@ -153,7 +156,7 @@ async function init() {
     setFavoritesList([]);
   }
 
-  const initialLang = state.settings.language || "hungarian";
+  const initialLang = state.settings.language || resolveDefaultLanguage();
   try {
     await setLanguage(initialLang, {
       persist: !state.settings.language,
@@ -169,9 +172,7 @@ async function init() {
   if (state.settings.view_minute_height) {
     state.currentMinuteHeight = parseFloat(state.settings.view_minute_height);
   }
-  if (isAndroid()) {
-    state.currentLayout = "vertical";
-  } else if (
+  if (
     state.settings.view_layout === "horizontal" ||
     state.settings.view_layout === "vertical"
   ) {

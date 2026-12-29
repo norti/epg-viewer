@@ -2,6 +2,10 @@ import assert from "node:assert";
 import {
   saveExportedText,
   readImportedText,
+  saveExportedBinary,
+  readImportedBinary,
+  base64ToUint8Array,
+  uint8ArrayToBase64,
   summarizeSettingsBackup,
   summarizeChannelDataImport,
   escapeCsvField,
@@ -146,6 +150,32 @@ async function runTests() {
     assert.ok(!masked.includes("secret"));
     assert.ok(!masked.includes("xyz123"));
     assert.ok(masked.includes("iptv.example.com"));
+  }
+
+  // 6. Binary base64 round-trip and save/read helpers
+  {
+    const sample = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 255, 42]);
+    const b64 = uint8ArrayToBase64(sample);
+    assert.deepStrictEqual(base64ToUint8Array(b64), sample);
+
+    let savedBytes = null;
+    const deskBin = await saveExportedBinary({
+      isAndroidPlatform: false,
+      fileName: "settings.zip",
+      mimeType: "application/zip",
+      dataB64: b64,
+      desktopDownloadBinary: (_f, _m, bytes) => {
+        savedBytes = bytes;
+      },
+    });
+    assert.deepStrictEqual(deskBin, { saved: true, cancelled: false });
+    assert.deepStrictEqual(savedBytes, sample);
+
+    const readBin = await readImportedBinary({
+      safReadBinary: async () => ({ cancelled: false, dataB64: b64, name: "settings.zip" }),
+      mimeTypes: ["application/zip"],
+    });
+    assert.deepStrictEqual(readBin, { cancelled: false, dataB64: b64, name: "settings.zip" });
   }
 
   console.log("All settings-io-helper tests passed!");

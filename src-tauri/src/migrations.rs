@@ -67,6 +67,10 @@ fn backup_db_file(db_path: &Path, suffix: &str) -> Result<PathBuf, String> {
     Ok(bak_path)
 }
 
+pub fn latest_schema_version() -> usize {
+    MIGRATIONS.len()
+}
+
 pub fn run_migrations(conn: &Connection, db_path: Option<&Path>) -> Result<(), String> {
     let current_ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))

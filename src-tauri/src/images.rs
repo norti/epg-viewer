@@ -574,28 +574,71 @@ pub(crate) async fn cache_logo_inner(state: &AppState, url: String) -> Result<St
     cache_logo_with_type_inner(state, url, None, false).await
 }
 
+pub(crate) fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            let is_benchmarking = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+            let is_zero_net = octets[0] == 0;
+            let is_reserved = octets[0] >= 240;
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_benchmarking
+                || is_zero_net
+                || is_reserved
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                if !v6.is_loopback() && !v6.is_unspecified() {
+                    return is_blocked_ip(std::net::IpAddr::V4(v4));
+                }
+            }
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_link_local
+                || is_unique_local
+        }
+    }
+}
+
 pub(crate) fn is_blocked_image_url_strict(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return true;
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return true;
+    }
     let Some(host) = parsed.host_str() else {
         return true;
     };
-    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") {
+    let lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
         return true;
     }
     if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
-            }
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-            }
-        };
+        return is_blocked_ip(ip);
     }
     false
 }
@@ -604,12 +647,70 @@ pub(crate) fn is_blocked_image_url(url: &str) -> bool {
     #[cfg(test)]
     {
         if let Ok(parsed) = reqwest::Url::parse(url) {
-            if parsed.host_str() == Some("127.0.0.1") {
+            if matches!(parsed.scheme(), "http" | "https") && parsed.host_str() == Some("127.0.0.1") {
                 return false;
             }
         }
     }
     is_blocked_image_url_strict(url)
+}
+
+pub(crate) struct SafeImageDnsResolver;
+
+impl reqwest::dns::Resolve for SafeImageDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "Nem sikerült feloldani a kép host IP-címét",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                let ip = addr.ip();
+                #[cfg(test)]
+                if ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+                    continue;
+                }
+                if is_blocked_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Helyi vagy belső IP-címre mutató DNS válasz tiltva",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+pub(crate) fn image_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Túl sok átirányítás a képletöltés során");
+        }
+        let target = attempt.url().as_str();
+        if !matches!(attempt.url().scheme(), "http" | "https") || is_blocked_image_url(target) {
+            return attempt.error("Átirányítás tiltott belső vagy nem támogatott címre");
+        }
+        attempt.follow()
+    })
+}
+
+pub(crate) fn build_image_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    new_http_client_builder()
+        .user_agent(DEFAULT_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(30))
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .pool_max_idle_per_host(10)
+        .dns_resolver(std::sync::Arc::new(SafeImageDnsResolver))
+        .redirect(image_redirect_policy())
+        .build()
 }
 
 pub(crate) fn is_tmdb_image_host(url: &str) -> bool {
@@ -699,7 +800,7 @@ pub(crate) async fn cache_logo_with_type_inner(
         for attempt in 0..LOGO_MAX_ATTEMPTS {
             LOGO_HOST_PACER.wait_turn(&host_key, base_interval).await;
 
-            let mut req = state.http.get(&clean_url);
+            let mut req = state.http_image.get(&clean_url);
             if is_wikimedia {
                 req = req.header(reqwest::header::USER_AGENT, WIKIMEDIA_USER_AGENT);
             }
@@ -1415,5 +1516,63 @@ pub async fn clear_all_image_cache(state: tauri::State<'_, AppState>) -> Result<
     let conn = state.db.lock().await;
     let _ro_pause = RoDbPauseGuard::acquire(state.inner(), &conn);
     clear_all_image_cache_in_conn(&conn)
+}
+
+#[cfg(test)]
+mod ssrf_tests {
+    use super::*;
+
+    #[test]
+    fn test_ssrf_blocks_private_cgnat_ula_and_mapped_ips() {
+        let blocked = [
+            "http://10.0.0.1/logo.png",
+            "http://172.16.0.1/logo.png",
+            "http://172.31.255.254/logo.png",
+            "http://192.168.1.10/logo.png",
+            "http://100.64.0.1/logo.png",
+            "http://100.127.255.254/logo.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1/logo.png",
+            "http://0.0.0.0/logo.png",
+            "http://198.18.0.1/logo.png",
+            "http://[::1]/logo.png",
+            "http://[::ffff:127.0.0.1]/logo.png",
+            "http://[::ffff:10.0.0.1]/logo.png",
+            "http://[fc00::1]/logo.png",
+            "http://[fd12:3456:789a::1]/logo.png",
+            "http://[fe80::1]/logo.png",
+            "http://localhost/logo.png",
+            "http://sub.localhost/logo.png",
+            "http://printer.local/logo.png",
+            "http://metadata.internal/logo.png",
+            "file:///etc/passwd",
+        ];
+        for url in blocked {
+            assert!(is_blocked_image_url_strict(url), "expected blocked: {url}");
+        }
+        assert!(!is_blocked_image_url_strict("https://image.tmdb.org/t/p/w500/abc.jpg"));
+        assert!(!is_blocked_image_url_strict("https://8.8.8.8/logo.png"));
+    }
+
+    #[tokio::test]
+    async fn test_image_redirect_blocks_private_target() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://10.0.0.1/secret.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = build_image_http_client().unwrap();
+        let res = client.get(format!("http://{addr}/start.png")).send().await;
+        assert!(res.is_err(), "redirect to 10.0.0.1 must be rejected");
+    }
 }
 

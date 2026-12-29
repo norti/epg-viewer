@@ -641,10 +641,6 @@ pub(crate) fn import_settings_into_conn_with_options(
             if is_internal_or_protected_setting_key(&k) {
                 continue;
             }
-            #[cfg(target_os = "android")]
-            if k == "view_layout" {
-                continue;
-            }
             tx.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -764,7 +760,7 @@ pub(crate) fn resolve_initial_window_title(conn: &Connection) -> String {
         .ok()
         .map(|v| v.trim().to_lowercase())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "hungarian".to_string());
+        .unwrap_or_else(|| "english".to_string());
 
     if let Ok(content) = load_language_content_from_conn(conn, &lang) {
         if let Some(title) = extract_app_title(&content) {
@@ -878,5 +874,33 @@ pub async fn download_languages_from_github(state: tauri::State<'_, AppState>) -
     }
 
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn pack_text_to_zip_base64(
+    entry_name: String,
+    content: String,
+) -> Result<String, String> {
+    use base64::Engine;
+    let zip_bytes = crate::zip_io::write_single_file_zip(&entry_name, content.as_bytes())?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(zip_bytes))
+}
+
+#[tauri::command]
+pub async fn unpack_text_from_base64_or_zip(
+    data_b64: String,
+    expected_names: Vec<String>,
+) -> Result<String, String> {
+    use base64::Engine;
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.trim())
+        .map_err(|e| format!("Base64 dekódolási hiba: {e}"))?;
+    let expected_refs: Vec<&str> = expected_names.iter().map(String::as_str).collect();
+    let unpacked = crate::zip_io::read_single_file_zip(
+        &raw_bytes,
+        &expected_refs,
+        crate::zip_io::MAX_BACKUP_UNCOMPRESSED_BYTES,
+    )?;
+    String::from_utf8(unpacked).map_err(|e| format!("Érvénytelen UTF-8 tartalom: {e}"))
 }
 

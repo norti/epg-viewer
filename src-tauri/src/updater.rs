@@ -29,6 +29,9 @@ pub const EMBEDDED_CHANGELOG_JSON: &str = include_str!("../../CHANGELOG.json");
 pub const STARTUP_CHECK_INTERVAL_SECS: i64 = 86_400;
 pub const SETTING_LAST_CHECKED_AT: &str = "update_last_checked_at";
 
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub const ANDROID_APK_MINISIGN_PUBKEY_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMwOERGMjkwMTI3MzIxOUIKUldTYklYTVNrUEtOd01XZUdjaGpueENpYWdZREl5a1M5MFpPKzhaWGlWV2o2aDNOR1kyL285R1oK";
+
 #[cfg(any(target_os = "android", target_os = "ios"))]
 #[derive(Debug, Clone)]
 pub struct PendingAndroidUpdate {
@@ -37,6 +40,7 @@ pub struct PendingAndroidUpdate {
     pub download_url: String,
     pub size_bytes: u64,
     pub sha256: String,
+    pub signature: Option<String>,
     pub downloaded_apk_path: Option<std::path::PathBuf>,
 }
 
@@ -66,6 +70,8 @@ pub struct ChangelogAndroidAsset {
     pub size_bytes: u64,
     #[serde(default)]
     pub sha256: String,
+    #[serde(default)]
+    pub signature: Option<String>,
     #[serde(default)]
     pub download_url: Option<String>,
     #[serde(default)]
@@ -219,6 +225,60 @@ pub fn is_allowed_android_apk_url(url: &str) -> bool {
     host.eq_ignore_ascii_case("epg.norti.workers.dev")
         || host.eq_ignore_ascii_case("github.com")
         || host.eq_ignore_ascii_case("objects.githubusercontent.com")
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn android_apk_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Túl sok átirányítás az APK letöltés során.");
+        }
+        if !is_allowed_android_apk_url(attempt.url().as_str()) {
+            return attempt.error("Átirányítás nem engedélyezett APK hostra vagy protokollra.");
+        }
+        attempt.follow()
+    })
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn build_android_apk_http_client() -> Result<reqwest::Client, String> {
+    crate::new_http_client_builder()
+        .timeout(Duration::from_secs(300))
+        .redirect(android_apk_redirect_policy())
+        .build()
+        .map_err(|e| format!("APK HTTP kliens létrehozási hiba: {e}"))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub fn verify_apk_minisign_signature(
+    apk_bytes: &[u8],
+    signature_raw: &str,
+    pubkey_b64: &str,
+) -> Result<(), String> {
+    use base64::Engine;
+    let pk_raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(pubkey_b64.trim())
+        .map_err(|e| format!("Érvénytelen minisign publikus kulcs (Base64): {e}"))?;
+    let pk_text = String::from_utf8(pk_raw_bytes)
+        .map_err(|e| format!("Érvénytelen minisign publikus kulcs (UTF-8): {e}"))?;
+    let pk = minisign_verify::PublicKey::decode(&pk_text)
+        .map_err(|e| format!("Érvénytelen minisign publikus kulcs: {e}"))?;
+
+    let sig_trimmed = signature_raw.trim();
+    let sig_text = if sig_trimmed.starts_with("untrusted comment:") {
+        sig_trimmed.to_string()
+    } else {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(sig_trimmed)
+            .map_err(|e| format!("Érvénytelen APK minisign aláírás (Base64): {e}"))?;
+        String::from_utf8(decoded)
+            .map_err(|e| format!("Érvénytelen APK minisign aláírás (UTF-8): {e}"))?
+    };
+
+    let sig = minisign_verify::Signature::decode(&sig_text)
+        .map_err(|e| format!("Érvénytelen APK minisign aláírás: {e}"))?;
+    pk.verify(apk_bytes, &sig, false)
+        .map_err(|_| "Az APK digitális aláírásának ellenőrzése sikertelen.".to_string())
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
@@ -468,7 +528,7 @@ fn fallback_items_from_notes(notes: Option<&str>) -> Vec<String> {
 
 #[tauri::command]
 pub async fn get_app_about_info(lang: Option<String>) -> Result<AppAboutInfo, String> {
-    let lang_str = lang.unwrap_or_else(|| "hungarian".to_string());
+    let lang_str = lang.unwrap_or_else(|| "english".to_string());
     let all_releases = embedded_all_releases(&lang_str);
     let latest_release = embedded_latest_release(&lang_str).or_else(|| all_releases.first().cloned());
     Ok(AppAboutInfo {
@@ -490,7 +550,7 @@ pub async fn check_for_updates(
 ) -> Result<UpdateCheckResult, String> {
     let _guard = state.updater.check_lock.lock().await;
     let force_check = force.unwrap_or(true);
-    let lang_str = lang.unwrap_or_else(|| "hungarian".to_string());
+    let lang_str = lang.unwrap_or_else(|| "english".to_string());
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let now = now_epoch_secs();
 
@@ -740,7 +800,7 @@ pub async fn check_for_updates(
 ) -> Result<UpdateCheckResult, String> {
     let _guard = state.updater.check_lock.lock().await;
     let force_check = force.unwrap_or(true);
-    let lang_str = lang.unwrap_or_else(|| "hungarian".to_string());
+    let lang_str = lang.unwrap_or_else(|| "english".to_string());
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let now = now_epoch_secs();
 
@@ -829,6 +889,12 @@ pub async fn check_for_updates(
                     download_url,
                     size_bytes: asset.size_bytes,
                     sha256: asset.sha256.trim().to_string(),
+                    signature: asset
+                        .signature
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                     downloaded_apk_path: existing_cached_path,
                 });
             }
@@ -933,6 +999,12 @@ pub async fn install_available_update(
             download_url,
             size_bytes: asset.size_bytes,
             sha256: asset.sha256.trim().to_string(),
+            signature: asset
+                .signature
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             downloaded_apk_path: None,
         });
     }
@@ -947,7 +1019,10 @@ pub async fn install_available_update(
     };
 
     let already_verified = {
-        let p_ref = guard.value.as_ref().unwrap();
+        let p_ref = guard
+            .value
+            .as_ref()
+            .ok_or_else(|| "Belső frissítési állapot hiba.".to_string())?;
         p_ref
             .downloaded_apk_path
             .as_ref()
@@ -961,7 +1036,11 @@ pub async fn install_available_update(
     };
 
     let final_apk_path = if let Some(cached_path) = already_verified {
-        let size_hint = guard.value.as_ref().unwrap().size_bytes;
+        let size_hint = guard
+            .value
+            .as_ref()
+            .ok_or_else(|| "Belső frissítési állapot hiba.".to_string())?
+            .size_bytes;
         let total = std::fs::metadata(&cached_path)
             .map(|m| m.len())
             .ok()
@@ -985,13 +1064,17 @@ pub async fn install_available_update(
             .await
             .map_err(|e| format!("Nem sikerült létrehozni a frissítési mappát: {}", e))?;
 
-        let (apk_file, download_url, size_bytes, expected_sha256) = {
-            let p_ref = guard.value.as_ref().unwrap();
+        let (apk_file, download_url, size_bytes, expected_sha256, expected_signature) = {
+            let p_ref = guard
+                .value
+                .as_ref()
+                .ok_or_else(|| "Belső frissítési állapot hiba.".to_string())?;
             (
                 p_ref.apk_file.clone(),
                 p_ref.download_url.clone(),
                 p_ref.size_bytes,
                 p_ref.sha256.clone(),
+                p_ref.signature.clone(),
             )
         };
 
@@ -1001,12 +1084,16 @@ pub async fn install_available_update(
         let part_path = updates_dir.join(format!("{}.part", apk_file));
         let _ = tokio::fs::remove_file(&part_path).await;
 
-        let mut resp = state
-            .http
+        let apk_http = build_android_apk_http_client()?;
+        let mut resp = apk_http
             .get(&download_url)
             .send()
             .await
-            .map_err(|e| format!("APK letöltési hiba: {}", e))?;
+            .map_err(|e| {
+                let msg = format!("APK letöltési hiba: {}", e);
+                crate::logger::log_error("updater", &msg);
+                msg
+            })?;
 
         if !resp.status().is_success() {
             return Err(format!(
@@ -1075,7 +1162,23 @@ pub async fn install_available_update(
         let actual_sha256 = format!("{:x}", hasher.finalize());
         if let Err(err) = verify_sha256_digest(&expected_sha256, &actual_sha256) {
             let _ = tokio::fs::remove_file(&part_path).await;
+            crate::logger::log_error("updater", &err);
             return Err(err);
+        }
+
+        if let Some(ref sig_raw) = expected_signature {
+            let apk_bytes = tokio::fs::read(&part_path)
+                .await
+                .map_err(|e| format!("APK aláírás-olvasási hiba: {}", e))?;
+            if let Err(err) = verify_apk_minisign_signature(
+                &apk_bytes,
+                sig_raw,
+                ANDROID_APK_MINISIGN_PUBKEY_B64,
+            ) {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                crate::logger::log_error("updater", &err);
+                return Err(err);
+            }
         }
 
         if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
@@ -1120,6 +1223,37 @@ pub async fn install_available_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_apk_minisign_rejects_invalid_signature() {
+        let res = verify_apk_minisign_signature(
+            b"fake apk payload",
+            "not-a-valid-signature",
+            ANDROID_APK_MINISIGN_PUBKEY_B64,
+        );
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_apk_redirect_blocks_disallowed_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/app.apk\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = build_android_apk_http_client().unwrap();
+        let res = client.get(format!("http://{addr}/app.apk")).send().await;
+        assert!(res.is_err(), "redirect to disallowed host must be rejected");
+    }
 
     #[test]
     fn test_semver_comparison_handles_multi_digit_segments() {
@@ -1374,6 +1508,7 @@ mod tests {
             apk_file: "epg-viewer_1.3.0_android-arm64.apk".to_string(),
             size_bytes: 1234,
             sha256: "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789".to_string(),
+            signature: None,
             download_url: None,
             arm64: None,
         };

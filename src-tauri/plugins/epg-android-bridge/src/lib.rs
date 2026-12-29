@@ -63,6 +63,36 @@ async fn share_text_file<R: Runtime>(
 }
 
 #[tauri::command]
+async fn saf_save_binary_file<R: Runtime>(
+    app: AppHandle<R>,
+    payload: models::SafSaveBinaryFileRequest,
+) -> Result<models::SafSaveTextFileResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || app.epg_android_bridge().saf_save_binary_file(payload))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn saf_read_binary_file<R: Runtime>(
+    app: AppHandle<R>,
+    payload: models::SafReadTextFileRequest,
+) -> Result<models::SafReadBinaryFileResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || app.epg_android_bridge().saf_read_binary_file(payload))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn share_binary_file<R: Runtime>(
+    app: AppHandle<R>,
+    payload: models::ShareBinaryFileRequest,
+) -> Result<models::ShareTextFileResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || app.epg_android_bridge().share_binary_file(payload))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn configure_system_bars<R: Runtime>(
     app: AppHandle<R>,
     payload: models::ConfigureSystemBarsRequest,
@@ -90,6 +120,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             saf_save_text_file,
             saf_read_text_file,
             share_text_file,
+            saf_save_binary_file,
+            saf_read_binary_file,
+            share_binary_file,
             configure_system_bars,
             move_task_to_back,
             set_sync_wake_lock,

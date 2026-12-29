@@ -202,7 +202,7 @@
             <div class="fix-overlay-title-group">
               <img
                 class="tmdb-logo-img"
-                src="https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg"
+                src="images/tmdb/tmdb-blue-short.svg"
                 alt="TMDB"
               />
               <span class="fix-overlay-title" data-i18n="tmdb_fix_title"
@@ -372,7 +372,7 @@
               <div class="tmdb-overview-header">
                 <img
                   class="tmdb-logo-img"
-                  src="https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg"
+                  src="images/tmdb/tmdb-blue-short.svg"
                   alt="TMDB"
                 />
                 <span
@@ -412,6 +412,7 @@
               <span class="settings-lang-label" data-i18n="language_label"
                 >Nyelv:</span
               >
+              <span id="settingsLangFlag" class="settings-lang-flag" aria-hidden="true"></span>
               <select id="languageSelect">
                 <option value="hungarian">Magyar</option>
                 <option value="english">English</option>
@@ -627,33 +628,35 @@
                 <select id="channelSortPresetSelect">
                   <option value="" data-i18n="sort_preset_default">-- Egyéni sorrend kiválasztása --</option>
                 </select>
-                <button
-                  class="btn btn-green"
-                  id="saveChannelSortPresetBtn"
-                  title="Jelenlegi sorrend mentése új sablonként"
-                  data-i18n-title="btn_save_preset_title"
-                >
-                  <span data-icon="plus" data-icon-size="14"></span>
-                  <span data-i18n="btn_save_preset">Mentés</span>
-                </button>
-                <button
-                  class="btn btn-blue btn-icon-only"
-                  id="renameChannelSortPresetBtn"
-                  title="Kiválasztott sablon átnevezése"
-                  data-i18n-title="btn_rename_preset_title"
-                  disabled
-                >
-                  <span data-icon="pencil" data-icon-size="14"></span>
-                </button>
-                <button
-                  class="btn btn-red btn-icon-only"
-                  id="deleteChannelSortPresetBtn"
-                  title="Kiválasztott sablon törlése"
-                  data-i18n-title="btn_delete_preset_title"
-                  disabled
-                >
-                  <span data-icon="trash" data-icon-size="14"></span>
-                </button>
+                <div class="channels-presets-actions">
+                  <button
+                    class="btn btn-green"
+                    id="saveChannelSortPresetBtn"
+                    title="Jelenlegi sorrend mentése új sablonként"
+                    data-i18n-title="btn_save_preset_title"
+                  >
+                    <span data-icon="plus" data-icon-size="14"></span>
+                    <span data-i18n="btn_save_preset">Mentés</span>
+                  </button>
+                  <button
+                    class="btn btn-blue btn-icon-only"
+                    id="renameChannelSortPresetBtn"
+                    title="Kiválasztott sablon átnevezése"
+                    data-i18n-title="btn_rename_preset_title"
+                    disabled
+                  >
+                    <span data-icon="pencil" data-icon-size="14"></span>
+                  </button>
+                  <button
+                    class="btn btn-red btn-icon-only"
+                    id="deleteChannelSortPresetBtn"
+                    title="Kiválasztott sablon törlése"
+                    data-i18n-title="btn_delete_preset_title"
+                    disabled
+                  >
+                    <span data-icon="trash" data-icon-size="14"></span>
+                  </button>
+                </div>
               </div>
 
               <div class="channels-search-bar">
@@ -865,7 +868,7 @@
                 <img
                   id="tmdbLogoLink"
                   class="tmdb-logo-img tmdb-logo-settings"
-                  src="https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg"
+                  src="images/tmdb/tmdb-blue-short.svg"
                   alt="TMDB"
                   title="https://www.themoviedb.org"
                 />
@@ -1205,7 +1208,7 @@
                     <input class="u-hidden"
                       type="file"
                       id="importChannelDataInput"
-                      accept=".csv,text/csv"
+                      accept=".zip,.csv,.json,application/zip,text/csv"
                     />
                   </label>
                   <span
@@ -1251,7 +1254,7 @@
                     <input class="u-hidden"
                       type="file"
                       id="importSettingsInput"
-                      accept=".json"
+                      accept=".zip,.json,application/zip,application/json"
                     />
                   </label>
                   <span
@@ -1368,6 +1371,64 @@
                 </div>
               </div>
 
+              <!-- Szekció 3.6: Diagnosztikai hibalog -->
+              <div class="export-section-card" id="diagLogSection">
+                <div
+                  class="export-section-title"
+                  data-i18n="diag_log_title"
+                >
+                  Diagnosztikai hibalog
+                </div>
+                <div
+                  class="export-section-desc"
+                  data-i18n="diag_log_desc"
+                >
+                  Helyi, rotált hibalog (max. 1 MB + 1 biztonsági mentés) az alkalmazás indulási és futásidejű hibáiról. Az érzékeny adatok és tokenek automatikusan maszkolásra kerülnek.
+                </div>
+
+                <div class="cache-stats-row" id="diagLogStatsRow">
+                  <div class="cache-stat-item">
+                    <span class="cache-stat-label" data-i18n="diag_log_stat_size">Méret:</span>
+                    <span class="cache-stat-val" id="diagLogSizeVal">-</span>
+                  </div>
+                  <div class="cache-stat-item">
+                    <span class="cache-stat-label" data-i18n="diag_log_stat_lines">Sorok:</span>
+                    <span class="cache-stat-val" id="diagLogLinesVal">-</span>
+                  </div>
+                </div>
+
+                <div class="export-section-actions">
+                  <button
+                    type="button"
+                    class="btn btn-blue"
+                    id="viewDiagLogBtn"
+                  >
+                    <span data-icon="eye" data-icon-size="15"></span>
+                    <span data-i18n="btn_view_diag_log">Napló megtekintése</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-blue"
+                    id="exportDiagLogBtn"
+                  >
+                    <span data-icon="download" data-icon-size="15"></span>
+                    <span data-i18n="btn_export_diag_log">Exportálás (.zip)</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-red"
+                    id="clearDiagLogBtn"
+                  >
+                    <span data-icon="trash" data-icon-size="15"></span>
+                    <span data-i18n="btn_clear_diag_log">Napló törlése</span>
+                  </button>
+                  <span
+                    id="diagLogStatus"
+                    class="export-import-status u-hidden"
+                  ></span>
+                </div>
+              </div>
+
               <!-- Szekció 4: Adatbázis törlése (Danger Zone) -->
               <div class="export-section-card--danger">
                 <div
@@ -1432,10 +1493,25 @@
               <div class="about-changelog-card">
                 <div class="about-changelog-header">
                   <h4 data-i18n="about_changelog_heading">Változásnapló</h4>
-                  <span class="about-changelog-meta" id="aboutChangelogMeta"></span>
                 </div>
                 <div class="about-changelog-scroll custom-scroll" id="aboutChangelogScroll">
-                  <ul class="about-changelog-list" id="aboutChangelogList"></ul>
+                  <div class="about-current-release" id="aboutCurrentRelease">
+                    <button
+                      type="button"
+                      class="about-prev-release-toggle about-current-release-toggle"
+                      id="aboutCurrentChangelogToggle"
+                      aria-expanded="true"
+                      aria-controls="aboutCurrentChangelogBody"
+                    >
+                      <span class="about-prev-chevron" id="aboutCurrentChangelogChevron">
+                        <span data-icon="chevron-down" data-icon-size="14"></span>
+                      </span>
+                      <span class="about-changelog-meta" id="aboutChangelogMeta"></span>
+                    </button>
+                    <div class="about-current-release-body" id="aboutCurrentChangelogBody">
+                      <ul class="about-changelog-list" id="aboutChangelogList"></ul>
+                    </div>
+                  </div>
                   <div class="about-previous-changelogs u-hidden" id="aboutPreviousChangelogs"></div>
                 </div>
               </div>
@@ -1745,6 +1821,33 @@
           <button type="button" class="btn btn-green" id="updateInstallBtn">
             <span data-icon="download" data-icon-size="15"></span>
             <span data-i18n="btn_download_install">Letöltés és telepítés</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- DIAGNOSZTIKAI HIBALOG MODAL -->
+    <div class="modal-overlay" id="diagLogModalOverlay" role="dialog" aria-modal="true">
+      <div class="custom-dialog-card diag-log-modal-card">
+        <div class="custom-dialog-header">
+          <span class="custom-dialog-title" data-i18n="diag_log_title">Diagnosztikai hibalog</span>
+          <button type="button" class="modal-close" id="diagLogModalClose">
+            <span data-icon="x" data-icon-size="18"></span>
+          </button>
+        </div>
+        <div class="custom-dialog-body diag-log-modal-body">
+          <pre id="diagLogContentPre" class="diag-log-pre custom-scroll"></pre>
+        </div>
+        <div class="custom-dialog-actions">
+          <button type="button" class="btn btn-blue" id="diagLogRefreshBtn">
+            <span data-icon="refresh" data-icon-size="15"></span>
+            <span data-i18n="diag_log_refresh_btn">Frissítés</span>
+          </button>
+          <button type="button" class="btn btn-green" id="diagLogCopyBtn" data-i18n="diag_log_copy_btn">
+            Másolás
+          </button>
+          <button type="button" class="btn btn-blue" id="diagLogModalOkBtn" data-i18n="btn_close">
+            Bezárás
           </button>
         </div>
       </div>

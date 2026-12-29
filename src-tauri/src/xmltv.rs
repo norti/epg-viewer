@@ -605,7 +605,7 @@ pub(crate) async fn update_source_epg_with_app(
         .map_err(|e| format!("Forrás frissítési hiba: {}", e))?;
 
         tx.commit().map_err(|e| format!("Mentési hiba: {}", e))?;
-        checkpoint_wal_passive(&conn);
+        checkpoint_wal_truncate(&conn);
         Ok(())
     })?;
     Ok(())
