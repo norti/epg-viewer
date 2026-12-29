@@ -25,11 +25,13 @@ src-tauri/gen/schemas/
 *.tmp
 *.log
 cloudflare-worker/
-scripts/
 .antigravityignore
 eslint.config.mjs
 .idea/
+*tabler-icons
 
 # OS által generált fájlok
 .DS_Store
 Thumbs.db
+*ToDo.txt
+*epg_tv_logo_checkered.zip
