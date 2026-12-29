@@ -18,6 +18,7 @@ import {
   getVisibleMinuteOfDay,
   scrollToMinuteOfDay,
   hasDesktopGridDataForCurrentSource,
+  ensureDayActiveChannels,
 } from "../application/epg.js";
 import { openFavoritesModal } from "../application/favorites.js";
 import {
@@ -43,6 +44,7 @@ import {
   getEffectiveAndroidGridCols,
   setAndroidGridCols,
   isAndroidMultiViewMode,
+  isAndroidSingleColumnMode,
 } from "./mobile-viewport.js";
 import {
   closeMobileChannelSheet,
@@ -59,6 +61,10 @@ import {
 } from "../trakt/trakt-ui.js";
 import { detachGoogleCalendarFromModal } from "../google/google-ui.js";
 import { hidePosterZoom, closeFixOverlay } from "../tmdb/tmdb.js";
+import {
+  initMobileScrollChrome,
+  resetMobileChromeVisibility,
+} from "./mobile-scroll-chrome.js";
 import { openSettingsModal, closeSettingsModal } from "../application/settings.js";
 
 let shellMounted = false;
@@ -71,35 +77,44 @@ function buildMobileShellDom() {
   topBar.id = "mobileTopBar";
   topBar.className = "mobile-top-bar";
   topBar.innerHTML = `
-    <div class="mobile-top-row epg-only">
-      <select id="mobileSourceSelect" class="mobile-source-select"></select>
-      <select id="mobileViewSelect" class="mobile-view-select" aria-label="${escapeHtml(t("mobile_view_step_aria"))}" data-i18n-aria-label="mobile_view_step_aria">
-        <option value="60">1ó</option>
-        <option value="30">30p</option>
-        <option value="20" selected>20p</option>
-        <option value="10">10p</option>
-        <option value="5">5p</option>
-      </select>
-      <select id="mobileColsSelect" class="mobile-cols-select" aria-label="${escapeHtml(t("mobile_grid_cols_aria"))}" data-i18n-aria-label="mobile_grid_cols_aria">
-        <option value="1">1</option>
-        <option value="2">2</option>
-        <option value="3" selected>3</option>
-        <option value="4">4</option>
-        <option value="5">5</option>
-      </select>
-      <button type="button" class="btn mobile-icon-btn mobile-layout-toggle-btn" id="mobileLayoutToggleBtn" aria-label="${escapeHtml(t("mobile_layout_toggle_title"))}" data-i18n-aria-label="mobile_layout_toggle_title" title="${escapeHtml(t("mobile_layout_toggle_title"))}" data-i18n-title="mobile_layout_toggle_title">
-        ${iconHtml("layout-rows", 16)}
-      </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileAllFavBtn" aria-label="${escapeHtml(t("favorites_heading"))}" data-i18n-aria-label="favorites_heading">
-        <span id="mobileAllFavIcon">${iconHtml("star", 16)}</span>
-      </button>
+    <div class="mobile-top-row-collapsible epg-only">
+      <div class="mobile-top-row-inner">
+        <div class="mobile-top-row">
+          <button type="button" class="active-channel-badge mobile-active-channel-badge u-hidden" id="mobileActiveChannelBadge">
+            <img class="active-channel-logo u-hidden" id="mobileActiveChannelLogo" src="" alt="" />
+            <span class="active-channel-name" id="mobileActiveChannelName"></span>
+          </button>
+          <select id="mobileSourceSelect" class="mobile-source-select"></select>
+          <select id="mobileViewSelect" class="mobile-view-select" aria-label="${escapeHtml(t("mobile_view_step_aria"))}" data-i18n-aria-label="mobile_view_step_aria">
+            <option value="60">1ó</option>
+            <option value="30">30p</option>
+            <option value="20" selected>20p</option>
+            <option value="10">10p</option>
+            <option value="5">5p</option>
+          </select>
+          <button type="button" class="btn mobile-now-btn mobile-single-now-btn u-hidden" id="mobileSingleNowBtn">MOST</button>
+          <select id="mobileColsSelect" class="mobile-cols-select u-hidden" aria-label="${escapeHtml(t("mobile_grid_cols_aria"))}" data-i18n-aria-label="mobile_grid_cols_aria">
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3" selected>3</option>
+            <option value="4">4</option>
+            <option value="5">5</option>
+          </select>
+          <button type="button" class="btn btn-icon-only mobile-icon-btn mobile-layout-toggle-btn u-hidden" id="mobileLayoutToggleBtn" aria-label="${escapeHtml(t("mobile_layout_toggle_title"))}" data-i18n-aria-label="mobile_layout_toggle_title" title="${escapeHtml(t("mobile_layout_toggle_title"))}" data-i18n-title="mobile_layout_toggle_title">
+            ${iconHtml("layout-rows", 16)}
+          </button>
+          <button type="button" class="btn btn-icon-only mobile-icon-btn" id="mobileAllFavBtn" aria-label="${escapeHtml(t("favorites_heading"))}" data-i18n-aria-label="favorites_heading">
+            <span id="mobileAllFavIcon">${iconHtml("star", 16)}</span>
+          </button>
+        </div>
+      </div>
     </div>
 
     <div class="mobile-channel-bar epg-only u-hidden" id="mobileChannelBar">
-      <button type="button" class="btn mobile-icon-btn" id="mobilePrevChannelBtn" aria-label="${escapeHtml(t("mobile_prev_channel"))}" data-i18n-aria-label="mobile_prev_channel" title="${escapeHtml(t("mobile_prev_channel"))}" data-i18n-title="mobile_prev_channel">
+      <button type="button" class="btn btn-icon-only mobile-icon-btn" id="mobilePrevChannelBtn" aria-label="${escapeHtml(t("mobile_prev_channel"))}" data-i18n-aria-label="mobile_prev_channel" title="${escapeHtml(t("mobile_prev_channel"))}" data-i18n-title="mobile_prev_channel">
         ${iconHtml("chevron-left", 16)}
       </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileChannelFavBtn" aria-label="${escapeHtml(t("toggle_channel_fav"))}" data-i18n-aria-label="toggle_channel_fav">
+      <button type="button" class="btn btn-icon-only mobile-icon-btn" id="mobileChannelFavBtn" aria-label="${escapeHtml(t("toggle_channel_fav"))}" data-i18n-aria-label="toggle_channel_fav">
         ${iconHtml("star", 16)}
       </button>
       <button type="button" class="mobile-channel-picker-btn" id="mobileChannelPickerBtn">
@@ -110,13 +125,13 @@ function buildMobileShellDom() {
         </span>
         <span class="mobile-channel-bar-caret">${iconHtml("chevron-down", 15)}</span>
       </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileChannelMultiDayBtn" aria-label="${escapeHtml(t("mobile_multiday_title"))}" data-i18n-aria-label="mobile_multiday_title">
+      <button type="button" class="btn btn-icon-only mobile-icon-btn" id="mobileChannelMultiDayBtn" aria-label="${escapeHtml(t("mobile_multiday_title"))}" data-i18n-aria-label="mobile_multiday_title">
         ${iconHtml("calendar-event", 16)}
       </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileChannelEditBtn" aria-label="${escapeHtml(t("channel_edit_title"))}" data-i18n-aria-label="channel_edit_title">
+      <button type="button" class="btn btn-icon-only mobile-icon-btn" id="mobileChannelEditBtn" aria-label="${escapeHtml(t("channel_edit_title"))}" data-i18n-aria-label="channel_edit_title">
         ${iconHtml("pencil", 16)}
       </button>
-      <button type="button" class="btn mobile-icon-btn" id="mobileNextChannelBtn" aria-label="${escapeHtml(t("mobile_next_channel"))}" data-i18n-aria-label="mobile_next_channel" title="${escapeHtml(t("mobile_next_channel"))}" data-i18n-title="mobile_next_channel">
+      <button type="button" class="btn btn-icon-only mobile-icon-btn" id="mobileNextChannelBtn" aria-label="${escapeHtml(t("mobile_next_channel"))}" data-i18n-aria-label="mobile_next_channel" title="${escapeHtml(t("mobile_next_channel"))}" data-i18n-title="mobile_next_channel">
         ${iconHtml("chevron-right", 16)}
       </button>
     </div>
@@ -127,7 +142,7 @@ function buildMobileShellDom() {
       <button type="button" class="btn mobile-trakt-tab" data-trakt-target="watchlist_epg" id="mobileTraktWlEpgBtn">EPG</button>
       <button type="button" class="btn mobile-trakt-tab" data-trakt-target="calendar_my" id="mobileTraktMyCalBtn">Naptár</button>
       <button type="button" class="btn mobile-trakt-tab" data-trakt-target="calendar_global" id="mobileTraktGlobCalBtn">Globális</button>
-      <button type="button" class="btn mobile-trakt-tab" id="mobileTraktSyncBtn">${iconHtml("trakt-sync", 14)}</button>
+      <button type="button" class="btn btn-icon-only mobile-trakt-tab" id="mobileTraktSyncBtn">${iconHtml("trakt-sync", 14)}</button>
     </div>
     <div class="mobile-trakt-status-bar u-hidden" id="mobileTraktStatusBar"></div>
   `;
@@ -140,23 +155,27 @@ function buildMobileShellDom() {
   epgBottomBar.id = "mobileEpgBottomBar";
   epgBottomBar.className = "mobile-epg-bottom-bar epg-only";
   epgBottomBar.innerHTML = `
-    <div class="mobile-date-row" id="mobileDateRow">
-      <button type="button" class="btn mobile-icon-btn" id="mobilePrevDayBtn" aria-label="${escapeHtml(t("mobile_prev_day_aria"))}" data-i18n-aria-label="mobile_prev_day_aria">
-        ${iconHtml("chevron-left", 16)}
-      </button>
-      <select id="mobileDateSelect" class="mobile-date-select"></select>
-      <button type="button" class="btn mobile-icon-btn" id="mobileNextDayBtn" aria-label="${escapeHtml(t("mobile_next_day_aria"))}" data-i18n-aria-label="mobile_next_day_aria">
-        ${iconHtml("chevron-right", 16)}
-      </button>
-      <button type="button" class="btn mobile-now-btn" id="mobileNowBtn">MOST</button>
-    </div>
+    <div class="mobile-bottom-bar-collapsible">
+      <div class="mobile-bottom-bar-inner">
+        <div class="mobile-date-row" id="mobileDateRow">
+          <button type="button" class="btn btn-icon-only mobile-icon-btn" id="mobilePrevDayBtn" aria-label="${escapeHtml(t("mobile_prev_day_aria"))}" data-i18n-aria-label="mobile_prev_day_aria">
+            ${iconHtml("chevron-left", 16)}
+          </button>
+          <select id="mobileDateSelect" class="mobile-date-select"></select>
+          <button type="button" class="btn btn-icon-only mobile-icon-btn" id="mobileNextDayBtn" aria-label="${escapeHtml(t("mobile_next_day_aria"))}" data-i18n-aria-label="mobile_next_day_aria">
+            ${iconHtml("chevron-right", 16)}
+          </button>
+          <button type="button" class="btn mobile-now-btn" id="mobileNowBtn">MOST</button>
+        </div>
 
-    <div class="mobile-search-row u-hidden" id="mobileSearchRow">
-      <div class="search-input-wrap">
-        <input type="text" id="mobileSearchInput" autocomplete="off" />
-        <button type="button" class="search-input-clear-btn mobile-search-close-btn" id="mobileSearchClearBtn" aria-label="${escapeHtml(t("mobile_close_search_aria"))}" data-i18n-aria-label="mobile_close_search_aria">
-          ${iconHtml("x", 15)}
-        </button>
+        <div class="mobile-search-row u-hidden" id="mobileSearchRow">
+          <div class="search-input-wrap">
+            <input type="text" id="mobileSearchInput" autocomplete="off" />
+            <button type="button" class="search-input-clear-btn mobile-search-close-btn" id="mobileSearchClearBtn" aria-label="${escapeHtml(t("mobile_close_search_aria"))}" data-i18n-aria-label="mobile_close_search_aria">
+              ${iconHtml("x", 15)}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   `;
@@ -296,6 +315,7 @@ export function refreshMobileShellLabels() {
   setText("mobileNavTraktLabel", "mobile_nav_trakt");
   setText("mobileNavSettingsLabel", "mobile_nav_settings");
   setText("mobileNowBtn", "now_btn");
+  setText("mobileSingleNowBtn", "now_btn");
   setText("mobileTraktDashBtn", "mobile_trakt_dashboard");
   setText("mobileTraktWlBtn", "mobile_trakt_watchlist");
   setText("mobileTraktWlEpgBtn", "mobile_trakt_watchlist_epg");
@@ -346,6 +366,7 @@ export function clearAndCloseMobileSearch() {
   setMobileSearchQuery("");
   document.getElementById("mobileSearchRow")?.classList.add("u-hidden");
   document.body.classList.remove("android-search-mode");
+  resetMobileChromeVisibility();
   syncMobileBottomBarVisibility();
   syncMobileNavState();
   renderMobileEPG();
@@ -380,6 +401,7 @@ export function syncMobileMultiViewControls() {
   const isHoriz = state.currentLayout === "horizontal";
   const layoutBtn = document.getElementById("mobileLayoutToggleBtn");
   if (layoutBtn) {
+    layoutBtn.classList.toggle("u-hidden", !multi);
     layoutBtn.innerHTML = iconHtml(isHoriz ? "layout-columns" : "layout-rows", 16);
     layoutBtn.classList.toggle("active", isHoriz);
   }
@@ -394,11 +416,13 @@ export function initMobileShell() {
   if (!isAndroid()) return;
   buildMobileShellDom();
   bindMobileEpgGestures();
+  initMobileScrollChrome();
 
   // Layout toggle (hidden in phone portrait via CSS)
   const mobileLayoutToggleBtn = document.getElementById("mobileLayoutToggleBtn");
   if (mobileLayoutToggleBtn) {
     mobileLayoutToggleBtn.onclick = async () => {
+      resetMobileChromeVisibility();
       const prevMin = getVisibleMinuteOfDay();
       state.currentLayout =
         state.currentLayout === "horizontal" ? "vertical" : "horizontal";
@@ -433,6 +457,7 @@ export function initMobileShell() {
 
   initMobileViewport({
     onModeChange: async (prevMode, nextMode) => {
+      resetMobileChromeVisibility();
       const wasSingle = prevMode === "phone-portrait";
       const isSingle = nextMode === "phone-portrait";
       const savedMin = wasSingle ? getMobileVisibleMinuteOfDay() : getVisibleMinuteOfDay();
@@ -473,6 +498,7 @@ export function initMobileShell() {
   const mobileSourceSel = document.getElementById("mobileSourceSelect");
   if (mobileSourceSel) {
     mobileSourceSel.onchange = async (e) => {
+      resetMobileChromeVisibility();
       state.currentSourceId = e.target.value;
       const desktopSel = document.getElementById("sourceSelect");
       if (desktopSel) desktopSel.value = state.currentSourceId;
@@ -526,25 +552,40 @@ export function initMobileShell() {
     };
   }
 
-  // NOW button
+  // NOW buttons (date row + single-channel top row)
+  const handleNowClick = () => {
+    if (hasMobileSearchActive()) {
+      clearAndCloseMobileSearch();
+    }
+    jumpToTodayNow();
+  };
   const nowBtn = document.getElementById("mobileNowBtn");
   if (nowBtn) {
-    nowBtn.onclick = () => {
-      if (hasMobileSearchActive()) {
-        clearAndCloseMobileSearch();
-      }
-      jumpToTodayNow();
-    };
+    nowBtn.onclick = handleNowClick;
+  }
+  const singleNowBtn = document.getElementById("mobileSingleNowBtn");
+  if (singleNowBtn) {
+    singleNowBtn.onclick = handleNowClick;
   }
 
   // Date navigation
-  document.getElementById("mobilePrevDayBtn").onclick = () => navigateDate(-1);
-  document.getElementById("mobileNextDayBtn").onclick = () => navigateDate(1);
-  document.getElementById("mobileDateSelect").onchange = (e) => {
+  document.getElementById("mobilePrevDayBtn").onclick = () => {
+    resetMobileChromeVisibility();
+    navigateDate(-1);
+  };
+  document.getElementById("mobileNextDayBtn").onclick = () => {
+    resetMobileChromeVisibility();
+    navigateDate(1);
+  };
+  document.getElementById("mobileDateSelect").onchange = async (e) => {
+    resetMobileChromeVisibility();
     state.selectedDateStr = e.target.value;
     const desktopDate = document.getElementById("dateSelect");
     if (desktopDate) desktopDate.value = state.selectedDateStr;
     syncMobileDateSelectFromDesktop();
+    if (!isAndroidSingleColumnMode() && state.currentSourceId) {
+      await ensureDayActiveChannels(state.currentSourceId, state.selectedDateStr);
+    }
     renderEPG();
   };
 
@@ -562,6 +603,7 @@ export function initMobileShell() {
   document.getElementById("mobileChannelMultiDayBtn").onclick = () => {
     const ch = getActiveMobileChannel();
     if (!ch) return;
+    resetMobileChromeVisibility();
     state.activeSingleChannelId =
       state.activeSingleChannelId === ch.id ? null : ch.id;
     renderEPG();
@@ -572,6 +614,7 @@ export function initMobileShell() {
 
   // Bottom navigation tabs
   document.getElementById("mobileNavEpgBtn").onclick = () => {
+    resetMobileChromeVisibility();
     const wasOnEpg =
       !isTraktMode() &&
       !document.getElementById("favoritesModalOverlay")?.classList.contains("active") &&
@@ -597,6 +640,7 @@ export function initMobileShell() {
     syncMobileNavState();
   };
   document.getElementById("mobileNavSearchBtn").onclick = () => {
+    resetMobileChromeVisibility();
     const wasOnEpg =
       !isTraktMode() &&
       !document.getElementById("favoritesModalOverlay")?.classList.contains("active") &&
@@ -622,6 +666,7 @@ export function initMobileShell() {
     }
   };
   document.getElementById("mobileNavTraktBtn").onclick = () => {
+    resetMobileChromeVisibility();
     closeTransientMobileOverlays();
     if (!isTraktMode()) {
       switchTraktSubView("dashboard");
@@ -635,16 +680,26 @@ export function initMobileShell() {
   };
 
   // Trakt sub-bar buttons switch sub-views directly
-  document.getElementById("mobileTraktDashBtn").onclick = () =>
+  document.getElementById("mobileTraktDashBtn").onclick = () => {
+    resetMobileChromeVisibility();
     switchTraktSubView("dashboard");
-  document.getElementById("mobileTraktWlBtn").onclick = () =>
+  };
+  document.getElementById("mobileTraktWlBtn").onclick = () => {
+    resetMobileChromeVisibility();
     switchTraktSubView("watchlist");
-  document.getElementById("mobileTraktWlEpgBtn").onclick = () =>
+  };
+  document.getElementById("mobileTraktWlEpgBtn").onclick = () => {
+    resetMobileChromeVisibility();
     switchTraktSubView("watchlist_epg");
-  document.getElementById("mobileTraktMyCalBtn").onclick = () =>
+  };
+  document.getElementById("mobileTraktMyCalBtn").onclick = () => {
+    resetMobileChromeVisibility();
     switchTraktSubView("calendar_my");
-  document.getElementById("mobileTraktGlobCalBtn").onclick = () =>
+  };
+  document.getElementById("mobileTraktGlobCalBtn").onclick = () => {
+    resetMobileChromeVisibility();
     switchTraktSubView("calendar_global");
+  };
   document.getElementById("mobileTraktSyncBtn").onclick = () =>
     triggerManualTraktSync();
 

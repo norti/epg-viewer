@@ -133,9 +133,13 @@ export function applyAndroidGridSizing() {
   root.style.setProperty("--epg-col-width", `${colWidth}px`);
   root.style.setProperty(
     "--channel-col-width",
-    isHorizontal ? (isPhoneLand ? "168px" : "210px") : `${colWidth}px`,
+    isHorizontal
+      ? isPhoneLand
+        ? `${Math.min(300, Math.max(250, Math.round((window.innerWidth - safeHoriz) * 0.32)))}px`
+        : "300px"
+      : `${colWidth}px`,
   );
-  root.style.setProperty("--channel-row-height", isPhoneLand ? "72px" : "80px");
+  root.style.setProperty("--channel-row-height", isPhoneLand ? "78px" : "80px");
 }
 
 export function initMobileViewport({ onModeChange, onResize } = {}) {

@@ -30,6 +30,7 @@ import {
   navigateDate,
   setupDateSelector,
   renderEPG,
+  scrollToNow,
 } from "./application/epg.js";
 import { initTmdb, closeFixOverlay } from "./tmdb/tmdb.js";
 import { initModal } from "./application/modal.js";
@@ -210,6 +211,7 @@ async function init() {
       exitTraktMode,
       state,
       renderEPG,
+      scrollToNow,
       moveTaskToBack,
     });
   }

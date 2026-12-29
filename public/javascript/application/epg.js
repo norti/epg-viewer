@@ -6,13 +6,18 @@ import {
   HORIZONTAL_SCALE_MAP,
 } from "./state.js";
 import { isAndroid } from "./platform.js";
-import { isAndroidSingleColumnMode } from "../mobile/mobile-viewport.js";
+import {
+  isAndroidSingleColumnMode,
+  isAndroidMultiViewMode,
+} from "../mobile/mobile-viewport.js";
+import { resetMobileChromeVisibility } from "../mobile/mobile-scroll-chrome.js";
 import {
   fetchMobileEPG,
   renderMobileEPG,
   scrollMobileToNow,
   jumpMobileToEpgAiring,
   syncMobileDateSelectFromDesktop,
+  syncMobileBottomBarVisibility,
   refreshMobileEpgAfterWatchlistChange,
   invalidateMobileEpgCache,
   refreshMobileFavoriteStates,
@@ -415,7 +420,7 @@ function applySourceMetaToState(metaEntry, dateStr) {
   applyActiveSortToEpgChannels();
 }
 
-async function ensureDayActiveChannels(sourceId, dateStr) {
+export async function ensureDayActiveChannels(sourceId, dateStr) {
   if (!sourceId || !dateStr) return;
   const metaEntry = getLruEntry(sourceMetaCache, sourceId);
   if (metaEntry && metaEntry.dayActiveMap.has(dateStr)) {
@@ -2120,38 +2125,79 @@ export function renderEPG(options = {}) {
   const activeBadge = document.getElementById("activeChannelBadge");
   const activeLogo = document.getElementById("activeChannelLogo");
   const activeName = document.getElementById("activeChannelName");
+  const mobileActiveBadge = document.getElementById("mobileActiveChannelBadge");
+  const mobileActiveLogo = document.getElementById("mobileActiveChannelLogo");
+  const mobileActiveName = document.getElementById("mobileActiveChannelName");
+
+  const activeSingleChannel = state.activeSingleChannelId
+    ? state.epgData.channels.find((c) => c.id === state.activeSingleChannelId)
+    : null;
 
   if (activeBadge) {
-    if (state.activeSingleChannelId) {
-      const channel = state.epgData.channels.find(
-        (c) => c.id === state.activeSingleChannelId,
-      );
-      if (channel) {
-        const effectiveLogo = channel.cachedIcon || "";
-        if (activeLogo) {
-          if (effectiveLogo) {
-            activeLogo.src = effectiveLogo;
-            activeLogo.classList.remove("u-hidden");
-          } else {
-            activeLogo.classList.add("u-hidden");
-          }
+    if (activeSingleChannel) {
+      const effectiveLogo = activeSingleChannel.cachedIcon || "";
+      if (activeLogo) {
+        if (effectiveLogo) {
+          activeLogo.src = effectiveLogo;
+          activeLogo.classList.remove("u-hidden");
+        } else {
+          activeLogo.classList.add("u-hidden");
         }
-        if (activeName) {
-          activeName.textContent = channel.name;
-        }
-        activeBadge.classList.remove("u-hidden");
-        activeBadge.title = t("grid_back_btn_title");
-        activeBadge.onclick = () => {
-          state.activeSingleChannelId = null;
-          renderEPG();
-          scrollToNow();
-        };
-      } else {
-        activeBadge.classList.add("u-hidden");
       }
+      if (activeName) {
+        activeName.textContent = activeSingleChannel.name;
+      }
+      activeBadge.classList.remove("u-hidden");
+      activeBadge.title = t("grid_back_btn_title");
+      activeBadge.onclick = () => {
+        state.activeSingleChannelId = null;
+        renderEPG();
+        scrollToNow();
+      };
     } else {
       activeBadge.classList.add("u-hidden");
     }
+  }
+
+  if (mobileActiveBadge) {
+    if (isAndroidMultiViewMode() && activeSingleChannel) {
+      const effectiveLogo = activeSingleChannel.cachedIcon || "";
+      if (mobileActiveLogo) {
+        if (effectiveLogo) {
+          mobileActiveLogo.src = effectiveLogo;
+          mobileActiveLogo.classList.remove("u-hidden");
+        } else {
+          mobileActiveLogo.classList.add("u-hidden");
+          ensureChannelLogoCached(activeSingleChannel, (cachedSrc) => {
+            if (
+              state.activeSingleChannelId === activeSingleChannel.id &&
+              cachedSrc &&
+              mobileActiveLogo.isConnected
+            ) {
+              mobileActiveLogo.src = cachedSrc;
+              mobileActiveLogo.classList.remove("u-hidden");
+            }
+          });
+        }
+      }
+      if (mobileActiveName) {
+        mobileActiveName.textContent = activeSingleChannel.name;
+      }
+      mobileActiveBadge.classList.remove("u-hidden");
+      mobileActiveBadge.title = t("grid_back_btn_title");
+      mobileActiveBadge.onclick = () => {
+        state.activeSingleChannelId = null;
+        resetMobileChromeVisibility();
+        renderEPG();
+        scrollToNow();
+      };
+    } else {
+      mobileActiveBadge.classList.add("u-hidden");
+    }
+  }
+
+  if (isAndroid()) {
+    syncMobileBottomBarVisibility();
   }
 
   epgGridEl.classList.toggle("is-single-channel", !!state.activeSingleChannelId);
@@ -2586,6 +2632,17 @@ export function refreshMountedChannelHeader(channel) {
         activeLogo.classList.add("u-hidden");
       }
     }
+    const mobileActiveName = document.getElementById("mobileActiveChannelName");
+    const mobileActiveLogo = document.getElementById("mobileActiveChannelLogo");
+    if (mobileActiveName) mobileActiveName.textContent = channel.name || "";
+    if (mobileActiveLogo) {
+      if (channel.cachedIcon) {
+        mobileActiveLogo.src = channel.cachedIcon;
+        mobileActiveLogo.classList.remove("u-hidden");
+      } else {
+        mobileActiveLogo.classList.add("u-hidden");
+      }
+    }
   }
 }
 
@@ -2716,7 +2773,9 @@ export function renderNowLine() {
   const todayStr = formatLocalDateStr(now);
 
   if (state.activeSingleChannelId) {
-    const todayWrapper = document.querySelector(`[data-date-str="${todayStr}"]`);
+    const todayWrapper = document
+      .getElementById("channelsContainer")
+      ?.querySelector(`[data-date-str="${todayStr}"]`);
     if (!todayWrapper) return;
 
     const todayStart = new Date(`${todayStr}T00:00:00`);
@@ -2836,15 +2895,26 @@ export function scrollToNow() {
   const todayStr = formatLocalDateStr(now);
 
   if (state.activeSingleChannelId) {
-    const todayWrapper = document.querySelector(`[data-date-str="${todayStr}"]`);
+    const todayWrapper = document
+      .getElementById("channelsContainer")
+      ?.querySelector(`[data-date-str="${todayStr}"]`);
     const todayStart = new Date(`${todayStr}T00:00:00`);
     const currentMin = Math.max(0, (now.getTime() - todayStart.getTime()) / 60000);
 
     if (state.currentLayout === "horizontal") {
       const minuteScale = getEffectiveMinuteScale();
-      viewport.scrollLeft = Math.max(0, currentMin * minuteScale - 300);
+      const channelColWidth =
+        parseInt(
+          getComputedStyle(document.documentElement).getPropertyValue(
+            "--channel-col-width",
+          ),
+          10,
+        ) || 300;
+      const timelineW = Math.max(200, (viewport.clientWidth || 800) - channelColWidth);
+      const leadPx = Math.min(260, Math.round(timelineW * 0.35));
+      viewport.scrollLeft = Math.max(0, currentMin * minuteScale - leadPx);
       if (todayWrapper) {
-        viewport.scrollTop = Math.max(0, todayWrapper.offsetTop - 50);
+        viewport.scrollTop = Math.max(0, todayWrapper.offsetTop);
       }
     } else {
       viewport.scrollTop = Math.max(0, currentMin * state.currentMinuteHeight - 200);
@@ -2856,6 +2926,23 @@ export function scrollToNow() {
   }
 
   if (state.currentLayout === "horizontal") {
+    const minuteScale = getEffectiveMinuteScale();
+    if (isAndroid()) {
+      const channelColWidth =
+        parseInt(
+          getComputedStyle(document.documentElement).getPropertyValue(
+            "--channel-col-width",
+          ),
+          10,
+        ) || 300;
+      const timelineW = Math.max(200, (viewport.clientWidth || 800) - channelColWidth);
+      const leadPx = Math.min(260, Math.round(timelineW * 0.35));
+      const dayStart = new Date(`${todayStr}T00:00:00`);
+      const nowMin = Math.max(0, (now.getTime() - dayStart.getTime()) / 60000);
+      viewport.scrollLeft = Math.max(0, nowMin * minuteScale - leadPx);
+      return;
+    }
+
     let earliestStartMin = null;
     if (
       state.selectedDateStr === todayStr &&
@@ -2870,7 +2957,6 @@ export function scrollToNow() {
           : (effDate.getTime() - dayStart.getTime()) / 60000;
     }
 
-    const minuteScale = getEffectiveMinuteScale();
     if (earliestStartMin !== null && earliestStartMin > 0) {
       // If earliest programme on today starts close to or before now, align near now; otherwise earliest start
       const dayStart = new Date(`${todayStr}T00:00:00`);
@@ -3049,6 +3135,7 @@ export async function setGridTimeStep(stepMin) {
 
 export async function jumpToTodayNow() {
   const todayStr = formatLocalDateStr(new Date());
+  let didRender = false;
   if (!state.activeSingleChannelId) {
     const dateSelect = document.getElementById("dateSelect");
     const hasToday =
@@ -3058,11 +3145,18 @@ export async function jumpToTodayNow() {
       state.selectedDateStr = todayStr;
       dateSelect.value = state.selectedDateStr;
       updateDateNavBtns();
+      if (isAndroid()) {
+        syncMobileDateSelectFromDesktop();
+      }
       await ensureDayActiveChannels(state.currentSourceId, todayStr);
       renderEPG();
+      didRender = true;
     }
   }
   scrollToNow();
+  if (didRender) {
+    requestAnimationFrame(() => scrollToNow());
+  }
 }
 
 export function initEpg() {
@@ -3102,6 +3196,9 @@ export function initEpg() {
       e.stopPropagation();
       if (state.activeSingleChannelId) {
         state.activeSingleChannelId = null;
+        if (isAndroid()) {
+          resetMobileChromeVisibility();
+        }
         renderEPG();
         scrollToNow();
       } else {
@@ -3116,6 +3213,14 @@ export function initEpg() {
         scrollToNow();
       }
     };
+    const gridCorner = document.getElementById("gridCorner");
+    if (gridCorner) {
+      gridCorner.addEventListener("click", (e) => {
+        if (e.target === gridCorner) {
+          gridHomeBtn.click();
+        }
+      });
+    }
   }
 
   document.getElementById("nowBtn").onclick = () => jumpToTodayNow();

@@ -1,5 +1,6 @@
 import { closeMobilePosterLightbox } from "./mobile-lightbox.js";
 import { closeCalendarDropdown } from "../google/google-ui.js";
+import { resetMobileChromeVisibility } from "./mobile-scroll-chrome.js";
 
 export function createBackHandler({
   isOverlayActive,
@@ -152,6 +153,7 @@ export function initMobileBackStack({
   exitTraktMode,
   state,
   renderEPG,
+  scrollToNow,
   moveTaskToBack,
 }) {
   const isOverlayActive = (id) => {
@@ -184,7 +186,9 @@ export function initMobileBackStack({
     hasMultiDayChannel: () => !!state.activeSingleChannelId,
     exitMultiDayChannel: () => {
       state.activeSingleChannelId = null;
+      resetMobileChromeVisibility();
       renderEPG();
+      scrollToNow?.();
     },
     showExitToast: () => showMobileBackToast(t("mobile_back_press_again_exit")),
   });

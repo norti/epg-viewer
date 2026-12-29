@@ -327,12 +327,8 @@ input[type="url"] {
 .active-channel-logo {
   max-height: 26px;
   max-width: 44px;
-  padding: 2px 4px;
-  background-color: var(--logo-plate-bg);
-  border: 1px solid var(--logo-plate-border);
   object-fit: contain;
-  border-radius: 4px;
-  box-sizing: border-box;
+  border-radius: 3px;
 }
 .active-channel-name {
   color: var(--accent-yellow);
@@ -784,15 +780,13 @@ input[type="url"] {
   text-align: center;
 }
 .channel-header-logo {
-  background-color: var(--logo-plate-bg);
-  border: 1px solid var(--logo-plate-border);
+  background-color: transparent;
   max-height: 36px;
   max-width: 60px;
   object-fit: contain;
-  padding: 3px 4px;
+  padding: 2px 2px;
   border-radius: 4px;
   flex-shrink: 0;
-  box-sizing: border-box;
 }
 .channel-header-fav-btn,
 .btn-channel-fav {
@@ -2184,15 +2178,13 @@ input[type="url"] {
   width: 32px;
   height: 32px;
   border-radius: 4px;
-  background: var(--logo-plate-bg);
-  border: 1px solid var(--logo-plate-border);
+  background: var(--bg-panel-sub);
+  border: 1px solid var(--border-card);
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
   flex-shrink: 0;
-  padding: 3px;
-  box-sizing: border-box;
 }
 .channel-order-logo-preview img {
   max-width: 100%;
@@ -2858,8 +2850,8 @@ input[type="text"].channel-edit-input:focus {
   width: 60px;
   height: 60px;
   padding: 6px;
-  background: var(--logo-plate-bg);
-  border: 1px solid var(--logo-plate-border);
+  background: var(--bg-card);
+  border: 1px solid var(--border-modal);
   border-radius: 6px;
   display: flex;
   align-items: center;
@@ -3337,8 +3329,16 @@ input[type="text"].channel-edit-input:focus {
 .btn .tabler-icon {
   margin-right: 4px;
 }
-.btn-icon-only .tabler-icon {
+.btn-icon-only,
+.btn-toggle-add-source {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.btn-icon-only .tabler-icon,
+.btn-toggle-add-source .tabler-icon {
   margin-right: 0;
+  display: block;
 }
 [data-icon] {
   display: inline-flex;
@@ -3759,10 +3759,10 @@ input[type="text"].channel-edit-input:focus {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--logo-plate-bg);
-  border: 1px solid var(--logo-plate-border);
+  background: var(--bg-panel-sub);
+  border: 1px solid var(--border-subtle-alpha);
   border-radius: 4px;
-  padding: 4px;
+  padding: 3px;
   overflow: hidden;
   box-sizing: border-box;
   flex-shrink: 0;

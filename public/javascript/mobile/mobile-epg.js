@@ -40,6 +40,7 @@ import {
 } from "../google/google-calendar-utils.js";
 import { hidePosterZoom, closeFixOverlay } from "../tmdb/tmdb.js";
 import { openMobileChannelSheet } from "./mobile-channel-sheet.js";
+import { resetMobileChromeVisibility } from "./mobile-scroll-chrome.js";
 
 const MOBILE_JUMP_FLASH_DURATION_MS = 10000;
 
@@ -178,19 +179,30 @@ export function syncMobileBottomBarVisibility() {
   const bottomBar = document.getElementById("mobileEpgBottomBar");
   const dateRow = document.getElementById("mobileDateRow");
   const searchRow = document.getElementById("mobileSearchRow");
+  const singleNowBtn = document.getElementById("mobileSingleNowBtn");
   if (!bottomBar) return;
 
   const isSearchOpen = !!(searchRow && !searchRow.classList.contains("u-hidden"));
   const isSearchMode = mobileEpgState.searchQuery.length > 0 || isSearchOpen;
-  const hasDates = !!(mobileEpgState.dates && mobileEpgState.dates.length > 0);
+  const hasDates = !!(
+    (mobileEpgState.dates && mobileEpgState.dates.length > 0) ||
+    (state.epgData?.dates && state.epgData.dates.length > 0)
+  );
   const showDateRow =
     !isSearchMode &&
     !!state.currentSourceId &&
     hasDates &&
     !state.activeSingleChannelId;
+  const showSingleNow =
+    !isSearchMode &&
+    !!state.currentSourceId &&
+    !!state.activeSingleChannelId;
 
   if (dateRow) {
     dateRow.classList.toggle("u-hidden", !showDateRow);
+  }
+  if (singleNowBtn) {
+    singleNowBtn.classList.toggle("u-hidden", !showSingleNow);
   }
   bottomBar.classList.toggle("u-hidden", !showDateRow && !isSearchOpen);
 }
@@ -567,6 +579,7 @@ export async function selectMobileChannel(channelId, options = {}) {
   const visible = getVisibleChannels();
   if (!visible.some((c) => c.id === channelId)) return;
 
+  resetMobileChromeVisibility();
   mobileEpgState.activeChannelId = channelId;
   if (state.activeSingleChannelId) {
     state.activeSingleChannelId = channelId;
